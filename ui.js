@@ -1,4 +1,4 @@
-// API v1 supplies React, icons and account actions. This is a plain browser
+// API v2 supplies React, icons and services. This is a plain browser
 // module. A clone is ready to open without bundling or installing packages.
 const words = (value) => value.split(/[,，\n]/).map((v) => v.trim()).filter(Boolean);
 const fields = ["categories", "topics", "authors", "exclude"];
@@ -18,7 +18,7 @@ function preferences({ React, icons, state, save, busy, text, onCancel, onDone }
   const submit = async (event) => {
     event.preventDefault();
     const settings = Object.fromEntries(fields.map((key) => [key, words(draft[key])]));
-    if (await save({ settings, zone: draft.zone.trim(), daily: draft.notify ? draft.daily : "" }, { refresh: true })) onDone();
+    if (await save({ settings, zone: draft.zone.trim(), daily: draft.notify ? draft.daily : "" })) onDone();
   };
 
   return h("form", { className: "daPreferences", onSubmit: submit },
@@ -130,17 +130,74 @@ function readingList({ React, icons, text, locale, state, busy, run, edit, selec
         text("Powered by arXiv", "数据来自 arXiv"), h(icons.ExternalLink, { size: 14 }))));
 }
 
-export default function DailyArxiv(props) {
-  const { React, locale, state, busy } = props;
-  const [editing, edit] = React.useState(false);
+export default function DailyArxiv({ React, gamma, state, busy, navigation, locale, icons, visible }) {
   const h = React.createElement;
   const text = (en, zh) => locale.startsWith("zh") ? zh : en;
-  let view;
-  if (editing || (!state.edition && !state.running)) {
-    view = h(preferences, { ...props, text, onDone: () => edit(false), onCancel: state.edition ? () => edit(false) : null });
-  } else if (state.edition) {
-    view = h(readingList, { ...props, text, edit: () => edit(true) });
+  const [editing, edit] = React.useState(false);
+  const [selected, select] = React.useState(navigation?.target || "");
+  const [history, setHistory] = React.useState(null);
+  const [attempt, retry] = React.useReducer((value) => value + 1, 0);
+  const [error, setError] = React.useState("");
+  const [pending, setPending] = React.useState(false);
+  React.useEffect(() => {
+    if (navigation?.target) {
+      select(navigation.target);
+      edit(false);
+    }
+  }, [navigation]);
+
+  React.useEffect(() => {
+    if (!visible) return;
+    let current = true;
+    async function load() {
+      const entries = (await gamma.storage.list()).filter(({ key }) => /^\d{4}-\d{2}-\d{2}$/.test(key)).reverse();
+      const found = entries.find((entry) => entry.key === selected);
+      const entry = found || entries[0];
+      const data = entry && await gamma.storage.get(entry.key);
+      if (!current) return;
+      setHistory({ days: entries.map(({ key }) => key),
+        edition: data ? { day: entry.key, updated: entry.updated, data } : null });
+      setError(selected && !found ? text("This list expired. Showing the latest one.", "该列表已过期，已显示最新列表。") : "");
+    }
+    load().catch((err) => { if (current) setError(err.message); });
+    return () => { current = false; };
+  }, [gamma.storage, selected, state.storageVersion, visible, locale, attempt]);
+
+  async function refresh(config) {
+    setPending(true);
+    setError("");
+    try {
+      if (config) {
+        const { settings, daily, zone } = config;
+        const [hour, minute] = daily.split(":").map(Number);
+        const schedules = daily ? { refresh: [minute, hour, "*", "*", "*"].join(" ") } : {};
+        await gamma.configure({ settings, zone, schedules });
+      }
+      await gamma.backend.call("refresh");
+      select("");
+      return true;
+    } catch (err) {
+      setError(err.message);
+      return false;
+    } finally {
+      setPending(false);
+    }
   }
-  return h("section", { className: "dailyArxiv", "aria-busy": busy },
-    busy && h("div", { className: "daWorking", role: "status" }, text("Checking arXiv…", "正在检查 arXiv…")), view);
+  const waiting = busy || pending || (!history && !error);
+  const [minute, hour] = (state.schedules.refresh || "").split(" ");
+  const daily = hour ? hour.padStart(2, "0") + ":" + minute.padStart(2, "0") : "";
+  const props = { React, icons, locale, text, busy: waiting, state: { ...state, daily, ...history } };
+  let view;
+  if (editing || (!history?.edition && !state.running && history)) {
+    view = h(preferences, { ...props, save: refresh, onDone: () => edit(false),
+      onCancel: history?.edition ? () => edit(false) : null });
+  } else if (history?.edition) {
+    view = h(readingList, { ...props, edit: () => edit(true), run: () => refresh(),
+      selectDay: select, importPdf: gamma.workspace.importPdf });
+  }
+  return h("section", { className: "dailyArxiv", "aria-busy": waiting },
+    error && h("div", { className: "daNote", role: "alert" }, error,
+      !history && h("button", { className: "uiBtn sm", onClick: () => { setError(""); retry(); } },
+        text("Try again", "重试"))),
+    waiting && h("div", { className: "daWorking", role: "status" }, text("Checking arXiv…", "正在检查 arXiv…")), view);
 }

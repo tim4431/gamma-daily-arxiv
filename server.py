@@ -11,6 +11,7 @@ DEFAULT_CATEGORIES = ["quant-ph", "physics.atom-ph", "cond-mat.quant-gas", "phys
 CATEGORY = re.compile(r"[a-z][a-z-]{0,24}(?:\.[a-zA-Z][\w-]{0,23})?", re.ASCII)
 PAPER_ID = re.compile(r"oai:arXiv\.org:(\d{4}\.\d{4,5}|[a-z.-]+/\d{7})(?:v\d+)?", re.I)
 LIMIT = 25
+HISTORY = 30
 
 
 def _terms(value, field, limit=50):
@@ -114,16 +115,26 @@ def shortlist(papers, settings, seen):
     return [paper for _, paper in ranked[:LIMIT]], len(ranked)
 
 
-def run(ctx):
+def refresh(ctx, args):
     settings = validate(ctx.settings)
     url = "https://rss.arxiv.org/atom/" + "+".join(sorted(settings["categories"]))
-    raw = ctx.fetch_metadata(url, cache_seconds=900, min_interval=3)
+    raw = ctx.fetch_metadata(url, cache_seconds=900, min_interval=3, rate_group="arxiv.org")
     papers, capped = parse_feed(raw)
-    picked, matched = shortlist(papers, settings, ctx.seen)
-    count = len(picked)
-    return {
-        "data": {"papers": picked, "scanned": len(papers), "matched": matched, "capped": capped,
-                 "categories": settings["categories"]},
-        "keys": [paper["id"] for paper in picked],
-        "notification": f"{count} new paper{'s' if count != 1 else ''}" if count else "",
-    }
+
+    # A manual refresh replaces today's picks. Only older editions count
+    # towards deduplication, including editions from the first API.
+    day = ctx.now.date().isoformat()
+    dates = {key for key in ctx.storage if re.fullmatch(r"\d{4}-\d{2}-\d{2}", key)}
+    seen = {paper["id"] for date in dates if date < day for paper in ctx.storage[date]["papers"]}
+    picked, matched = shortlist(papers, settings, seen)
+    ctx.storage[day] = {"papers": picked, "scanned": len(papers), "matched": matched,
+                        "capped": capped, "categories": settings["categories"]}
+    for expired in sorted(dates | {day}, reverse=True)[HISTORY:]:
+        del ctx.storage[expired]
+        ctx.dismiss(expired)
+    if ctx.scheduled and picked:
+        count = len(picked)
+        ctx.notify(f"{count} new paper{'s' if count != 1 else ''}", target=day)
+
+
+actions = {"refresh": refresh}

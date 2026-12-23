@@ -1,6 +1,7 @@
 """Offline checks. Run with python -m unittest from the package root."""
 
 import unittest
+from datetime import datetime
 from types import SimpleNamespace
 
 import server
@@ -25,14 +26,40 @@ def feed(*items):
 
 class TestDailyArxiv(unittest.TestCase):
     def collect(self, raw, settings, seen=()):
-        def fetch(url, cache_seconds, min_interval):
+        def fetch(url, cache_seconds, min_interval, rate_group):
+            self.assertEqual(rate_group, "arxiv.org")
             self.assertEqual(url, "https://rss.arxiv.org/atom/cs.LG+quant-ph")
             self.assertGreaterEqual(min_interval, 3)
             self.assertGreater(cache_seconds, 0)
             return raw
 
-        return server.run(SimpleNamespace(settings={"categories": ["quant-ph", "cs.LG"], **settings},
-                                          fetch_metadata=fetch, seen=set(seen)))
+        storage = {"2026-01-01": {"papers": [{"id": key} for key in seen]}}
+        notices = []
+        ctx = SimpleNamespace(settings={"categories": ["quant-ph", "cs.LG"], **settings},
+                              fetch_metadata=fetch, now=datetime(2026, 1, 2), storage=storage, scheduled=True,
+                              notify=lambda message, target: notices.append((message, target)))
+        server.actions["refresh"](ctx, {})
+        data = storage["2026-01-02"]
+        if notices:
+            self.assertEqual(notices[0][1], "2026-01-02")
+        return {"data": data, "keys": [p["id"] for p in data["papers"]],
+                "notification": notices[0][0] if notices else ""}
+
+    def test_refresh_retention_and_manual_delivery(self):
+        storage = {f"2026-01-{day:02d}": {"papers": []} for day in range(1, 31)}
+        storage["other"] = {"untouched": True}
+        dismissed = []
+        raw = feed(entry("2601.12345", "Matter"))
+        ctx = SimpleNamespace(settings={}, fetch_metadata=lambda *_args, **_opts: raw,
+                              now=datetime(2026, 1, 31), storage=storage, scheduled=False, dismiss=dismissed.append)
+        server.refresh(ctx, {})
+        server.refresh(ctx, {})
+        self.assertEqual(dismissed, ["2026-01-01"])
+        self.assertIn("other", storage)
+        self.assertEqual(len(storage["2026-01-31"]["papers"]), 1)
+        ctx.now = datetime(2026, 2, 1)
+        server.refresh(ctx, {})
+        self.assertFalse(storage["2026-02-01"]["papers"])
 
     def test_cross_listings_versions_and_replacements(self):
         raw = feed(entry("2601.12345v1", "Matter"), entry("2601.12345v2", "Matter", kind="cross", category="cs.LG"),

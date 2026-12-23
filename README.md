@@ -8,9 +8,14 @@ is required.
 
 ## Install
 
-Gamma servers with extension API 1 can already include Daily arXiv. Look in
+Gamma servers with extension API 2 can already include Daily arXiv. Look in
 **Settings → Extensions** first. Enable it and press **Daily arXiv** in
-the top bar. In the compact layout open **More → Daily arXiv**.
+the top bar. In the compact layout open **More → Daily arXiv**. This opens
+a workspace tab. You can switch back to the list after importing a paper,
+or split it beside an open document.
+
+Use version 0.2 with Gamma extension API 2. For a server still using API 1,
+pin this repository to commit `0c95daa` until you upgrade the server.
 
 To install from GitHub, clone this repository into a dedicated directory
 on the Gamma server. Review the code before starting the server.
@@ -62,7 +67,7 @@ abstract. Followed authors come first. Within a tie, newer arXiv IDs come
 first. Up to 25 results are shown with their reasons. This is an interest
 filter, with no model or citation-based quality assessment.
 
-A refresh replaces that date’s list. The host keeps 30 successful daily
+A refresh replaces that date’s list. The extension keeps 30 successful daily
 editions, including empty ones. A failed request keeps the previous list.
 Public responses can be reused for 15 minutes. The feed holds the current
 announcement batch, so an offline server can miss announcements. A name
@@ -74,10 +79,11 @@ with initials can match several people. Enter a full name to narrow it.
 python -m unittest -v
 ```
 
-Tests use synthetic feeds and the standard library. `gamma.json` is the
-manifest, `server.py` implements settings validation and selection,
-`ui.js` exports a React component using the host’s React, and `ui.css`
-scopes styles to that view. Keep the id `daily-arxiv` stable on updates.
+Tests use synthetic feeds and the standard library. The manifest is
+`gamma.json`. The `refresh` action in `server.py` handles selection,
+history, deduplication and delivery. The component in `ui.js` uses the
+host’s React and `ui.css` scopes styles to that view. Keep the id
+`daily-arxiv` stable on updates.
 
 The workflow was inspired by
 [dailyarxiv_bot](https://github.com/AVKGitHub1/dailyarxiv_bot).

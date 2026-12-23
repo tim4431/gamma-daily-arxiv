@@ -1,6 +1,6 @@
 /* Scoped to this view. Gamma supplies the theme, typography and controls. */
 .dailyArxiv {
-  --edge: clamp(16px, 4vw, 36px);
+  --edge: max(clamp(16px, 4vw, 36px), (100cqi - 880px) / 2);
   display: flex;
   flex: 1 1 auto;
   flex-direction: column;
