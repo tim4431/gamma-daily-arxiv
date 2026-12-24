@@ -26,9 +26,21 @@ Everyone else on that server presses **Enable and open** for themselves.
 | No **Install…** button? | What to do |
 |---|---|
 | You see **Copy link for an admin** | You aren't an admin of this server. Send the link to someone who is |
-| You see a note about `GAMMA_EXTENSION_INSTALL` | You run the server yourself. Set `GAMMA_EXTENSION_INSTALL=1` for it and restart Gamma. With Docker, add it under `environment` in `docker-compose.yml` and run `docker compose up -d` |
-| "This server does not allow GitHub installs" | Hosted servers, app store versions and the server inside the phone apps can't add extensions. Connect to a server that can |
-| There is no **Extensions…** in the menu | Gamma 0.5.2 and older have no marketplace. Update Gamma, or [install it by hand](#install-by-hand) |
+| You see a note about `GAMMA_EXTENSION_INSTALL` | You run the server yourself. Set `GAMMA_EXTENSION_INSTALL=1` for it and restart Gamma. With Docker, see [below](#allow-installs-with-docker) |
+| "This server does not allow GitHub installs" | Ask the person who runs the server to allow installs, as in the row above. Hosted servers, app store versions and the server inside the phone apps can't add extensions at all. There, connect to a server that can |
+| It is there already, as version 0.2.1 | Gamma 0.5.2 and 0.5.3 include that older version, without the feed. Update Gamma, or [install it by hand](#install-by-hand) |
+| There is no **Extensions…** in the menu | Your Gamma is too old for the marketplace. Update it first |
+
+### Allow installs with Docker
+
+In `docker-compose.yml`, add these lines to the Gamma service, or only the
+second one if `environment:` is already there. Then run
+`docker compose up -d`. Every admin of the server can then install extensions.
+
+```yaml
+    environment:
+      GAMMA_EXTENSION_INSTALL: "1"
+```
 
 ## Get started
 
@@ -160,10 +172,11 @@ and the server checks for you.
 **Why does a formula look like `$\foo{x}$`?** Common formulas are drawn. The
 rest stay as their authors typed them.
 
-**Why is it gone after I updated Gamma?** Gamma 0.5.2 included a copy of
-Daily arXiv 0.2.1. Later versions don't. [Install it](#install) once and turn
-it on again. Your preferences and lists are still there, and later updates of
-Gamma leave the extension alone.
+**Why is it gone after I updated Gamma?** Gamma 0.5.2 and 0.5.3 included a
+copy of Daily arXiv 0.2.1, and the update removed it with Gamma's other old
+files. [Install it](#install) once and turn it on again. Your preferences and
+lists are still there, and later updates of Gamma leave the extension alone.
+A server that can't add extensions no longer has it.
 
 **How do I get a button in the top bar?** In **Settings → Extensions**, turn
 on **Show on the top bar** for Daily arXiv. It may be a pin without a label.
@@ -180,9 +193,9 @@ An admin opens **Extensions…** and selects **Daily arXiv**.
 
 ## Install by hand
 
-For Gamma 0.5.2, or to run your own changed copy. You need access to the
-computer that runs the Gamma server. Extensions run as trusted code there, so
-read the code first.
+For Gamma 0.5.2 and 0.5.3, or to run your own changed copy. You need access
+to the computer that runs the Gamma server. Extensions run as trusted code
+there, so read the code first.
 
 ```sh
 export GAMMA_EXTENSIONS_DIR="$HOME/gamma-extensions"
@@ -191,8 +204,7 @@ git clone https://github.com/tim4431/gamma-daily-arxiv.git "$GAMMA_EXTENSIONS_DI
 ```
 
 Set `GAMMA_EXTENSIONS_DIR` for the Gamma server process and restart it. A
-copy in this folder takes the place of any other copy of Daily arXiv. To
-update it, run `git pull` in the folder, restart Gamma and reload the browser.
+copy in this folder takes the place of any other copy of Daily arXiv.
 
 **With Docker**, the container also has to see that folder. In
 `docker-compose.yml`, add one line under the `volumes` of the Gamma service
@@ -204,6 +216,10 @@ and one under its `environment`. Then run `docker compose up -d`.
     environment:
       GAMMA_EXTENSIONS_DIR: /opt/gamma-extensions
 ```
+
+Then turn on **Daily arXiv** in **Settings → Extensions** and press **Open**
+there. To update it later, run `git pull` in its `daily-arxiv` folder, restart
+Gamma and reload the browser.
 
 This version needs extension API 2, which Gamma 0.5.2 and later have. For
 API 1, use commit `0c95daa`.
