@@ -1,30 +1,188 @@
 # Daily arXiv for Gamma
 
-Follow research from a button in Gamma. Read a short list of papers, see
-which author or phrase matched, expand an abstract and add a paper to the
-current library. A daily check can leave one private Inbox entry even when
-all your browser tabs are closed. No Slack account, API key or build step
-is required.
+New arXiv papers from the people and topics you follow, in a feed inside
+[Gamma](https://github.com/tim4431/gamma). Scroll it like social media or
+scan it line by line. Like and save papers, add them to your library, and
+let a daily check tell you when something new is out.
+
+![The feed: posts with authors, abstracts, and Like and Save buttons. The followed people and topics are listed beside it](docs/feed.webp)
+
+No arXiv account, API key or AI service is needed.
 
 ## Install
 
-Gamma servers with extension API 2 can already include Daily arXiv. Look in
-**Settings → Extensions** first. Enable it and press **Daily arXiv** in
-the top bar. In the compact layout open **More → Daily arXiv**. This opens
-a workspace tab. You can switch back to the list after importing a paper,
-or split it beside an open document.
+Daily arXiv is an official Gamma extension. Gamma lists it but doesn't
+include it, so a server admin installs it once. The desktop app's own user is
+its admin.
 
-Use version 0.2 with Gamma extension API 2. For a server still using API 1,
-pin this repository to commit `0c95daa` until you upgrade the server.
+1. Open the account menu at the top right and choose **Extensions…**. On a
+   phone, it is under **More**.
+2. Select **Daily arXiv** and press **Install…**. Gamma shows the exact
+   version it found here.
+3. Press **Install on server**, then **Enable and open**.
 
-Version 0.2.1 keeps the existing data format. When another browser changes
-your preferences, **Reload preferences** replaces your draft with the saved
-settings. Copy any unsaved edits you want to keep before reloading. For a
-rollback to 0.2.0, stop Gamma, restore that revision, restart the server
-and reload the browser. Do not clear the account's data.
+Everyone else on that server presses **Enable and open** for themselves.
 
-To install from GitHub, clone this repository into a dedicated directory
-on the Gamma server. Review the code before starting the server.
+| No **Install…** button? | What to do |
+|---|---|
+| You see **Copy link for an admin** | You aren't an admin of this server. Send the link to someone who is |
+| You see a note about `GAMMA_EXTENSION_INSTALL` | You run the server yourself. Set `GAMMA_EXTENSION_INSTALL=1` for it and restart Gamma. With Docker, add it under `environment` in `docker-compose.yml` and run `docker compose up -d` |
+| "This server does not allow GitHub installs" | Hosted servers, app store versions and the server inside the phone apps can't add extensions. Connect to a server that can |
+| There is no **Extensions…** in the menu | Gamma 0.5.2 and older have no marketplace. Update Gamma, or [install it by hand](#install-by-hand) |
+
+## Get started
+
+1. Open **Daily arXiv** from the account menu. On a phone, it is under
+   **More**.
+2. Enter what you want to follow. Separate entries with commas.
+   - **arXiv categories**: where to look, such as `quant-ph, cs.LG`. Replace
+     the ones already there. You can enter up to ten.
+   - **Keywords**: words or phrases in the title or abstract, such as
+     `optical tweezers, Rydberg atoms`. One match is enough.
+   - **Followed authors**: such as `Ada Lovelace, A. Einstein`. Their papers
+     come first, also without a keyword.
+   - **Muted phrases**: such as `review, survey`. Papers with these phrases
+     stay hidden, whoever wrote them.
+3. Press **Find papers**.
+
+Leave keywords and authors empty to see the newest 25 papers in your
+categories. You can change all of this later under **Preferences**, the
+sliders button at the top right.
+
+## Read your papers
+
+Switch between two views at the top right. Each device remembers its own
+choice, so a phone can show the feed while your computer shows the list.
+
+- **Feed view** shows each paper as a post. Press **more** to read the whole
+  abstract, or the small circles to see all authors.
+- **List view** shows one paper per line. Press the small arrow, or the line
+  beside the title, to open the abstract.
+
+![The list: one paper per line with authors, category and actions, and one line open to show its abstract](docs/list.webp)
+
+In both views:
+
+| To do this | Do this |
+|---|---|
+| See only one author or topic | Press the name or topic, beside the feed or above the papers. Press it again to see everything |
+| Search titles, authors and abstracts | Type in **Filter papers** |
+| See an earlier day | Press the date and choose another one, or press **Show earlier papers** at the end |
+| Look for new papers now | Press **Refresh** |
+| Open the paper on arXiv | Press its title |
+
+It works on phones and follows Gamma's theme and language (English and
+Chinese).
+
+![Three phones: the feed, the list, and saved papers in the dark theme](docs/phones.webp)
+
+## Like, save or add to library
+
+| Button | Use it for | Where the paper goes |
+|---|---|---|
+| **Like** | Papers you enjoyed | The **Liked** tab |
+| **Save** | Papers to read later | The **Saved** tab |
+| **Add to library** | Papers to read and annotate now | Your current Gamma workspace, as a PDF |
+
+Gamma keeps your last 30 daily lists. Liked and saved papers stay until you
+press the button again. Both are private to your account and the same on
+all your devices. If your workspace is shared, a paper you add to the
+library is visible to its members.
+
+## Get a daily reminder
+
+Under **Preferences**, turn on **Daily Inbox reminder**, choose a time and
+time zone, such as `America/Los_Angeles`, and press **Save and refresh**.
+Gamma then checks arXiv every day, also when no browser is open. You get one
+Inbox message if there are new papers and none if there aren't. The Gamma
+server has to be running for this.
+
+## Export your data
+
+Under **Preferences → Your data**, press **Export my data** to download one
+JSON file. **Copy instead** puts the same text on the clipboard, for a phone
+app that doesn't offer downloads.
+
+![Preferences with the categories, keywords, authors, reminder and the export button](docs/preferences.webp)
+
+The file holds everything the extension stores about you:
+
+```json
+{
+  "format": "daily-arxiv-export",
+  "formatVersion": 1,
+  "exported": "2026-12-24T08:00:00.000Z",
+  "preferences": { "categories": ["quant-ph"], "authors": [], "topics": [], "exclude": [], "zone": "UTC", "schedules": {} },
+  "papers": [
+    { "id": "2612.01234", "title": "…", "authors": ["…"], "abstract": "…",
+      "url": "https://arxiv.org/abs/2612.01234", "liked": "2026-12-24T07:30:00+00:00", "saved": "" }
+  ],
+  "lists": [
+    { "date": "2026-12-24", "scanned": 239, "matched": 7, "papers": [{ "id": "2612.01234", "title": "…" }] }
+  ]
+}
+```
+
+`papers` holds the papers you liked or saved, with the time you did so. An
+empty time means that you didn't. `lists` holds your daily lists with their
+papers. The example leaves out some fields.
+
+## Privacy
+
+- To find papers, Gamma sends arXiv only your categories. A paper you open or
+  add to your library is loaded from arXiv too.
+- Your authors, keywords, muted phrases, likes and saves never leave your
+  Gamma server.
+- Everything is stored in your own account on that server.
+- To delete it, turn the extension off in **Settings → Extensions** and
+  press **Clear data**. Papers in your library stay.
+
+## Questions
+
+**Why do I see few papers, or none?** arXiv publishes nothing on some days,
+such as weekends. Otherwise try broader keywords or more categories. A paper
+that was on an earlier list isn't shown again.
+
+**How are papers chosen?** Daily arXiv reads the
+[arXiv news feed](https://info.arxiv.org/help/rss.html) of your categories
+and keeps new papers and cross-listings that match an author or a keyword.
+Followed authors come first, then matches in the title, then the newest.
+Each check adds up to 25 papers. There is no AI and no quality score.
+
+**Why is there a paper by someone I don't follow?** An initial matches every
+first name that starts with it: `A. Einstein` also finds Anna Einstein.
+Enter the first and last name to narrow it down.
+
+**What if I miss a day?** arXiv's feed holds only the latest announcement,
+so papers from a missed day don't show up later. Turn on the daily reminder
+and the server checks for you.
+
+**Why does a formula look like `$\foo{x}$`?** Common formulas are drawn. The
+rest stay as their authors typed them.
+
+**Why is it gone after I updated Gamma?** Gamma 0.5.2 included a copy of
+Daily arXiv 0.2.1. Later versions don't. [Install it](#install) once and turn
+it on again. Your preferences and lists are still there, and later updates of
+Gamma leave the extension alone.
+
+**How do I get a button in the top bar?** In **Settings → Extensions**, turn
+on **Show on the top bar** for Daily arXiv. It may be a pin without a label.
+
+## Update or go back
+
+An admin opens **Extensions…** and selects **Daily arXiv**.
+
+- **Update:** press **Update…** when it is offered. Preferences, lists, likes
+  and saves stay.
+- **Go back:** open **Versions** and install an older one. Versions before
+  0.3.0 have no feed, likes, saves or export. Your likes and saves are kept
+  and return with 0.3.0.
+
+## Install by hand
+
+For Gamma 0.5.2, or to run your own changed copy. You need access to the
+computer that runs the Gamma server. Extensions run as trusted code there, so
+read the code first.
 
 ```sh
 export GAMMA_EXTENSIONS_DIR="$HOME/gamma-extensions"
@@ -32,66 +190,40 @@ mkdir -p "$GAMMA_EXTENSIONS_DIR"
 git clone https://github.com/tim4431/gamma-daily-arxiv.git "$GAMMA_EXTENSIONS_DIR/daily-arxiv"
 ```
 
-An unpacked copy of this directory works too. Set that environment variable
-on the **Gamma server process** and restart it. It replaces the default
-package directory, so include any other packages you want to keep. The
-server reads the manifest and code once at startup. Reload Gamma after an
-update. A read-only mount works.
+Set `GAMMA_EXTENSIONS_DIR` for the Gamma server process and restart it. A
+copy in this folder takes the place of any other copy of Daily arXiv. To
+update it, run `git pull` in the folder, restart Gamma and reload the browser.
 
-Installed packages run as trusted code in the Gamma server and browser.
-The checkout contains no credentials or reader data. Preferences and
-recent editions belong to each reader’s account in the server’s
-`users.db`. Updating or replacing the folder preserves them. To remove them,
-disable the extension in Settings and choose **Clear data**. Papers saved
-to a library remain there.
+**With Docker**, the container also has to see that folder. In
+`docker-compose.yml`, add one line under the `volumes` of the Gamma service
+and one under its `environment`. Then run `docker compose up -d`.
 
-## Find papers
+```yaml
+    volumes:
+      - ${HOME}/gamma-extensions:/opt/gamma-extensions:ro
+    environment:
+      GAMMA_EXTENSIONS_DIR: /opt/gamma-extensions
+```
 
-1. Choose up to ten case-sensitive arXiv categories. Start with the four
-   physics categories or try `cs.LG, cs.AI`.
-2. Enter authors, keywords and any phrases to mute. Separate entries with
-   commas. For example, `optical tweezers, Rydberg atoms` finds either
-   phrase in a title or abstract. A followed author qualifies a paper
-   independently of the keywords. Muted phrases always win. Leave both
-   positive lists empty for recent announcements across those categories.
-3. Choose **Find papers**. Use the date picker for older lists. **Add to
-   library** opens the normal Gamma import in the current workspace. Choose
-   a private workspace first if you want to keep the paper private.
-4. Under **Preferences** switch on **Daily Inbox reminder** and choose a
-   local time and IANA zone such as `America/Los_Angeles`. Use an
-   always-running server for unattended checks. Empty runs stay quiet.
-   **Refresh** is manual and sends no reminder.
-
-## How selection works
-
-Daily arXiv reads the [arXiv Atom news feed](https://info.arxiv.org/help/rss.html)
-for the selected categories. The request contains no watchlist names or
-keywords. The extension considers new announcements and cross-listings,
-skips revisions, merges duplicate base IDs and omits papers shown on earlier
-dates in the retained history. A title match outranks a match only in the
-abstract. Followed authors come first. Within a tie, newer arXiv IDs come
-first. Up to 25 results are shown with their reasons. This is an interest
-filter, with no model or citation-based quality assessment.
-
-A refresh replaces that date’s list. The extension keeps 30 successful daily
-editions, including empty ones. A failed request keeps the previous list.
-Public responses can be reused for 15 minutes. The feed holds the current
-announcement batch, so an offline server can miss announcements. A name
-with initials can match several people. Enter a full name to narrow it.
+This version needs extension API 2, which Gamma 0.5.2 and later have. For
+API 1, use commit `0c95daa`.
 
 ## Develop
 
+There is nothing to build or install. `server.py` fetches and picks papers
+and stores likes and saves. `ui.js` is a plain browser module that uses
+Gamma's own React. `ui.css` styles only this view. `gamma.json` is the
+manifest. Keep its id, `daily-arxiv`.
+
 ```sh
-python -m unittest -v
+python3 -m unittest   # picking, storing, likes and saves
+node --test           # drawing names and formulas, and the export
 ```
 
-Tests use synthetic feeds and the standard library. The manifest is
-`gamma.json`. The `refresh` action in `server.py` handles selection,
-history, deduplication and delivery. The component in `ui.js` uses the
-host’s React and `ui.css` scopes styles to that view. Keep the id
-`daily-arxiv` stable on updates.
+The tests use invented papers and no network. See
+[how to build a Gamma extension](https://github.com/tim4431/gamma/blob/main/docs/extensions/README.md).
 
-The workflow was inspired by
-[dailyarxiv_bot](https://github.com/AVKGitHub1/dailyarxiv_bot).
-This implementation was written independently. Data is supplied by arXiv.
-This extension is not affiliated with or endorsed by arXiv.
+The idea came from [dailyarxiv_bot](https://github.com/AVKGitHub1/dailyarxiv_bot).
+The code was written independently. Thank you to arXiv for use of its open
+access interoperability. This extension isn't affiliated with or endorsed by
+arXiv.

@@ -9,9 +9,13 @@ ARXIV = "{http://arxiv.org/schemas/atom}"
 DC = "{http://purl.org/dc/elements/1.1/}"
 DEFAULT_CATEGORIES = ["quant-ph", "physics.atom-ph", "cond-mat.quant-gas", "physics.optics"]
 CATEGORY = re.compile(r"[a-z][a-z-]{0,24}(?:\.[a-zA-Z][\w-]{0,23})?", re.ASCII)
-PAPER_ID = re.compile(r"oai:arXiv\.org:(\d{4}\.\d{4,5}|[a-z.-]+/\d{7})(?:v\d+)?", re.I)
+BASE_ID = r"\d{4}\.\d{4,5}|[a-z.-]+/\d{7}"
+PAPER_ID = re.compile(rf"oai:arXiv\.org:({BASE_ID})(?:v\d+)?", re.I)
 LIMIT = 25
 HISTORY = 30
+MARKS = ("liked", "saved")
+SNAPSHOT = {"id": str, "title": str, "abstract": str, "authors": list, "authorCount": int, "categories": list,
+            "followed": list, "matches": list}
 
 
 def _terms(value, field, limit=50):
@@ -78,7 +82,11 @@ def parse_feed(raw):
         key = match[1]
         summary = entry.findtext(ATOM + "summary", "")
         summary = re.sub(r"^arXiv:\S+\s+Announce Type:.*?\s+Abstract:\s*", "", summary, count=1, flags=re.S)
-        authors = [name.strip() for name in entry.findtext(DC + "creator", "").split(",") if name.strip()]
+        creators = entry.findtext(DC + "creator", "")
+        # Some names come with an affiliation, which can hold commas and brackets itself.
+        while (bare := re.sub(r"\s*\([^()]*\)", "", creators)) != creators:
+            creators = bare
+        authors = [name.strip() for name in creators.split(",") if name.strip()]
         categories = [cat.get("term") for cat in entry.findall(ATOM + "category") if cat.get("term")]
         if key in papers:
             previous = papers[key]["categories"]
@@ -121,13 +129,17 @@ def refresh(ctx, args):
     raw = ctx.fetch_metadata(url, cache_seconds=900, min_interval=3, rate_group="arxiv.org")
     papers, capped = parse_feed(raw)
 
-    # A manual refresh replaces today's picks. Only older editions count
-    # towards deduplication, including editions from the first API.
+    # Another check today picks again. Only older editions count towards
+    # deduplication, including editions from the first API.
     day = ctx.now.date().isoformat()
     dates = {key for key in ctx.storage if re.fullmatch(r"\d{4}-\d{2}-\d{2}", key)}
     seen = {paper["id"] for date in dates if date < day for paper in ctx.storage[date]["papers"]}
     picked, matched = shortlist(papers, settings, seen)
-    ctx.storage[day] = {"papers": picked, "scanned": len(papers), "matched": matched,
+    # The feed holds one announcement. Keep what a check found in the one before.
+    today, listed = ctx.storage.get(day, {}), {paper["id"] for paper in papers}
+    kept = [paper for paper in today.get("papers", ()) if paper["id"] not in listed
+            and today.get("categories") == settings["categories"] and shortlist([paper], settings, seen)[0]]
+    ctx.storage[day] = {"papers": picked + kept, "scanned": len(papers) + len(kept), "matched": matched + len(kept),
                         "capped": capped, "categories": settings["categories"]}
     for expired in sorted(dates | {day}, reverse=True)[HISTORY:]:
         del ctx.storage[expired]
@@ -137,4 +149,44 @@ def refresh(ctx, args):
         ctx.notify(f"{count} new paper{'s' if count != 1 else ''}", target=day)
 
 
-actions = {"refresh": refresh}
+def _snapshot(paper):
+    """Keep what a card shows. The page supplies the paper, because the list it came from may have expired."""
+    if (not isinstance(paper, dict) or any(type(paper.get(key)) is not kind for key, kind in SNAPSHOT.items())
+            or not re.fullmatch(BASE_ID, paper["id"], re.I)
+            or any(not isinstance(value, str) for key, kind in SNAPSHOT.items() if kind is list for value in paper[key])):
+        raise ValueError("Choose a paper from your lists.")
+    return {key: paper[key] for key in SNAPSHOT}
+
+
+def mark(ctx, args):
+    """Like or save a paper, or take either back. Return the entry this leaves, or None.
+    Repeating a call changes nothing, so it is safe to retry."""
+    paper = _snapshot(args.get("paper"))
+    changes = {name: args[name] for name in MARKS if name in args}
+    if not changes or any(type(value) is not bool for value in changes.values()):
+        raise ValueError("Choose whether to like or save this paper.")
+    # An id starts with its year and month. A value per month keeps years of
+    # papers within the size limit of one value and the number of keys.
+    shelf = "library/" + paper["id"].rsplit("/", 1)[-1][:4]
+    data = ctx.storage.get(shelf, {"dataVersion": 1, "papers": {}})
+    if data.get("dataVersion") != 1:
+        raise ValueError("A newer Daily arXiv wrote this list. Update the extension to change it.")
+    before = data["papers"].get(paper["id"])
+    entry = dict(before or {**paper, "liked": "", "saved": ""})
+    for name, on in changes.items():
+        # The first time counts, also when two devices send the same change.
+        entry[name] = (entry[name] or ctx.now.isoformat(timespec="seconds")) if on else ""
+    after = entry if any(entry[name] for name in MARKS) else None
+    if after == before:
+        return after
+    papers = {key: value for key, value in data["papers"].items() if key != paper["id"]}
+    if after:
+        papers[paper["id"]] = after
+    if papers:
+        ctx.storage[shelf] = {**data, "papers": papers}
+    else:
+        del ctx.storage[shelf]
+    return after
+
+
+actions = {"refresh": refresh, "mark": mark}
