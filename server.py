@@ -1,6 +1,8 @@
-"""Daily arXiv for Gamma. Only the selected categories leave the server,
-and, with the AI options on, what the reader's own model gets to read."""
+"""Daily arXiv for Gamma. The selected categories leave the server and, once
+the reader asks for it, the library papers to find on arXiv, an author's name
+for Wikidata, and what the reader's own AI model gets to read."""
 
+import json
 import re
 from datetime import date, datetime, time, timedelta, timezone
 from itertools import chain
@@ -9,9 +11,11 @@ from xml.etree import ElementTree as ET
 from zoneinfo import ZoneInfo
 
 if __package__:  # Gamma loads the entry point as a package.
-    from . import writing
+    from . import pairing, people, writing
     from .ranking import cards, follows, history_examples, shortlist
 else:  # Standalone tests.
+    import pairing
+    import people
     import writing
     from ranking import cards, follows, history_examples, shortlist
 
@@ -21,7 +25,9 @@ DC = "{http://purl.org/dc/elements/1.1/}"
 SEARCH = "{http://a9.com/-/spec/opensearch/1.1/}"
 DEFAULT_CATEGORIES = ["quant-ph", "physics.atom-ph", "cond-mat.quant-gas", "physics.optics"]
 CATEGORY = re.compile(r"[a-z][a-z-]{0,24}(?:\.[a-zA-Z][\w-]{0,23})?", re.ASCII)
-BASE_ID = r"\d{4}\.\d{4,5}|[a-z.-]+/\d{7}"
+# Year and month, then four digits until 2014 and five since. arXiv answers
+# a whole request with an error when one number can't exist.
+BASE_ID = r"(?:0[7-9]|1[0-4])(?:0[1-9]|1[0-2])\.\d{4}|(?:1[5-9]|[2-9]\d)(?:0[1-9]|1[0-2])\.\d{5}|[a-z.-]+/\d{7}"
 PAPER_ID = re.compile(rf"(?:oai:arXiv\.org:|https?://arxiv\.org/abs/)({BASE_ID})(?:v\d+)?", re.I)
 DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
 LANGUAGE = re.compile(r"[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*")
@@ -129,7 +135,8 @@ def parse_search(raw):
     papers = [_paper(entry, entry.findtext(ATOM + "summary", ""),
                      [" ".join(name.text.split()) for name in entry.iterfind(f"{ATOM}author/{ATOM}name") if name.text])
               for entry in entries]
-    return papers, total > len(entries)
+    return papers, total > len(entries), {paper["id"]: " ".join(entry.findtext(ARXIV + "doi", "").split())
+                                          for paper, entry in zip(papers, entries)}
 
 
 def _search(ctx, **query):
@@ -156,7 +163,7 @@ def _listed_on(ctx, day, categories):
     start, end = (f"{at:%Y%m%d%H%M}" for at in window(day))
     anywhere = " OR ".join("cat:" + category for category in sorted(categories))
     return _search(ctx, search_query=f"({anywhere}) AND submittedDate:[{start} TO {end}]",
-                   sortBy="submittedDate", sortOrder="descending")
+                   sortBy="submittedDate", sortOrder="descending")[:2]
 
 
 # ------------------------------------------------------------------- Lists
@@ -308,7 +315,7 @@ def _lookup(ctx, ids, settings):
             found.setdefault(paper["id"], paper)
     missing = sorted(ids - found.keys())
     if missing:
-        papers, _ = _search(ctx, id_list=",".join(missing))
+        papers, *_ = _search(ctx, id_list=",".join(missing))
         found |= {paper["id"]: paper for paper in cards(papers, settings)}
     return found
 
@@ -324,6 +331,16 @@ def _papers_by_id(ctx, ids):
     return [found[key] for key in ids]
 
 
+def _set_marks(ctx, paper, changes):
+    def change(before):
+        entry = {**(before or {**paper, "liked": "", "saved": ""}), **_notes(paper)}
+        for name, on in changes.items():
+            # The first time counts, also when two devices send the same change.
+            entry[name] = (entry[name] or ctx.now.isoformat(timespec="seconds")) if on else ""
+        return entry if any(entry[name] for name in MARKS) else None
+    return _on_shelf(ctx, paper["id"], change)
+
+
 def mark(ctx, args):
     """Like or save papers, or take either back. The page sends one ``paper``
     and gets the entry this leaves, or None. The chat sends ids as ``papers``.
@@ -332,19 +349,43 @@ def mark(ctx, args):
     if not changes or any(type(value) is not bool for value in changes.values()):
         raise ValueError("Choose whether to like or save this paper.")
     chosen = [args["paper"]] if "paper" in args else _papers_by_id(ctx, args.get("papers") or [])
-    left = []
-    for paper in map(_snapshot, chosen):
-        def change(before):
-            entry = {**(before or {**paper, "liked": "", "saved": ""}), **_notes(paper)}
-            for name, on in changes.items():
-                # The first time counts, also when two devices send the same change.
-                entry[name] = (entry[name] or ctx.now.isoformat(timespec="seconds")) if on else ""
-            return entry if any(entry[name] for name in MARKS) else None
-        left.append(_on_shelf(ctx, paper["id"], change))
+    left = [_set_marks(ctx, paper, changes) for paper in map(_snapshot, chosen)]
     if "paper" in args:
         return left[0]
     return [{"id": paper["id"], "title": paper["title"], **{name: bool(entry and entry[name]) for name in MARKS}}
             for paper, entry in zip(chosen, left)]
+
+
+def pair(ctx, args):
+    """Find papers of the reader's library on arXiv. Answers for the ones it
+    finds, by the key the page gave them. Up to 100 papers with their arXiv
+    number, of which up to ten without one: these take a search."""
+    asked = pairing.read(args.get("papers"))
+    named = [paper for paper in asked if paper["arxiv"]]
+    others = {paper["key"]: paper for paper in asked if not paper["arxiv"]}
+    if len(others) > pairing.BATCH or any(not re.fullmatch(BASE_ID, paper["arxiv"], re.I) for paper in named):
+        raise ValueError(f"Send arXiv numbers such as 2601.12345, and up to {pairing.BATCH} papers without one.")
+    settings, pairs = validate(ctx.settings), {}
+    known = _lookup(ctx, [paper["arxiv"] for paper in named], settings)
+    for paper in named:
+        if paper["arxiv"] in known:
+            pairs[paper["key"]] = pairing.numbered(paper, known[paper["arxiv"]])
+    clauses = list(filter(None, map(pairing.clause, others.values())))
+    if clauses:
+        papers, _, dois = _search(ctx, search_query=" OR ".join(clauses), max_results=pairing.RESULTS)
+        found = [{**paper, "doi": dois[paper["id"]]} for paper in cards(papers, settings)]
+        pairs |= {key: match for key, paper in others.items() if (match := pairing.best(paper, found))}
+    return {key: {**match, "paper": _snapshot(match["paper"])} for key, match in pairs.items()}
+
+
+def save(ctx, args):
+    """Save the papers the reader paired with the library, all at once."""
+    asked = args.get("papers")
+    if not isinstance(asked, list) or not 0 < len(asked) <= 100:
+        raise ValueError("Send 1 to 100 papers.")
+    for paper in [_snapshot(paper) for paper in asked]:   # none, if one of them is wrong
+        _set_marks(ctx, paper, {"saved": True})
+    return len(asked)
 
 
 def follow(ctx, args):
@@ -362,6 +403,41 @@ def follow(ctx, args):
                 settings[field] = [*settings[field], name]
     ctx.configure(settings)
     return {"authors": settings["authors"], "topics": settings["topics"]}
+
+
+def link(ctx, args):
+    """Keep which Google Scholar profile belongs to an author."""
+    links = people.read(args.get("people"))
+
+    def change(data):
+        data = data or {"dataVersion": 1, "people": {}}
+        if data.get("dataVersion") != 1:
+            raise ValueError("A newer Daily arXiv wrote this list. Update the extension to change it.")
+        kept = {name: {"scholar": profile} for name, profile in links.items() if profile}
+        kept = {name: entry for name, entry in data["people"].items() if name not in links} | kept
+        if len(kept) > people.MOST:
+            raise ValueError(f"You can link up to {people.MOST} profiles.")
+        return {**data, "people": kept} if kept else None
+
+    ctx.save("people", change)
+
+
+def profiles(ctx, args):
+    """Suggest profiles for one author. Wikidata gets this name, once the reader asks."""
+    name = args.get("name")
+    if not isinstance(name, str) or not 0 < len(name.strip()) <= 100:
+        raise ValueError("Name an author.")
+
+    def ask(**query):
+        url = "https://www.wikidata.org/w/api.php?" + urlencode({"format": "json", **query})
+        try:
+            return json.loads(ctx.fetch_metadata(url, cache_seconds=3600, min_interval=1, rate_group="wikidata.org"))
+        except json.JSONDecodeError:
+            raise
+        except ValueError as exc:   # Wikidata also refuses Gamma 0.5.6 and older
+            raise ValueError(f"{exc} You can search Google Scholar and paste the link instead.") from exc
+
+    return people.candidates(ask, name, _language(ctx, args))
 
 
 def papers(ctx, args):
@@ -512,4 +588,5 @@ def restore(ctx, args):
 
 
 actions = {"refresh": refresh, "papers": papers, "mark": mark, "follow": follow, "summaries": summaries,
-           "summary": summary, "figure": figure, "restore": restore}
+           "summary": summary, "figure": figure, "restore": restore, "pair": pair, "save": save,
+           "link": link, "profiles": profiles}

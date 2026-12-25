@@ -1,7 +1,7 @@
 // node --test : how texts from arXiv are drawn, and what an export holds.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { collectData, excerpt, explanation, follower, holdsFigure, libraryTitles, loadExport, nextWeekday, plain, quoted, readExport, same, typeset } from "./ui.js";
+import { addWords, arxivNumber, collectData, cslPapers, excerpt, explanation, follower, holdsFigure, libraryTitles, loadExport, lookUp, nextWeekday, plain, profileIn, profiles, quoted, readExport, same, typeset } from "./ui.js";
 
 const h = (type, props, ...children) => ({ type, props: { children: children.length > 1 ? children : children[0] } });
 // Marks superscripts, subscripts and letters in a formula, e.g. ^{2} and /x/.
@@ -99,6 +99,11 @@ test("the export holds the choices of the reader and nothing arXiv has", async (
     preferences: { categories: ["quant-ph"], authors: ["Ada Li"], zone: "UTC", schedules: { refresh: "0 8 * * *" } },
     papers: [{ id: "2612.00001", title: "Kept", liked: "2026-12-24T08:00:00+00:00" }],
   });
+  values.people = { dataVersion: 1, people: { "Ada Li": { scholar: "AbCdEfGhIjKl" } } };
+  assert.deepEqual((await collectData(gamma)).profiles, { "Ada Li": "AbCdEfGhIjKl" });
+  values.people.dataVersion = 2;
+  await assert.rejects(collectData(gamma), /newer Daily arXiv/);
+  values.people.dataVersion = 1;
   values["library/2612"].dataVersion = 2;
   await assert.rejects(collectData(gamma), /newer Daily arXiv/);
 });
@@ -121,6 +126,12 @@ test("a file loads in parts, the first format too, and replaces the preferences 
   assert.deepEqual(calls, [configure]);
   const { lists, ...current } = { ...data, formatVersion: 2 };
   assert.equal(readExport(JSON.stringify(current)).papers.length, 150);
+  calls.length = 0;
+  gamma.backend.call = async (name, args) => { calls.push([name, args]); return []; };
+  const people = { "Ada Li": "https://scholar.google.com/citations?user=AbCdEfGhIjKl", "Bo Yu": null, "Mei Yu": "none" };
+  await loadExport(gamma, readExport(JSON.stringify({ ...data, papers: papers.slice(0, 1), profiles: people })), true, "zh");
+  assert.deepEqual(calls.map(([name]) => name), ["link", "restore", "configure"], "what can be refused comes before the papers");
+  assert.deepEqual(calls[0][1], { people: { "Ada Li": "AbCdEfGhIjKl" } });
   const damaged = JSON.stringify({ ...current, preferences: { ...data.preferences, authors: null } });
   for (const bad of ["{", "[]", '{"format":"other"}', damaged]) assert.throws(() => readExport(bad), /Daily arXiv exported/);
   assert.throws(() => readExport(JSON.stringify({ ...data, formatVersion: 3 })), /newer Daily arXiv/);
@@ -154,4 +165,54 @@ test("reading a page stops after its first whole figure", () => {
   assert.equal(holdsFigure(table + open), false);
   assert.equal(holdsFigure('<figure class="ltx_figure"><svg></svg></figure>'), false);
   assert.equal(holdsFigure(table + open + "<figcaption>Light</figcaption></figure>"), true);
+});
+
+test("a list of names splits at any comma, line or tab and keeps each once", () => {
+  assert.deepEqual(addWords(["Jun Ye"], " Ada  Li,jun ye，Mei Yu;Leo Diaz\n\tAna Chen、, "), ["Jun Ye", "Ada Li", "Mei Yu", "Leo Diaz", "Ana Chen"]);
+  assert.deepEqual(addWords(["Jun Ye"], " , "), ["Jun Ye"]);
+});
+
+test("an arXiv number is read from ids, links, DOIs and file names, without its version", () => {
+  for (const value of ["2601.12345", "arXiv:2601.12345v2", "https://arxiv.org/pdf/2601.12345v3.pdf", "http://www.arxiv.org/html/2601.12345", "10.48550/arXiv.2601.12345"]) assert.equal(arxivNumber(value), "2601.12345", value);
+  assert.equal(arxivNumber("", undefined, "https://arxiv.org/abs/math.GT/0309136v1"), "math/0309136");
+  assert.equal(arxivNumber("quant-ph/0101012"), "quant-ph/0101012");
+  assert.equal(arxivNumber("arXiv:1412.1234"), "1412.1234");
+  for (const value of ["10.1103/PhysRevLett.121.123603", "https://example.org/2601.12345", "2601.123456", "2613.12345", "2023.0415", "", null, 2601.12345]) assert.equal(arxivNumber(value), "", String(value));
+});
+
+test("a bibliography file gives papers with the names, DOI and number of its records", () => {
+  const papers = cslPapers([
+    { title: "Cold <i>atoms</i>", author: [{ given: "Ada", family: "Li" }, { given: "Jan", "non-dropping-particle": "van", family: "Berg" }, { literal: "The Team" }, null], issued: { "date-parts": [[2024, 1]] }, DOI: "https://doi.org/10.1/x" },
+    { title: " " }, null, { title: "Preprint", number: "arXiv:2601.00002" }, { title: "2601.00003v2.pdf" }, { title: "Cold_atoms.PDF" }, { title: "2023.0415.pdf" },
+  ]);
+  assert.deepEqual(papers[0], { key: "file:0", title: "Cold atoms", letters: "coldatoms", authors: ["Ada Li", "Jan van Berg", "The Team"], year: "2024", doi: "10.1/x", arxiv: "", place: "" });
+  assert.deepEqual(papers.slice(1).map(({ title, arxiv }) => [title, arxiv]), [["Preprint", "2601.00002"], ["2601.00003v2", "2601.00003"], ["Cold_atoms", ""], ["2023.0415", ""]]);
+  assert.equal(papers[3].letters, papers[0].letters);
+  assert.deepEqual(cslPapers({ title: "Not a list" }), []);
+});
+
+test("papers with a number are looked up together, the others and wrong numbers in small searches", async () => {
+  const paper = (key, arxiv) => ({ key, title: key + " title", authors: [], doi: "", arxiv });
+  const papers = [...Array.from({ length: 60 }, (_, i) => paper("n" + i, "2601." + String(i).padStart(5, "0"))), ...Array.from({ length: 11 }, (_, i) => paper("t" + i, ""))];
+  const asked = [], told = new Map();
+  await lookUp(papers, async (batch) => {
+    asked.push([batch.length, batch.filter(({ arxiv }) => arxiv).length]);
+    return Object.fromEntries(batch.filter(({ key }) => key !== "n3").map(({ key }) => [key, { paper: key }]));
+  }, (found) => { found.forEach(([{ key }, pair]) => { assert.ok(!told.has(key)); told.set(key, pair); }); return true; });
+  assert.deepEqual(asked, [[50, 50], [10, 10], [10, 0], [2, 0]]);
+  assert.equal(told.size, 71);
+  assert.equal(told.get("n3"), null);
+  asked.length = 0;
+  await lookUp(papers, async (batch) => { asked.push(batch.length); return {}; }, () => false);
+  assert.deepEqual(asked, [50], "a closed screen asks no more");
+  await lookUp([{ ...paper("2601.00001.pdf", "2601.00001"), title: "2601.00001v2" }], async ([{ title }]) => { assert.equal(title, ""); return {}; }, () => false);
+});
+
+test("a profile is read from its link, and its photo never goes to a mere namesake", () => {
+  assert.equal(profileIn("https://scholar.google.com/citations?hl=en&user=AbCd-fGh_jKl&view_op=list_works"), "AbCd-fGh_jKl");
+  assert.equal(profileIn(" AbCd-fGh_jKl "), "AbCd-fGh_jKl");
+  for (const value of ["", "https://scholar.google.com/citations?user=short", "https://scholar.google.com/citations?user=AbCdEfGhIjKlM", "Ada Lovelace"]) assert.equal(profileIn(value), "", value);
+  const { linked, linkedAs } = profiles({ "Ada M. Li": { scholar: "ada" }, "J. Ye": { scholar: "ye" } });
+  assert.deepEqual(["Ada Li", "J. Ye", "Bo Li"].map(linkedAs), ["Ada M. Li", "J. Ye", ""], "a link is removed under the name it has");
+  assert.deepEqual(["Ada M. Li", "Ada Li", "J. Ye", "Jun Ye", "A. Li", "Bo Li", "constructor"].map(linked), ["ada", "ada", "ye", "", "", "", ""]);
 });

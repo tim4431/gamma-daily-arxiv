@@ -9,7 +9,8 @@ cross-listings) and 15 paper pages, picked by hand.
 |---|---|---|
 | `rss.arxiv.org/atom/<categories>` | The latest announcement only. `published` holds the date of the list | Today |
 | `export.arxiv.org/api/query` with `submittedDate:[… TO …]` | Papers by the time they were submitted | An earlier day |
-| `export.arxiv.org/api/query` with `id_list=…` | These papers, without the ids arXiv doesn't have | A paper named in the chat, and an exported file (100 per request) |
+| `export.arxiv.org/api/query` with `id_list=…` | These papers, without the ids arXiv doesn't have | A paper named in the chat, an exported file and a library paper with a number (100 per request) |
+| `export.arxiv.org/api/query` with `doi:`, `ti:` and `au:` | Papers by what their authors entered | Which arXiv paper a library paper is, ten per request |
 
 arXiv closes at 14:00 in New York and lists on the next weekday what came in until
 then. So the list of a weekday holds the papers submitted between the closing times of the two
@@ -19,6 +20,32 @@ arXiv lists nothing on its holidays, and the papers then follow a day later.
 
 The search answers with an empty page now and then. `parse_search` treats that as an
 error, not as a day without papers.
+
+## Papers of the library
+
+`pairing.py` puts ten papers into one search. Each is asked for by its DOI, by the words of
+its title, and by its first and last author with any one word of the title. A look at real
+papers showed why:
+
+- Not every author enters the DOI once the paper is out, so a DOI alone misses papers.
+- A quoted title fails on a hyphen or a plural that differs. Single words don't.
+- A journal may change the title altogether. *Atom-by-atom assembly of defect-free
+  one-dimensional cold atom arrays* is *Cold Matter Assembled Atom-by-Atom* on arXiv. The same
+  first and last author with two shared words still finds it, and the reader confirms it.
+- A Greek letter can be all that sets two titles apart, and is TeX on arXiv and a plain letter
+  elsewhere. It counts when titles are compared, but isn't searched for.
+- arXiv answers a request for several numbers with an error if one can't exist, such as
+  `2023.0415`. So only numbers with a real month and the right length are sent.
+- One short, common title fills the answer with other papers. So a request takes up to 100
+  results, and a title of fewer than four words needs its first author too.
+
+## Google Scholar
+
+Scholar has no interface for programs, and its `robots.txt` keeps them off the profile
+photos. So the server never asks Scholar. The reader's browser shows the photo from
+Google's address like any picture on a page. Suggestions come from
+Wikidata, which holds the Scholar id of many researchers (property `P1960`) under a free license.
+It answers 403 to a program that doesn't say its name. Gamma does so since extension API 2.2.
 
 ## Figures
 

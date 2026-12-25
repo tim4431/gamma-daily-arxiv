@@ -7,6 +7,7 @@ from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
+import pairing
 import server
 
 
@@ -723,6 +724,160 @@ class TestRestore(unittest.TestCase):
         with self.assertRaises(ValueError):
             server.restore(ctx, {"papers": [], "settings": {"authors": "Zoe Quark"}})
         self.assertIn("hep-th/9901001", ctx.storage["library/9901"]["papers"])
+
+
+def result(key, title, names, doi=""):
+    authors = "".join(f"<author><name>{name}</name></author>" for name in names)
+    return (f"<entry><id>http://arxiv.org/abs/{key}v2</id><title>{title}</title><summary>Text.</summary>{authors}"
+            f"<arxiv:doi>{doi}</arxiv:doi></entry>")
+
+
+class TestLibraryPapers(unittest.TestCase):
+    """From a paper of the library to one on the saved list."""
+
+    ARXIV = {
+        "1806.00001": ("Control of Rydberg atom qubits", ["Ana Chen", "Bo Li", "Mei Yu"], "10.1103/PhysRevLett.1.2"),
+        "1607.00002": ("Cold matter assembled atom-by-atom", ["Tom Diaz", "Bo Li", "Mei Yu"], ""),
+        "1706.00003": ("Attention for everyone", ["Zoe Hall", "Leo Ortiz"], ""),
+        "2305.00004": ("Midcircuit readout", ["Jun Park"], ""),
+    }
+
+    def setUp(self):
+        self.asked = []
+        self.ctx = Context(fetch_metadata=self.fetch)
+
+    def fetch(self, url, **_options):
+        query = {name: values[0] for name, values in parse_qs(urlsplit(url).query).items()}
+        self.asked.append(query)
+        ids = query["id_list"].split(",") if "id_list" in query else self.ARXIV
+        return feed(*(result(key, *self.ARXIV[key]) for key in ids if key in self.ARXIV))
+
+    def pair(self, *papers):
+        found = server.pair(self.ctx, {"papers": [{"key": str(i), **paper} for i, paper in enumerate(papers)]})
+        return {int(key): (match["paper"]["id"], match["by"], match["sure"]) for key, match in found.items()}
+
+    def test_a_number_a_doi_and_a_title_pair_papers_and_doubtful_ones_wait_for_the_reader(self):
+        self.assertEqual(self.pair(
+            {"title": "Attention for Everyone.", "authors": ["Z. Hall"], "arxiv": "1706.00003"},
+            {"title": "Something else entirely", "authors": ["Ida Berg"], "arxiv": "2305.00004"},
+            {"title": "Unknown", "authors": [], "arxiv": "2312.99999"},
+            {"title": "", "authors": [], "arxiv": "2305.00004"},
+            {"title": "Quantum control", "authors": [], "doi": "10.1103/physrevlett.1.2"},
+            {"title": "Attention for <i>everyone</i>", "authors": ["Zoe Hall"]},
+            {"title": "Atom-by-atom assembly of cold atom arrays", "authors": ["Tom Diaz", "Mei Yu"]},
+            {"title": "Attention for everyone", "authors": ["Another Person"]},
+            {"title": "Laser cooling", "authors": ["Hal Metz"]},
+            {"title": "scan_0042.pdf", "authors": []},
+        ), {0: ("1706.00003", "number", True), 1: ("2305.00004", "number", False), 3: ("2305.00004", "number", True),
+            4: ("1806.00001", "doi", True), 5: ("1706.00003", "title", True), 6: ("1607.00002", "likeness", False),
+            7: ("1706.00003", "title", False)})
+        self.assertEqual([sorted(query) for query in self.asked],
+                         [["id_list", "max_results", "start"], ["max_results", "search_query", "start"]])
+
+    def best(self, title, authors, *found):
+        found = [{"id": str(i), "title": other, "authors": names} for i, (other, names) in enumerate(found)]
+        pair = pairing.best({"title": title, "authors": authors, "doi": ""}, found)
+        return pair and (int(pair["paper"]["id"]), pair["by"], pair["sure"])
+
+    def test_a_greek_letter_sets_titles_apart_in_tex_and_in_plain_text(self):
+        both = ((r"Order in $\beta$-RuCl$_3$", ["Ana Chen"]), (r"Order in $\alpha$-RuCl$_3$", ["Ana Chen"]))
+        for title in (r"Order in $\alpha$-RuCl$_3$", "Order in α-RuCl3", "Order in alpha-RuCl3", r"Order in \ensuremath{\alpha}-RuCl<sub>3</sub>"):
+            self.assertEqual(self.best(title, ["Ana Chen"], *both), (1, "title", True), title)
+        self.assertEqual(self.best(r"Order in $\varphi$", ["Ana Chen"], ("Order in ϕ", ["A. Chen"])), (0, "title", True))
+        # What arXiv makes of a symbol isn't known, so no search asks for it.
+        self.assertNotIn("alpha", pairing.clause({"title": "Order in α-RuCl3", "authors": ["Ana Chen"], "doi": ""}))
+
+    def test_the_same_title_is_sure_only_with_an_author_who_agrees(self):
+        steane = ("Quantum computing", ["Andrew Steane"])
+        self.assertEqual(self.best("Quantum computing", ["A. Steane"], ("Quantum computing", ["Li Zhang"]), steane), (1, "title", True))
+        self.assertEqual(self.best("Quantum computing", [], steane, steane), (0, "title", False))
+        self.assertEqual(self.best("Quantum computing", ["Ian Steane"], steane), (0, "title", False))
+        self.assertEqual(self.best("Quantum computing", ["Andrew Steane, Jr."], steane), (0, "title", True))
+
+    def test_a_search_is_only_words_names_and_a_doi(self):
+        self.pair({"title": 'Atoms") OR (all:"x', "authors": ["Ana (Chen"], "doi": '10.1/x" OR all:"y'},
+                  {"title": "Cooling", "authors": []})
+        query, = self.asked
+        self.assertNotRegex(query["search_query"], r'all:|"')
+        self.assertEqual(self.pair({"title": "123", "authors": ["Ana Chen"]}), {})
+        self.assertEqual(len(self.asked), 1)   # nothing to search for
+
+    def test_bad_requests(self):
+        paper = {"key": "a", "title": "T", "authors": []}
+        for papers in (None, [], ["a"], [{**paper, "key": ""}], [{**paper, "authors": "Ana"}], [{**paper, "authors": [1]}],
+                       [{**paper, "title": None}], [{**paper, "key": str(i)} for i in range(11)], [{**paper, "arxiv": "../x"}], [{**paper, "arxiv": "2023.0415"}], [{**paper, "arxiv": "2613.12345"}], [{**paper, "arxiv": "2601.00001"}] * 101):
+            with self.assertRaises(ValueError):
+                server.pair(self.ctx, {"papers": papers})
+        self.assertEqual(self.asked, [])
+
+    def test_saving_pairs_keeps_likes_and_the_first_time(self):
+        found = server.pair(self.ctx, {"papers": [{"key": "a", "arxiv": "1706.00003"}, {"key": "b", "arxiv": "2305.00004"}]})
+        papers = [found[key]["paper"] for key in "ab"]
+        server.mark(self.ctx, {"paper": papers[0], "liked": True})
+        self.assertEqual(server.save(self.ctx, {"papers": papers}), 2)
+        entry = self.ctx.storage["library/1706"]["papers"]["1706.00003"]
+        self.assertTrue(entry["liked"] and entry["saved"])
+        self.ctx.now += timedelta(days=1)
+        server.save(self.ctx, {"papers": papers})
+        self.assertEqual(self.ctx.storage["library/1706"]["papers"]["1706.00003"], entry)
+        kept = copy.deepcopy(self.ctx.storage)
+        for wrong in (None, [], papers * 51, [papers[0], {**papers[1], "id": "../x"}]):
+            with self.assertRaises(ValueError):
+                server.save(self.ctx, {"papers": wrong})
+        self.assertEqual(self.ctx.storage, kept)
+
+
+class TestProfiles(unittest.TestCase):
+    ADA, BO = "AbCdEfGhIjKl", "0123456789-_"
+
+    def test_links_are_kept_changed_and_removed(self):
+        ctx = Context()
+        server.link(ctx, {"people": {" Ada  Li ": self.ADA, "Bo Yu": self.BO}})
+        self.assertEqual(ctx.storage["people"], {"dataVersion": 1, "people": {"Ada Li": {"scholar": self.ADA}, "Bo Yu": {"scholar": self.BO}}})
+        server.link(ctx, {"people": {"Ada Li": self.BO, "Bo Yu": ""}})
+        self.assertEqual(ctx.storage["people"]["people"], {"Ada Li": {"scholar": self.BO}})
+        for wrong in (None, {}, [], {"": self.ADA}, {"Ada Li": "https://x"}, {"Ada Li": None}, {"x" * 101: self.ADA},
+                      {f"Name {i}": self.ADA for i in range(200)}):
+            with self.assertRaises(ValueError):
+                server.link(ctx, {"people": wrong})
+        server.link(ctx, {"people": {"Ada Li": ""}})
+        self.assertNotIn("people", ctx.storage)
+        ctx.storage["people"] = newer = {"dataVersion": 2, "people": {}}
+        with self.assertRaises(ValueError):
+            server.link(ctx, {"people": {"Ada Li": self.ADA}})
+        self.assertEqual(ctx.storage["people"], newer)
+
+    def test_suggestions_have_the_name_and_a_profile(self):
+        def person(label, *profiles, aliases=(), about="physicist"):
+            return {"labels": {"en": {"value": label}}, "aliases": {"en": [{"value": name} for name in aliases]},
+                    "descriptions": {"en": {"value": about}} if about else [],
+                    "claims": {"P1960": [{"mainsnak": {"datavalue": {"value": value}} if value else {}} for value in profiles]}}
+        people = {"Q1": person("Ada Li", self.ADA), "Q2": person("A. M. L.", "", self.BO, aliases=["Ada M. Li"], about=""),
+                  "Q3": person("Adam Lind", self.ADA), "Q4": person("Ada Li", "not a profile")}
+        asked = []
+
+        def fetch(url, **_options):
+            query = {name: values[0] for name, values in parse_qs(urlsplit(url).query).items()}
+            asked.append(query)
+            return json.dumps({"entities": people} if query["action"] == "wbgetentities"
+                              else {"query": {"search": [{"title": key} for key in people]}}).encode()
+        ctx = Context(fetch_metadata=fetch)
+        self.assertEqual(server.profiles(ctx, {"name": "Ada Li", "language": "zh-CN"}), [
+            {"profile": self.ADA, "name": "Ada Li", "about": "physicist"}, {"profile": self.BO, "name": "A. M. L.", "about": ""}])
+        self.assertEqual((asked[0]["srsearch"], asked[1]["languages"]), ("Ada Li haswbstatement:P1960", "zh|en|mul"))
+        self.assertEqual(ctx.storage, {})   # only the reader links one
+        for name in (None, " ", "x" * 101):
+            with self.assertRaises(ValueError):
+                server.profiles(ctx, {"name": name})
+        ctx.fetch_metadata = lambda url, **_options: b'{"error": {}}'
+        with self.assertRaisesRegex(ValueError, "Wikidata gave no usable"):
+            server.profiles(ctx, {"name": "Ada Li"})
+
+        def refused(url, **_options):
+            raise ValueError("Could not read www.wikidata.org.")
+        ctx.fetch_metadata = refused
+        with self.assertRaisesRegex(ValueError, "Could not read .* paste the link"):
+            server.profiles(ctx, {"name": "Ada Li"})
 
 
 if __name__ == "__main__":

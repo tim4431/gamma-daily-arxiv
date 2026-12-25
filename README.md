@@ -12,7 +12,7 @@ No arXiv account, API key or AI service is needed. If you use an AI model in
 Gamma, it can also [sum up papers and choose their figure](#figures-and-ai-summaries),
 and you can [ask about them in the chat](#ask-in-the-chat).
 
-Version 0.5 needs a Gamma newer than 0.5.5. On an older one, Gamma offers the
+Version 0.6 needs a Gamma newer than 0.5.5. On an older one, Gamma offers the
 latest version that works there.
 
 ## Install
@@ -41,7 +41,7 @@ Everyone else on that server presses **Enable and open** for themselves.
 
 1. Open **Daily arXiv** from the account menu. On a phone, it is under
    **More**.
-2. Enter what you want to follow. Separate entries with commas.
+2. Enter what you want to follow. Press Enter or a comma after each entry.
    - **arXiv categories**: where to look, such as `quant-ph, cs.LG`. Replace
      the ones already there. You can enter up to ten.
    - **Keywords**: words or phrases in the title or abstract, such as
@@ -52,6 +52,11 @@ Everyone else on that server presses **Enable and open** for themselves.
    - **Muted phrases**: such as `review, survey`. Papers with these phrases
      stay hidden, whoever wrote them.
 3. Press **Find papers**.
+
+**To move a list in or out**, paste names separated by commas, semicolons or
+lines into a field, and each becomes its own entry. **Copy** puts the whole list on
+the clipboard with commas. **Edit as text** turns it into plain text to change
+many at once. Press the × on an entry to remove it.
 
 Leave keywords and authors empty to start with the newest 25 papers in your
 categories. As you like or save papers, related work moves up. You can change
@@ -98,19 +103,34 @@ shows the connection. Pressing a keyword still filters to direct matches.
 
 ### Use papers already in your library
 
-Gamma's extension API can't list your workspace papers. You can choose a
-folder to use as a starting point, even before your first like.
+Put them on your **Saved** list, and the feed learns from them at the next check,
+even before your first like.
 
-1. In Gamma, export the folder with **Export → Bibliography → CSL JSON**.
-2. In Daily arXiv, open **Preferences → Import library titles** and choose
-   the JSON file. Expand **Library titles** to check the selection.
-3. Press **Save and refresh** (or **Find papers** on first use).
+1. Press **Add from library…** in the **Saved** tab or under **Preferences**.
+2. Choose papers, up to 200 at a time. You can filter by title, author or folder.
+3. Press **Find on arXiv**. Each paper of your library is shown beside the one
+   Daily arXiv found.
+4. Check the pairs, then press **Save**.
 
-The browser reads the file and keeps up to 100 distinct titles in file
-order, within 16 KiB. It skips empty titles and titles over 400 characters.
-Only the selected titles are saved in your private preferences. To update
-this snapshot, use **Replace library titles**. To forget it, press **Remove
-titles** and save. Neither action changes your library.
+![Papers of the library on the left, each with an arrow to the arXiv paper found for it, the reason they match, and a button to change it](docs/library.webp)
+
+| Label | What it means | Ticked for you? |
+|---|---|---|
+| **Same arXiv number**, **Same DOI**, **Same title and author** | It is this paper | Yes |
+| **Same title. Is it the same?** | Your library names no author, or another one | No, compare them first |
+| **Similar. Is it the same?** | The title differs. Journals often change it | No, compare them first |
+| **Same number, other title** | The number in your library may be wrong | No |
+| **Not found on arXiv** | It isn't there, or its title is too different | Press **Enter it** and give its number or link |
+
+**Change** replaces a wrong match. Your library itself stays as it is.
+
+Reading your library directly needs a Gamma newer than 0.5.6. On Gamma 0.5.6, export a
+folder with **Export → Bibliography → CSL JSON** and choose that file instead.
+
+**To use only the titles**, without saving papers or asking arXiv, choose such a file with
+**Preferences → Import titles only…**, then press **Save and refresh**. Daily arXiv
+keeps up to 100 titles of at most 400 characters, 16 KiB in all, in your
+preferences. **Replace library titles…** and **Remove titles** change that list.
 
 ## Follow people
 
@@ -125,6 +145,15 @@ authors marks the last author, who often leads the group. An envelope marks the
 corresponding author where the paper's page on arXiv names one. About one paper in
 three does. Also without following anyone, a like helps: a new paper with the same
 last author as one you liked moves up more than one that shares another author.
+
+**To add a photo and a link to Google Scholar**, press a name under **Preferences →
+Followed authors**. Paste the address of the person's profile, or press **Suggest
+profiles** and choose one. This is saved at once. In the feed view,
+the photo then stands beside the person's papers, and the name opens the profile. Follow the
+full first name for this, as `A. Lovelace` could be someone else.
+
+Suggestions come from Wikidata, which doesn't know everyone. Check them, as several people
+can share a name. They need a Gamma newer than 0.5.6. Pasting a link works on 0.5.6 too.
 
 Names are compared with care: `Jian-Wei Pan` also finds Jianwei Pan, and
 `Eric Ma` also finds Eric Y. Ma. Two people with the same name can't be told
@@ -187,10 +216,11 @@ Both are under **Preferences → Cards**.
 Figures come from the paper's web page on arXiv. A few papers have no such page
 and show no figure.
 
-The two AI settings use the model you set up in Gamma, and count towards your own
-bill or subscription. Gamma asks you before Daily arXiv may use it. You can change
-your answer, choose another model and see today's number of requests in
-**Settings → Extensions → Daily arXiv → Options**. One request sums up five
+**Which model is it?** The one you use in Gamma's chat, unless you choose another for
+Daily arXiv in **Settings → Extensions → Daily arXiv → Options → Permissions →
+Model**. It counts towards your own bill or subscription. Gamma asks you before Daily
+arXiv may use it. In the same place you can change your answer and see today's number of
+requests. Ranking and the other features use no AI model. One request sums up five
 papers, so a full list of 25 takes five. Gamma allows an extension 200 requests a day.
 
 Once you allowed AI, there is also a **Summarize** button below each abstract that has
@@ -232,12 +262,13 @@ server has to be running for this.
 
 Everything is under **Preferences → Your data**.
 
-- **Export my data** downloads one small JSON file with your preferences and the
-  papers you liked or saved. **Copy instead** puts the same text on the
+- **Export my data** downloads one small JSON file with your preferences, the
+  papers you liked or saved and the profiles you linked. **Copy instead** puts the same text on the
   clipboard, for a phone app that doesn't offer downloads.
 - **Load a file…** reads such a file, here or on another Gamma. First you see what
   is in it. **Load everything** replaces your preferences, adds the papers to
-  yours and gets today's list. **Only preferences** leaves your papers alone.
+  yours and gets today's list. **Only preferences** leaves your papers alone. Both add
+  the linked profiles.
 
 Loading never removes a paper.
 
@@ -255,6 +286,7 @@ The file holds only what you chose:
     "personalized": true, "figures": "first", "summaries": false, "saveOnAdd": false,
     "zone": "UTC", "schedules": { "refresh": "0 8 * * *" }
   },
+  "profiles": { "Ada Lovelace": "AbCdEfGhIjKl" },
   "papers": [
     { "id": "2612.01234", "title": "…", "liked": "2026-12-24T07:30:00+00:00" },
     { "id": "2612.04321", "title": "…", "saved": "2026-12-24T07:31:00+00:00" }
@@ -262,7 +294,8 @@ The file holds only what you chose:
 }
 ```
 
-`topics` are your keywords, `exclude` your muted phrases. `liked` and `saved` say when you
+`topics` are your keywords, `exclude` your muted phrases. `profiles` has the id in the
+address of each Google Scholar profile, and is missing if you linked none. `liked` and `saved` say when you
 pressed the button. The title is only there so that you can read the file.
 
 | Not in the file | How you get it back |
@@ -281,6 +314,12 @@ Files from version 0.3 and 0.4 load too. Their daily lists are left out.
 - To find papers, Gamma sends arXiv only your categories and, for an earlier
   day, its date. A paper you open or add to your library is loaded from arXiv too.
   When you load an exported file, Gamma asks arXiv for its papers by their numbers.
+- **Find on arXiv** sends arXiv the numbers of the library papers you chose. For a paper
+  without one, or with one arXiv doesn't know, it sends its DOI and words and names from
+  its title and authors.
+- **Suggest profiles** sends that author's name to Wikidata. Once you link a profile, your
+  browser loads its photo from Google, which then sees your network address and whose
+  photo it is. Remove the link or unfollow the person to stop this.
 - Your browser loads the figures from arXiv when a paper comes on the screen. arXiv
   then sees your network address and which paper it is, as if you had opened the
   paper there. **Figure: None** stops this. Your browser also reads the paper's page
@@ -386,7 +425,8 @@ API 2.0, run `git checkout v0.3.0` in that folder. For API 1, use commit `0c95da
 ## Develop
 
 There is nothing to build or install. `server.py` fetches papers, stores
-lists, likes and saves, and answers the chat. `writing.py` holds what the AI model is asked. `ranking.py` combines BM25-style keyword scoring,
+lists, likes and saves, and answers the chat. `writing.py` holds what the AI model is asked. `pairing.py` decides which arXiv paper a
+library paper is, and `people.py` finds Google Scholar profiles. `ranking.py` combines BM25-style keyword scoring,
 local phrase and acronym expansion, and TF-IDF cosine similarity to earlier
 papers. Repeated abstract words have diminishing returns. Selection also
 considers topic coverage and title overlap. All indexes are rebuilt on
@@ -394,9 +434,20 @@ refresh using the Python standard library. `ui.js` is a plain browser module tha
 Gamma's own React. It also reads the figures and corresponding authors from the papers' pages. `ui.css` styles only this view. `gamma.json` is the
 manifest. Keep its id, `daily-arxiv`.
 
+Everything is kept in the storage Gamma gives an extension, a private part of its
+SQLite database for each account, so there is no second database to back up. Its keys are:
+
+| Key | What it holds |
+|---|---|
+| `2026-12-24` | The list of a day, with the summaries and the figures the AI chose |
+| `library/2612` | The liked and saved papers with a number from that month, and when they were marked |
+| `people` | The Google Scholar profile of each linked author |
+
+Preferences are the extension's settings, a small JSON object.
+
 ```sh
-python3 -m unittest   # ranking, days, people, notifications, marks and AI requests
-node --test           # rendering, recommendation reasons, import and export
+python3 -m unittest   # ranking, days, people, notifications, marks, library papers and AI requests
+node --test           # rendering, recommendation reasons, lists, library papers, import and export
 ```
 
 The pictures and the tests use invented papers and people. The tests need no network. [What arXiv offers](docs/arxiv.md)

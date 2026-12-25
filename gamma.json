@@ -2,7 +2,7 @@
   "id": "daily-arxiv",
   "name": "Daily arXiv",
   "description": "Follow authors and topics across arXiv in a daily feed with figures. Like, save and search papers, and ask the AI chat to do it for you.",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "apiVersion": "^2.1.0",
   "icon": "book",
   "permissions": {
@@ -64,6 +64,10 @@
     },
     { "id": "summary", "title": "Summarize a paper" },
     { "id": "figure", "title": "Choose a figure" },
-    { "id": "restore", "title": "Load an export" }
+    { "id": "restore", "title": "Load an export" },
+    { "id": "pair", "title": "Find library papers on arXiv" },
+    { "id": "save", "title": "Save several papers" },
+    { "id": "link", "title": "Link a Google Scholar profile" },
+    { "id": "profiles", "title": "Look up Google Scholar profiles" }
   ]
 }
