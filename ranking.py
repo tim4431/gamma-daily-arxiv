@@ -11,6 +11,7 @@ from typing import NamedTuple
 LIMIT = 25
 DISCOVERIES = 5
 AUTHOR_BOOST = 0.15
+BYLINE = 20
 
 
 def _fold(value):
@@ -20,17 +21,46 @@ def _fold(value):
                    if not unicodedata.combining(c))
 
 
+_LETTERS = {"ss": "ß", "ae": "æ", "AE": "Æ", "oe": "œ", "OE": "Œ", "aa": "å", "AA": "Å",
+            "o": "ø", "O": "Ø", "l": "ł", "L": "Ł", "i": "i", "j": "j"}
+
+
 def _name(value):
-    # arXiv sometimes supplies TeX accents, e.g. Tom\'as or M{\"u}ller.
-    value = re.sub(r"""\\(?:['"^`~=.]|[vHcu]\s)\s*""", "", value)
+    # arXiv sometimes supplies TeX, e.g. Tom\'as, M{\"u}ller, Toma\v{z} or So{\l}tan.
+    value = re.sub(r"\\(ss|ae|AE|oe|OE|aa|AA|[oOlLij])(?![A-Za-z])\s*", lambda sign: _LETTERS[sign[1]], value)
+    value = re.sub(r"""\\(?:['"^`~=.]|[vucHkr](?![A-Za-z]))\s*""", "", value)
     return tuple(re.findall(r"[^\W_]+", _fold(value.replace("{", "").replace("}", ""))))
 
 
 def _matches(wanted, person):
-    if not wanted or not person or wanted[-1] != person[-1] or len(wanted) > len(person):
+    if not wanted or not person or wanted[-1] != person[-1]:
         return False
-    return all(a == b or (min(len(a), len(b)) == 1 and a[0] == b[0])
-               for a, b in zip(wanted[:-1], person[:-1]))
+    given, other = wanted[:-1], person[:-1]
+    # Jian-Wei Pan also signs as Jianwei Pan.
+    if "".join(given) == "".join(other):
+        return True
+    # A paper can leave out the middle initial of Eric Y. Ma.
+    if len(given) > len(other):
+        given = given[:1] + tuple(part for part in given[1:] if len(part) > 1)
+    return len(given) <= len(other) and all(a == b or (min(len(a), len(b)) == 1 and a[0] == b[0])
+                                            for a, b in zip(given, other))
+
+
+def follows(followed, name):
+    """Whether following ``followed`` covers a paper signed ``name``."""
+    return _matches(_name(followed), _name(name))
+
+
+def _byline(names, wanted):
+    """A list of reasonable size, even for huge collaborations. The people
+    this reader follows stay on it, and so does the last author, who often
+    leads the group."""
+    if len(names) <= BYLINE:
+        return names
+    keep = [i for i, name in enumerate(names) if any(_matches(want, _name(name)) for want in wanted)][:BYLINE - 1]
+    keep = {*keep, len(names) - 1}
+    keep.update(islice((i for i in range(len(names)) if i not in keep), BYLINE - len(keep)))
+    return [names[i] for i in sorted(keep)]
 
 
 def _regular_noun(word):
@@ -185,10 +215,13 @@ def _recommendations(papers, examples):
     # Unlike an explicit follow, a surname or initials alone are too
     # ambiguous to infer a preference. Limit the effect of large collaborations.
     def names(paper):
-        for author in paper.get("authors", [])[:20]:
+        for author in _byline(paper.get("authors", []), ()):
             parts = _name(author)
             if len(parts) >= 2 and len(parts[0]) > 1:
                 yield parts, author
+
+    def senior(paper):
+        return _name(paper["authors"][-1]) if paper.get("authors") else ()
 
     authors = defaultdict(list)
     library_titles = {}
@@ -214,7 +247,9 @@ def _recommendations(papers, examples):
             overlap = shared[i]
             author = people.get(i)
             similarity = sum(overlap.values())
-            score = weight * (similarity + (AUTHOR_BOOST if author else 0))
+            # The same last author on both is most often the same group.
+            boost = AUTHOR_BOOST * (1.5 if author and senior(paper) == senior(seed) else 1) if author else 0
+            score = weight * (similarity + boost)
             if score < 0.08:
                 continue
             strong, evidence = _evidence(overlap, similarity, author)
@@ -471,10 +506,30 @@ def _select(ranked):
     return picked
 
 
+def _wanted(settings):
+    return ([(author, _name(author)) for author in settings["authors"]],
+            _phrases(settings["topics"], variants=settings.get("personalized", True)))
+
+
+def _card(paper, title, abstract, authors, topics):
+    """What a card shows of a paper, and where it has the keywords."""
+    names = [_name(a) for a in paper["authors"]] if authors else []
+    fields = _topic_hits(title, abstract, topics)
+    return {**paper, "authors": _byline(paper["authors"], [want for _, want in authors]),
+            "authorCount": paper.get("authorCount", len(paper["authors"])),
+            "followed": [a for a, want in authors if any(_matches(want, other) for other in names)],
+            "matches": list(fields), "abstract": paper["abstract"][:5000]}, fields
+
+
+def cards(papers, settings):
+    """Papers the reader asked for by name. Nothing ranks or hides them."""
+    wanted = _wanted(settings)
+    return [_card(paper, _fold(paper["title"]), _fold(paper["abstract"]), *wanted)[0] for paper in papers]
+
+
 def shortlist(papers, settings, seen, examples=(), previous=(), past=()):
     personalized = settings.get("personalized", True)
-    authors = [(author, _name(author)) for author in settings["authors"]]
-    topics = _phrases(settings["topics"], variants=personalized)
+    authors, topics = _wanted(settings)
     exclude = _phrases(settings["exclude"], variants=personalized)
     candidates, hits = [], {}
     for paper in [*papers, *previous]:
@@ -485,13 +540,7 @@ def shortlist(papers, settings, seen, examples=(), previous=(), past=()):
         text = title + "\n" + abstract
         if any(muted.matches(text) for muted in exclude):
             continue
-        names = [_name(a) for a in paper["authors"]] if authors else []
-        followed = [a for a, want in authors if any(_matches(want, other) for other in names)]
-        fields = _topic_hits(title, abstract, topics)
-        hits[paper["id"]] = fields
-        # Keep the result reasonably sized even for huge collaborations.
-        result = {**paper, "authors": paper["authors"][:20], "authorCount": paper.get("authorCount", len(paper["authors"])),
-                  "followed": followed, "matches": list(fields), "abstract": paper["abstract"][:5000]}
+        result, hits[paper["id"]] = _card(paper, title, abstract, authors, topics)
         result.pop("recommendation", None)
         result.pop("abstractFocus", None)
         candidates.append(result)

@@ -2,13 +2,18 @@
 
 New arXiv papers from the people and topics you follow, plus recommendations
 based on your likes and saves, inside [Gamma](https://github.com/tim4431/gamma).
-Scroll the feed like social media or
-scan it line by line. Like and save papers, add them to your library, and
-let a daily check tell you when something new is out.
+Scroll the feed with a figure from each paper, or scan it line by line. Like and
+save papers, follow their authors, look up any earlier day, and let a daily check
+tell you when something new is out.
 
-![The feed: posts with authors, abstracts, and Like and Save buttons. The followed people and topics are listed beside it](docs/feed.webp)
+![The feed: a post by a followed author with an AI summary, a figure, and Like and Save buttons. The followed people and topics are listed beside it](docs/feed.webp)
 
-No arXiv account, API key or AI service is needed.
+No arXiv account, API key or AI service is needed. If you use an AI model in
+Gamma, it can also [sum up papers and choose their figure](#figures-and-ai-summaries),
+and you can [ask about them in the chat](#ask-in-the-chat).
+
+Version 0.5 needs a Gamma newer than 0.5.5. On an older one, Gamma offers the
+latest version that works there.
 
 ## Install
 
@@ -27,21 +32,10 @@ Everyone else on that server presses **Enable and open** for themselves.
 | No **Install…** button? | What to do |
 |---|---|
 | You see **Copy link for an admin** | You aren't an admin of this server. Send the link to someone who is |
-| You see a note about `GAMMA_EXTENSION_INSTALL` | You run the server yourself. Set `GAMMA_EXTENSION_INSTALL=1` for it and restart Gamma. With Docker, see [below](#allow-installs-with-docker) |
-| "This server does not allow GitHub installs" | Ask the person who runs the server to allow installs, as in the row above. Hosted servers, app store versions and the server inside the phone apps can't add extensions at all. There, connect to a server that can |
+| You see **Allow installs** | You are an admin. Turn it on. It is also in **Settings → Extensions** |
+| Installing isn't available on this server | Hosted servers, app store versions and the server inside the phone apps can't add extensions at all. There, connect to a server that can |
 | It is there already, as version 0.2.1 | Gamma 0.5.2 and 0.5.3 include that older version, without the feed. Update Gamma, or [install it by hand](#install-by-hand) |
 | There is no **Extensions…** in the menu | Your Gamma is too old for the marketplace. Update it first |
-
-### Allow installs with Docker
-
-In `docker-compose.yml`, add these lines to the Gamma service, or only the
-second one if `environment:` is already there. Then run
-`docker compose up -d`. Every admin of the server can then install extensions.
-
-```yaml
-    environment:
-      GAMMA_EXTENSION_INSTALL: "1"
-```
 
 ## Get started
 
@@ -118,17 +112,35 @@ Only the selected titles are saved in your private preferences. To update
 this snapshot, use **Replace library titles**. To forget it, press **Remove
 titles** and save. Neither action changes your library.
 
+## Follow people
+
+Press **Follow** next to a name. The small circles on a paper show all its
+authors, each with their own button. From the next check on, their papers come
+first, also without a keyword. **Following** stops it again. All names are listed
+under **Preferences → Followed authors**, where you can also type one.
+
+**For the head of a group**, follow the professor. Daily arXiv looks at every
+author of a paper, not only the first, so a paper by a student counts. The list of
+authors marks the last author, who often leads the group. An envelope marks the
+corresponding author where the paper's page on arXiv names one. About one paper in
+three does. Also without following anyone, a like helps: a new paper with the same
+last author as one you liked moves up more than one that shares another author.
+
+Names are compared with care: `Jian-Wei Pan` also finds Jianwei Pan, and
+`Eric Ma` also finds Eric Y. Ma. Two people with the same name can't be told
+apart.
+
 ## Read your papers
 
 Switch between two views at the top right. Each device remembers its own
 choice, so a phone can show the feed while your computer shows the list.
 
-- **Feed view** shows each paper as a post. Press **more** to read the whole
-  abstract, or the small circles to see all authors.
+- **Feed view** shows each paper as a post with a figure. Press **more** to read
+  the whole abstract, or the small circles to see all authors.
 - **List view** shows one paper per line. Press the small arrow, or the line
-  beside the title, to open the abstract.
+  beside the title, to open the abstract and the figure.
 
-![The list: one paper per line with authors, category and actions, and one line open to show its abstract](docs/list.webp)
+![The list: one paper per line with authors, category and actions, and one line open to show its summary and abstract](docs/list.webp)
 
 In both views:
 
@@ -136,14 +148,14 @@ In both views:
 |---|---|
 | See only one author or topic | Press the name or topic, beside the feed or above the papers. Press it again to see everything |
 | Search titles, authors and abstracts | Type in **Filter papers** |
-| See an earlier day | Press the date and choose another one, or press **Show earlier papers** at the end |
+| See another day | Press the date and choose one, or use the arrows beside it. If that day wasn't looked up yet, press **Find papers** |
 | Look for new papers now | Press **Refresh** |
 | Open the paper on arXiv | Press its title |
 
 It works on phones and follows Gamma's theme and language (English and
 Chinese).
 
-![Three phones: the feed, the list, and saved papers in the dark theme](docs/phones.webp)
+![Three phones: the top of the feed, a figure further down, and saved papers in the dark theme](docs/phones.webp)
 
 ## Like, save or add to library
 
@@ -152,11 +164,61 @@ Chinese).
 | **Like** | Papers you enjoyed | The **Liked** tab |
 | **Save** | Papers to read later | The **Saved** tab |
 | **Add to library** | Papers to read and annotate now | Your current Gamma workspace, as a PDF |
+| **Ask AI** | Papers you have a question about | Gamma's AI chat, for [your question](#ask-in-the-chat) |
 
-Gamma keeps your last 30 daily lists. Liked and saved papers stay until you
+To do both at once, turn on **Preferences → Save papers I add to the library**.
+
+Gamma keeps your last 60 daily lists. Liked and saved papers stay until you
 press the button again. Both are private to your account and the same on
 all your devices. If your workspace is shared, a paper you add to the
 library is visible to its members.
+
+## Figures and AI summaries
+
+Both are under **Preferences → Cards**.
+
+| Setting | What you get |
+|---|---|
+| **Figure: First one** | The first figure of the paper. This is the default and uses no AI |
+| **Figure: AI's choice** | Your AI model reads the captions and picks the figure that says most |
+| **Figure: None** | Text only |
+| **AI summaries** | Two or three sentences about each new paper, instead of the start of its abstract. **Show abstract** opens the original |
+
+Figures come from the paper's web page on arXiv. A few papers have no such page
+and show no figure.
+
+The two AI settings use the model you set up in Gamma, and count towards your own
+bill or subscription. Gamma asks you before Daily arXiv may use it. You can change
+your answer, choose another model and see today's number of requests in
+**Settings → Extensions → Daily arXiv → Options**. One request sums up five
+papers, so a full list of 25 takes five. Gamma allows an extension 200 requests a day.
+
+Once you allowed AI, there is also a **Summarize** button below each abstract that has
+no summary yet. It reads the text of the paper too, not only its abstract, and works
+with the daily summaries turned off.
+
+An AI can be wrong. Check the abstract before you rely on a number.
+
+## Ask in the chat
+
+**About a paper:** press **Ask AI** below it, the speech bubble on a phone. The chat
+opens with the paper as a quote. Write your question and send it, for example *How does
+this compare with last year's result?* Nothing is sent before you do. The AI gets the
+title, authors and abstract, and can read the whole paper on arXiv when your question
+needs it. To ask about several papers at once, press **Ask AI** on each, up to six. In
+list view on a phone, open the row first.
+
+**About your lists:** type `@` in the chat, choose **Daily arXiv**, and write what you want:
+
+- *What is new today about error correction?*
+- *Find the papers of last Tuesday and save the two on optical clocks.*
+- *Follow Ada Lovelace and like her latest paper.*
+
+It can read your lists, look up a day, like and save, follow and unfollow, and write
+the summaries of a day. Before it changes anything, the chat asks you. Daily arXiv stays
+attached for your next messages until you remove it.
+
+![The chat beside the feed: an answer about two papers, and a card that asks before Daily arXiv follows someone](docs/chat.webp)
 
 ## Get a daily reminder
 
@@ -166,40 +228,68 @@ Gamma then checks arXiv every day, also when no browser is open. You get one
 Inbox message if there are new papers and none if there aren't. The Gamma
 server has to be running for this.
 
-## Export your data
+## Save your settings to a file, and load them
 
-Under **Preferences → Your data**, press **Export my data** to download one
-JSON file. **Copy instead** puts the same text on the clipboard, for a phone
-app that doesn't offer downloads.
+Everything is under **Preferences → Your data**.
 
-![Preferences with the categories, keywords, authors, reminder and the export button](docs/preferences.webp)
+- **Export my data** downloads one small JSON file with your preferences and the
+  papers you liked or saved. **Copy instead** puts the same text on the
+  clipboard, for a phone app that doesn't offer downloads.
+- **Load a file…** reads such a file, here or on another Gamma. First you see what
+  is in it. **Load everything** replaces your preferences, adds the papers to
+  yours and gets today's list. **Only preferences** leaves your papers alone.
 
-The file holds everything the extension stores about you:
+Loading never removes a paper.
+
+![Preferences with the figure and summary settings, the reminder and the buttons to export and load a file](docs/preferences.webp)
+
+The file holds only what you chose:
 
 ```json
 {
   "format": "daily-arxiv-export",
-  "formatVersion": 1,
+  "formatVersion": 2,
   "exported": "2026-12-24T08:00:00.000Z",
-  "preferences": { "categories": ["quant-ph"], "authors": [], "topics": [], "exclude": [], "personalized": true, "libraryTitles": [], "zone": "UTC", "schedules": {} },
+  "preferences": {
+    "categories": ["quant-ph"], "authors": ["Ada Lovelace"], "topics": ["optical tweezers"], "exclude": [],
+    "personalized": true, "figures": "first", "summaries": false, "saveOnAdd": false,
+    "zone": "UTC", "schedules": { "refresh": "0 8 * * *" }
+  },
   "papers": [
-    { "id": "2612.01234", "title": "…", "authors": ["…"], "abstract": "…",
-      "url": "https://arxiv.org/abs/2612.01234", "liked": "2026-12-24T07:30:00+00:00", "saved": "" }
-  ],
-  "lists": [
-    { "date": "2026-12-24", "scanned": 239, "matched": 7, "papers": [{ "id": "2612.01234", "title": "…" }] }
+    { "id": "2612.01234", "title": "…", "liked": "2026-12-24T07:30:00+00:00" },
+    { "id": "2612.04321", "title": "…", "saved": "2026-12-24T07:31:00+00:00" }
   ]
 }
 ```
 
-`papers` holds the papers you liked or saved, with the time you did so. An
-empty time means that you didn't. `lists` holds your daily lists with their
-papers. The example leaves out some fields.
+`topics` are your keywords, `exclude` your muted phrases. `liked` and `saved` say when you
+pressed the button. The title is only there so that you can read the file.
+
+| Not in the file | How you get it back |
+|---|---|
+| Abstracts and authors | Daily arXiv asks arXiv for the papers when it loads the file |
+| Daily lists | Choose the day and press **Find papers** |
+| Figures the AI chose | It chooses again when a paper comes on the screen |
+| AI summaries | Press **Summarize** below a paper. New daily lists get theirs by the setting |
+| Library titles | [Import them](#use-papers-already-in-your-library) on the other Gamma |
+| Your permission to use the AI | Gamma asks you again |
+
+Files from version 0.3 and 0.4 load too. Their daily lists are left out.
 
 ## Privacy
 
-- To find papers, Gamma sends arXiv only your categories. A paper you open or
-  add to your library is loaded from arXiv too.
+- To find papers, Gamma sends arXiv only your categories and, for an earlier
+  day, its date. A paper you open or add to your library is loaded from arXiv too.
+  When you load an exported file, Gamma asks arXiv for its papers by their numbers.
+- Your browser loads the figures from arXiv when a paper comes on the screen. arXiv
+  then sees your network address and which paper it is, as if you had opened the
+  paper there. **Figure: None** stops this. Your browser also reads the paper's page
+  there when you open its list of authors or press **Summarize**.
+- If you turn on an AI setting or press **Summarize**, your AI provider gets the
+  titles, abstracts and captions, and for a single summary also text of the paper. It
+  doesn't get your likes, saves or the people you follow. In the chat, it gets the
+  papers you press **Ask AI** on and what you ask Daily arXiv for there, which can
+  include your likes, saves and follows.
 - Ranking runs on your Gamma server using your account alone. Authors,
   keywords, muted phrases, likes, saves and imported titles stay private.
   No recommendation service receives them.
@@ -232,9 +322,10 @@ recommendation below the abstract. Also, an initial matches every
 first name that starts with it: `A. Einstein` also finds Anna Einstein.
 Enter the first and last name to narrow it down.
 
-**What if I miss a day?** arXiv's feed holds only the latest announcement,
-so papers from a missed day don't show up later. Turn on the daily reminder
-and the server checks for you.
+**What if I miss a day?** Choose it with the date and press **Find papers**. For
+today, Daily arXiv reads arXiv's news feed. For an earlier day, it searches arXiv for the papers
+sent in before that day's list. A few can be missing: those that arXiv held back
+or added to your category later.
 
 **Why does a formula look like `$\foo{x}$`?** Common formulas are drawn. The
 rest stay as their authors typed them.
@@ -256,11 +347,12 @@ An admin opens **Extensions…** and selects **Daily arXiv**.
   and saves stay.
 - **Go back:** open **Versions** and install an older one. Versions before
   0.3.0 have no feed, likes, saves or export. Your likes and saves are kept
-  and return with 0.3.0.
+  and return with 0.3.0. Versions before 0.5.0 have no figures, summaries or
+  earlier days, and saving their preferences resets the settings under **Cards**.
 
 ## Install by hand
 
-For Gamma 0.5.2 and 0.5.3, or to run your own changed copy. You need access
+To run your own changed copy, or for Gamma 0.5.2 and 0.5.3. You need access
 to the computer that runs the Gamma server. Extensions run as trusted code
 there, so read the code first.
 
@@ -288,26 +380,27 @@ Then turn on **Daily arXiv** in **Settings → Extensions** and press **Open**
 there. To update it later, run `git pull` in its `daily-arxiv` folder, restart
 Gamma and reload the browser.
 
-This version needs extension API 2, which Gamma 0.5.2 and later have. For
-API 1, use commit `0c95daa`.
+This version needs extension API 2.1. For Gamma 0.5.2 to 0.5.5, which have
+API 2.0, run `git checkout v0.3.0` in that folder. For API 1, use commit `0c95daa`.
 
 ## Develop
 
-There is nothing to build or install. `server.py` fetches papers and stores
-lists, likes and saves. `ranking.py` combines BM25-style keyword scoring,
+There is nothing to build or install. `server.py` fetches papers, stores
+lists, likes and saves, and answers the chat. `writing.py` holds what the AI model is asked. `ranking.py` combines BM25-style keyword scoring,
 local phrase and acronym expansion, and TF-IDF cosine similarity to earlier
 papers. Repeated abstract words have diminishing returns. Selection also
 considers topic coverage and title overlap. All indexes are rebuilt on
 refresh using the Python standard library. `ui.js` is a plain browser module that uses
-Gamma's own React. `ui.css` styles only this view. `gamma.json` is the
+Gamma's own React. It also reads the figures and corresponding authors from the papers' pages. `ui.css` styles only this view. `gamma.json` is the
 manifest. Keep its id, `daily-arxiv`.
 
 ```sh
-python3 -m unittest   # ranking, filtering, notifications and marks
+python3 -m unittest   # ranking, days, people, notifications, marks and AI requests
 node --test           # rendering, recommendation reasons, import and export
 ```
 
-The tests use invented papers and no network. See
+The pictures and the tests use invented papers and people. The tests need no network. [What arXiv offers](docs/arxiv.md)
+explains where lists, figures and corresponding authors come from. See
 [how to build a Gamma extension](https://github.com/tim4431/gamma/blob/main/docs/extensions/README.md).
 
 The idea came from [dailyarxiv_bot](https://github.com/AVKGitHub1/dailyarxiv_bot).

@@ -1,7 +1,7 @@
 // node --test : how texts from arXiv are drawn, and what an export holds.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { collectData, excerpt, explanation, libraryTitles, plain, typeset } from "./ui.js";
+import { collectData, excerpt, explanation, follower, holdsFigure, libraryTitles, loadExport, nextWeekday, plain, quoted, readExport, same, typeset } from "./ui.js";
 
 const h = (type, props, ...children) => ({ type, props: { children: children.length > 1 ? children : children[0] } });
 // Marks superscripts, subscripts and letters in a formula, e.g. ^{2} and /x/.
@@ -85,22 +85,73 @@ test("recommendation explanations identify the signal and shared words or author
   assert.equal(explanation(zh, topic), "与「quantum error correction」相关 · syndrome decoding");
 });
 
-test("the export holds the preferences, papers and lists", async () => {
-  const paper = { id: "2612.00001", title: "Kept", liked: "2026-12-24T08:00:00+00:00", saved: "" };
-  const list = { papers: [{ id: "2612.00002", title: "New" }], scanned: 3, matched: 1 };
-  const values = { "2026-12-24": list, "library/2612": { dataVersion: 1, papers: { [paper.id]: paper } } };
+test("the export holds the choices of the reader and nothing arXiv has", async () => {
+  const paper = { id: "2612.00001", title: "Kept", abstract: "Long", authors: ["Ada Li"], summary: "Short", liked: "2026-12-24T08:00:00+00:00", saved: "" };
+  const values = { "2026-12-24": { papers: [{ id: "2612.00002", title: "New" }], scanned: 3, matched: 1 }, "library/2612": { dataVersion: 1, papers: { [paper.id]: paper } } };
   const gamma = {
-    getState: async () => ({ settings: { categories: ["quant-ph"] }, zone: "UTC", schedules: { refresh: "0 8 * * *" } }),
+    getState: async () => ({ settings: { categories: ["quant-ph"], authors: ["Ada Li"], libraryTitles: ["Mine"], language: "zh" }, zone: "UTC", schedules: { refresh: "0 8 * * *" } }),
     storage: { list: async () => Object.keys(values).map((key) => ({ key, updated: "now" })), get: async (key) => values[key] },
   };
   const { exported, ...data } = await collectData(gamma);
   assert.ok(Date.parse(exported));
   assert.deepEqual(data, {
-    format: "daily-arxiv-export", formatVersion: 1,
-    preferences: { categories: ["quant-ph"], zone: "UTC", schedules: { refresh: "0 8 * * *" } },
-    papers: [{ ...paper, url: "https://arxiv.org/abs/2612.00001" }],
-    lists: [{ date: "2026-12-24", updated: "now", ...list }],
+    format: "daily-arxiv-export", formatVersion: 2,
+    preferences: { categories: ["quant-ph"], authors: ["Ada Li"], zone: "UTC", schedules: { refresh: "0 8 * * *" } },
+    papers: [{ id: "2612.00001", title: "Kept", liked: "2026-12-24T08:00:00+00:00" }],
   });
   values["library/2612"].dataVersion = 2;
   await assert.rejects(collectData(gamma), /newer Daily arXiv/);
+});
+
+test("a file loads in parts, the first format too, and replaces the preferences last", async () => {
+  const calls = [];
+  const gamma = { getState: async () => ({ settings: { libraryTitles: ["Mine"] } }), configure: async (value) => calls.push(["configure", value]),
+    backend: { call: async (name, { papers, settings }) => { calls.push([name, papers.length, papers[0], settings]); return papers.slice(99).map(({ id }) => id); } } };
+  const papers = Array.from({ length: 150 }, (_, i) => ({ id: "2601." + String(i).padStart(5, "0"), title: "T", abstract: "Not sent", liked: "", saved: "2026-01-02T08:00:00Z" }));
+  const data = { format: "daily-arxiv-export", formatVersion: 1, papers, lists: [{ date: "2026-01-02", papers: [] }],
+    preferences: { categories: ["quant-ph"], authors: ["Ada Li"], topics: [], language: "en", zone: "UTC", schedules: { refresh: "0 8 * * *", other: "1 1 * * *" } } };
+  const found = readExport(JSON.stringify(data));
+  assert.deepEqual(await loadExport(gamma, found, true, "zh"), ["2601.00099"]);
+  const sent = ({ id, liked, saved }) => ({ id, liked, saved });
+  const settings = { libraryTitles: ["Mine"], categories: ["quant-ph"], authors: ["Ada Li"], topics: [], language: "zh" };
+  const configure = ["configure", { settings, zone: "UTC", schedules: { refresh: "0 8 * * *" } }];
+  assert.deepEqual(calls, [["restore", 100, sent(papers[0]), settings], ["restore", 50, sent(papers[100]), settings], configure]);
+  calls.length = 0;
+  assert.deepEqual(await loadExport(gamma, found, false, "zh"), []);
+  assert.deepEqual(calls, [configure]);
+  const { lists, ...current } = { ...data, formatVersion: 2 };
+  assert.equal(readExport(JSON.stringify(current)).papers.length, 150);
+  const damaged = JSON.stringify({ ...current, preferences: { ...data.preferences, authors: null } });
+  for (const bad of ["{", "[]", '{"format":"other"}', damaged]) assert.throws(() => readExport(bad), /Daily arXiv exported/);
+  assert.throws(() => readExport(JSON.stringify({ ...data, formatVersion: 3 })), /newer Daily arXiv/);
+});
+
+test("the chat gets a paper with the id its assistant reads it by", () => {
+  assert.equal(quoted({ id: "2612.00001", title: "Light", authors: ["Ada Li", "Bo Chen"], authorCount: 40, abstract: "It $x$." }),
+    "**Light**\n\nAda Li, Bo Chen (40 authors) · [arXiv:2612.00001](https://arxiv.org/abs/2612.00001)\n\nIt $x$.");
+});
+
+test("the day before and after skip the weekend", () => {
+  assert.equal(nextWeekday("2026-01-05", -1), "2026-01-02");
+  assert.equal(nextWeekday("2026-01-02", 1), "2026-01-05");
+  assert.equal(nextWeekday("2026-01-04", -1), "2026-01-02");
+  assert.equal(nextWeekday("2026-03-01", -1), "2026-02-27");
+});
+
+test("names match as on the server", () => {
+  for (const [followed, name, expected] of [["Jian-Wei Pan", "Jianwei Pan", true], ["Eric Y. Ma", "Eric Ma", true], ["J. W. Pan", "Jian-Wei Pan", true],
+    ["Eric Ma", "Eric Y. Ma", true], ["Eric Ma", "Emma Ma", false], ["E. Y. Ma", "Ma", false], ["Pan", "Jian-Wei Pan", true], [String.raw`Tom\'as Levy`, "T. Levy", true],
+    ["Tomaž Prosen", String.raw`Toma\v{z} Prosen`, true], ["Piotr Sołtan", String.raw`P. So{\l}tan`, true], ["Mustafa Gündoğan", String.raw`Mustafa G\"{u}ndo\u gan`, true]]) {
+    assert.equal(same(name)(followed), expected, followed + " / " + name);
+    assert.equal(follower(["Ada Pan", followed])(name), expected ? followed : undefined);
+  }
+});
+
+test("reading a page stops after its first whole figure", () => {
+  const table = '<figure class="ltx_table" id="T1"><img class="ltx_graphics" src="t.png"/></figure>';
+  const open = '<figure class="ltx_figure" id="F1"><figure class="ltx_figure ltx_figure_panel"><img class="ltx_graphics" src="a.png"/></figure>';
+  assert.equal(holdsFigure(table), false);
+  assert.equal(holdsFigure(table + open), false);
+  assert.equal(holdsFigure('<figure class="ltx_figure"><svg></svg></figure>'), false);
+  assert.equal(holdsFigure(table + open + "<figcaption>Light</figcaption></figure>"), true);
 });

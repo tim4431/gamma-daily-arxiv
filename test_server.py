@@ -1,10 +1,31 @@
 """Offline checks. Run with python -m unittest from the package root."""
 
+import copy
+import json
 import unittest
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 
 import server
+
+
+class Context(SimpleNamespace):
+    """What Gamma gives an action, over a plain dictionary."""
+
+    def __init__(self, **given):
+        super().__init__(**{"storage": {}, "settings": {}, "scheduled": False, "now": datetime(2026, 1, 2, 9, tzinfo=timezone.utc),
+                            "dismiss": lambda target: None, "progress": lambda: None, "ai": None, **given})
+
+    def save(self, key, change):
+        value = change(copy.deepcopy(self.storage.get(key)))
+        if value is None:
+            self.storage.pop(key, None)
+        else:
+            self.storage[key] = json.loads(json.dumps(value))
+
+    def configure(self, settings):
+        self.settings = server.validate(settings)
 
 
 def entry(key, title, names="Zoe Yu", kind="new", category="quant-ph", summary="Wave mechanics."):
@@ -35,7 +56,7 @@ class TestDailyArxiv(unittest.TestCase):
 
         storage = {"2026-01-01": {"papers": [{"id": key} for key in seen]}}
         notices = []
-        ctx = SimpleNamespace(settings={"categories": ["quant-ph", "cs.LG"], **settings},
+        ctx = Context(settings={"categories": ["quant-ph", "cs.LG"], **settings},
                               fetch_metadata=fetch, now=datetime(2026, 1, 2), storage=storage, scheduled=True,
                               notify=lambda message, target: notices.append((message, target)))
         server.actions["refresh"](ctx, {})
@@ -46,15 +67,15 @@ class TestDailyArxiv(unittest.TestCase):
                 "notification": notices[0][0] if notices else ""}
 
     def test_refresh_retention_and_manual_delivery(self):
-        storage = {f"2026-01-{day:02d}": {"papers": []} for day in range(1, 31)}
+        storage = {(date(2025, 12, 2) + timedelta(n)).isoformat(): {"papers": []} for n in range(60)}
         storage["other"] = {"untouched": True}
         dismissed = []
         raw = feed(entry("2601.12345", "Matter"))
-        ctx = SimpleNamespace(settings={}, fetch_metadata=lambda *_args, **_opts: raw,
+        ctx = Context(settings={}, fetch_metadata=lambda *_args, **_opts: raw,
                               now=datetime(2026, 1, 31), storage=storage, scheduled=False, dismiss=dismissed.append)
         server.refresh(ctx, {})
         server.refresh(ctx, {})
-        self.assertEqual(dismissed, ["2026-01-01"])
+        self.assertEqual(dismissed, ["2025-12-02"])
         self.assertIn("other", storage)
         self.assertEqual(len(storage["2026-01-31"]["papers"]), 1)
         ctx.now = datetime(2026, 2, 1)
@@ -63,7 +84,7 @@ class TestDailyArxiv(unittest.TestCase):
 
     def test_a_later_announcement_keeps_the_papers_of_the_day(self):
         raw = feed(entry("2601.00001", "Morning"))
-        ctx = SimpleNamespace(settings={"categories": ["quant-ph"]}, fetch_metadata=lambda *_args, **_opts: raw,
+        ctx = Context(settings={"categories": ["quant-ph"]}, fetch_metadata=lambda *_args, **_opts: raw,
                               now=datetime(2026, 1, 2), storage={}, scheduled=False)
         keys = lambda: [paper["id"] for paper in ctx.storage["2026-01-02"]["papers"]]
         server.refresh(ctx, {})
@@ -131,7 +152,7 @@ class TestDailyArxiv(unittest.TestCase):
     def test_likes_and_saves(self):
         paper = {"id": "2601.12345", "title": "Matter", "abstract": "Waves.", "authors": ["Zoe Yu"],
                  "authorCount": 1, "categories": ["quant-ph"], "followed": ["Zoe Yu"], "matches": []}
-        ctx = SimpleNamespace(now=datetime(2026, 1, 2, 9, tzinfo=timezone.utc), storage={"2026-01-02": {"papers": []}})
+        ctx = Context(now=datetime(2026, 1, 2, 9, tzinfo=timezone.utc), storage={"2026-01-02": {"papers": []}})
 
         def mark(paper=paper, **changes):
             return server.actions["mark"](ctx, {"paper": paper, **changes})
@@ -154,12 +175,12 @@ class TestDailyArxiv(unittest.TestCase):
     def test_marks_survive_expired_lists_and_refuse_bad_input(self):
         paper = {"id": "2601.12345", "title": "Matter", "abstract": "", "authors": [], "authorCount": 0, "categories": [],
                  "followed": [], "matches": []}
-        storage = {f"2026-01-{day:02d}": {"papers": []} for day in range(1, 31)}
-        ctx = SimpleNamespace(settings={}, fetch_metadata=lambda *_args, **_opts: feed(), storage=storage,
+        storage = {(date(2025, 12, 2) + timedelta(n)).isoformat(): {"papers": []} for n in range(60)}
+        ctx = Context(settings={}, fetch_metadata=lambda *_args, **_opts: feed(), storage=storage,
                               now=datetime(2026, 1, 31), scheduled=False, dismiss=lambda _target: None)
         server.mark(ctx, {"paper": paper, "saved": True})
         server.refresh(ctx, {})
-        self.assertNotIn("2026-01-01", storage)
+        self.assertNotIn("2025-12-02", storage)
         self.assertIn("2601.12345", storage["library/2601"]["papers"])
         for args in ({}, {"paper": paper}, {"paper": paper, "liked": 1}, {"paper": {**paper, "id": "../x"}, "liked": True},
                      {"paper": {**paper, "authors": [None]}, "liked": True}, {"paper": {"id": paper["id"]}, "liked": True}):
@@ -182,7 +203,7 @@ class TestDailyArxiv(unittest.TestCase):
 class TestRecommendations(unittest.TestCase):
     def setUp(self):
         self.notices = []
-        self.ctx = SimpleNamespace(
+        self.ctx = Context(
             now=datetime(2026, 1, 2, 9, tzinfo=timezone.utc), storage={}, scheduled=False,
             settings={"categories": ["quant-ph"]}, fetch_metadata=self.fetch,
             notify=lambda message, target: self.notices.append((message, target)))
@@ -298,6 +319,8 @@ class TestRecommendations(unittest.TestCase):
         self.assertNotIn("recommendation", self.mark(paper, saved=True))
         self.assertEqual(self.refresh(exact)[1], paper)
         self.assertEqual(self.notices[-1], ("1 new paper", "2026-01-02"))
+        # What an earlier check of the day already listed is no news.
+        self.refresh(exact)
         self.refresh()
         self.assertEqual(len(self.notices), 2)
         self.ctx.settings["personalized"] = False
@@ -454,6 +477,252 @@ class TestRecommendations(unittest.TestCase):
                     {"libraryTitles": ["a" * 401]}, {"libraryTitles": [str(n) for n in range(101)]}):
             with self.assertRaises(ValueError):
                 server.validate(bad)
+
+
+
+def found(*papers, total=None):
+    """What arXiv's search answers."""
+    rows = "".join(f"""<entry><id>http://arxiv.org/abs/{key}v2</id><title>{title}</title><summary> Wave
+      mechanics. </summary><category term="quant-ph"/>{"".join(f"<author><name>{name}</name></author>" for name in names)}</entry>"""
+                   for key, title, names in papers)
+    return f"""<feed xmlns="http://www.w3.org/2005/Atom" xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/">
+      <updated>2026-01-02T06:30:00Z</updated><opensearch:totalResults>{len(papers) if total is None else total}</opensearch:totalResults>
+      {rows}</feed>""".encode()
+
+
+class TestDays(unittest.TestCase):
+    def ask(self, raw, day, **given):
+        self.urls = []
+        ctx = Context(fetch_metadata=lambda url, **_options: self.urls.append(url) or raw, **given)
+        return ctx, server.refresh(ctx, {"date": day})
+
+    def test_an_earlier_day_comes_from_the_search(self):
+        raw = found(("2512.00002", "Light", ["Ada Li"]), ("2512.00001", "Matter", ["Bo Xu", "Cy Wu"]))
+        ctx, result = self.ask(raw, "2025-12-30", settings={"categories": ["quant-ph", "cs.LG"]}, scheduled=True,
+                               notify=lambda *_args, **_options: None)
+        self.assertEqual(result, {"date": "2025-12-30", "papers": 2, "new": 2, "scanned": 2})
+        paper = ctx.storage["2025-12-30"]["papers"][1]
+        self.assertEqual((paper["id"], paper["abstract"], paper["authors"]), ("2512.00001", "Wave mechanics.", ["Bo Xu", "Cy Wu"]))
+        query = parse_qs(urlsplit(self.urls[0]).query)
+        # Tuesday's list holds what came in from Friday to Monday, 14:00 in New York.
+        self.assertEqual(query["search_query"], ["(cat:cs.LG OR cat:quant-ph) AND submittedDate:[202512261900 TO 202512291900]"])
+
+    def test_windows_over_weekends_and_summer_time(self):
+        def hours(day):
+            return [f"{at:%m-%d %H}" for at in server.window(date.fromisoformat(day))]
+        self.assertEqual(hours("2026-01-05"), ["01-01 19", "01-02 19"])   # Monday
+        self.assertEqual(hours("2026-01-06"), ["01-02 19", "01-05 19"])
+        self.assertEqual(hours("2026-01-07"), ["01-05 19", "01-06 19"])
+        self.assertEqual(hours("2026-07-08"), ["07-06 18", "07-07 18"])
+        self.assertEqual(hours("2026-03-10"), ["03-06 19", "03-09 18"])   # the clocks change on the 8th
+
+    def test_days_without_a_list(self):
+        for day in ("2026-01-03", "2025-12-27", "2027-01-01", "yesterday", 5):
+            with self.assertRaises(ValueError):
+                self.ask(found(), day)
+        self.assertFalse(getattr(self, "urls", None))
+        # The search sometimes knows of papers it doesn't send.
+        with self.assertRaises(ValueError):
+            self.ask(found(total=40), "2025-12-30")
+
+    def test_the_feed_says_which_day_it_is(self):
+        raw = feed(entry("2601.00001", "Light")).replace(b"<title>", b"<published>2026-01-01T00:00:00-05:00</published><title>")
+        ctx = Context(fetch_metadata=lambda *_args, **_options: raw)   # already 2 January further east
+        self.assertEqual(server.refresh(ctx, {})["date"], "2026-01-01")
+        self.assertEqual(list(ctx.storage), ["2026-01-01"])
+        self.assertEqual(server.refresh(ctx, {})["new"], 0)
+
+    def test_an_old_day_is_kept_as_long_as_a_new_one(self):
+        storage = {(date(2025, 11, 3) + timedelta(n)).isoformat(): {"papers": []} for n in range(60)}
+        ctx, _ = self.ask(found(("2501.00001", "Light", ["Ada Li"])), "2025-01-15", storage=storage)
+        self.assertIn("2025-01-15", ctx.storage)
+        self.assertNotIn("2025-11-03", ctx.storage)
+
+
+class TestPeople(unittest.TestCase):
+    def refresh(self, ctx, *items):
+        ctx.fetch_metadata = lambda *_args, **_options: feed(*items)
+        server.refresh(ctx, {})
+        return ctx.storage["2026-01-02"]["papers"]
+
+    def test_the_head_of_a_large_group_stays_on_the_byline(self):
+        names = [f"Person {chr(65 + n // 26)}{chr(65 + n % 26)}" for n in range(28)] + ["Jian-Wei Pan", "Zoe Last"]
+        ctx = Context(settings={"authors": ["J. Pan"]})
+        paper, = self.refresh(ctx, entry("2601.00001", "Light", ", ".join(names)))
+        self.assertEqual((len(paper["authors"]), paper["authorCount"]), (20, 30))
+        self.assertEqual((paper["authors"][0], paper["authors"][-2:]), (names[0], ["Jian-Wei Pan", "Zoe Last"]))
+        # The feed moved on. The stored byline still shows why the paper is here.
+        self.assertEqual([p["followed"] for p in self.refresh(ctx, entry("2601.00002", "Matter"))], [["J. Pan"]])
+
+    def test_names_as_authors_sign_them(self):
+        for followed, name, same in (("Jian-Wei Pan", "Jianwei Pan", True), ("Eric Y. Ma", "Eric Ma", True), ("J. W. Pan", "Jian-Wei Pan", True),
+                                     ("Eric Ma", "Eric Y. Ma", True), ("Eric Ma", "Emma Ma", False), ("E. Y. Ma", "Ma", False),
+                                     ("Pan", "Jian-Wei Pan", True), ("Tomaž Prosen", r"Toma\v{z} Prosen", True), ("Piotr Sołtan", r"P. So{\l}tan", True),
+                                     ("Søren Aas", r"S{\o}ren Aas", True), ("Mustafa Gündoğan", r"Mustafa G\"{u}ndo\u gan", True)):
+            self.assertEqual(server.follows(followed, name), same, (followed, name))
+
+    def test_follow_and_unfollow(self):
+        ctx = Context(settings={"authors": ["J. Pan"], "exclude": ["survey"]})
+        self.assertEqual(server.follow(ctx, {"authors": ["Jian-Wei Pan", "Ada Li"], "topics": ["Lattice"]}),
+                         {"authors": ["J. Pan", "Ada Li"], "topics": ["Lattice"]})
+        self.assertEqual(server.follow(ctx, {"authors": ["Jian-Wei Pan"], "topics": ["lattice"], "remove": True}),
+                         {"authors": ["Ada Li"], "topics": []})
+        self.assertEqual(ctx.settings["exclude"], ["survey"])
+        # One entry if it is there, else those that bring in this person's papers.
+        for name, left in (("J. Ye", ["Jing Ye", "Jun Ye"]), ("Jun K. Ye", ["Jing Ye"])):
+            ctx.settings["authors"] = ["J. Ye", "Jing Ye", "Jun Ye"]
+            self.assertEqual(server.follow(ctx, {"authors": [name], "remove": True})["authors"], left)
+        with self.assertRaises(ValueError):
+            server.follow(ctx, {})
+
+    def test_the_chat_marks_any_paper_by_id(self):
+        asked = []
+        ctx = Context()
+        self.refresh(ctx, entry("2601.00001", "Light"))
+        ctx.fetch_metadata = lambda url, **_options: asked.append(url) or found(("2401.00009", "Elsewhere", ["Bo Xu"]))
+        marked = server.mark(ctx, {"papers": ["arXiv:2601.00001v3", "https://arxiv.org/abs/2401.00009"], "saved": True})
+        self.assertEqual([(row["id"], row["saved"], row["liked"]) for row in marked], [("2601.00001", True, False), ("2401.00009", True, False)])
+        self.assertEqual(parse_qs(urlsplit(asked[0]).query)["id_list"], ["2401.00009"])
+        listed = server.papers(ctx, {"list": "saved"})
+        self.assertEqual({row["id"] for row in listed["papers"]}, {"2601.00001", "2401.00009"})
+        self.assertEqual([row["id"] for row in server.papers(ctx, {"search": "LIGHT"})["papers"]], ["2601.00001"])
+        ctx.fetch_metadata = lambda *_args, **_options: found()
+        for ids in (["2401.99999"], ["nonsense"], []):
+            with self.assertRaises(ValueError):
+                server.mark(ctx, {"papers": ids, "liked": True})
+        with self.assertRaises(ValueError):
+            server.papers(ctx, {"date": "2020-01-01"})
+
+
+class Model:
+    """Answers from a list, and fails when it is empty."""
+
+    class Error(ValueError):
+        kind = "limit"
+
+    def __init__(self, *answers):
+        self.answers, self.prompts = list(answers), []
+
+    def text(self, prompt, system=""):
+        self.prompts.append(prompt)
+        if not self.answers:
+            raise self.Error("Today's limit is reached.")
+        return self.answers.pop(0)
+
+    json = text
+
+
+class TestWriting(unittest.TestCase):
+    def setUp(self):
+        self.raw = feed(*(entry(f"2601.{n:05}", f"Light {n}") for n in range(7)))
+        self.ctx = Context(settings={"summaries": True}, fetch_metadata=lambda *_args, **_options: self.raw)
+
+    def written(self):
+        return {paper["id"]: paper.get("summary") for paper in self.ctx.storage["2026-01-02"]["papers"]}
+
+    def test_summaries_come_in_batches_and_stay(self):
+        def rows(*numbers):
+            return {"papers": [{"id": f"2601.{n:05}", "summary": f" Sum  {n} "} for n in numbers] + [{"id": "9999.99999", "summary": "Invented"}, {"id": ["2601.00002"]}, 5]}
+        self.ctx.ai = Model(rows(6, 5, 4, 3), rows(1, 0))   # one paper of the first five is missing
+        server.refresh(self.ctx, {})
+        self.assertEqual(self.written(), {**{f"2601.{n:05}": f"Sum {n}" for n in (6, 5, 4, 3, 1, 0)}, "2601.00002": None})
+        kept = server.mark(self.ctx, {"papers": ["2601.00006", "2601.00002"], "liked": True}) and self.ctx.storage["library/2601"]["papers"]
+        self.assertEqual(kept["2601.00006"]["summary"], "Sum 6")
+        # The next check only asks for the missing one, which also reaches the liked copy.
+        self.ctx.ai = Model(rows(2))
+        server.refresh(self.ctx, {})
+        self.assertEqual((self.written()["2601.00002"], self.written()["2601.00006"]), ("Sum 2", "Sum 6"))
+        self.assertEqual(self.ctx.storage["library/2601"]["papers"]["2601.00002"]["summary"], "Sum 2")
+        self.assertNotIn("2601.00006", self.ctx.ai.prompts[0])
+
+    def test_a_check_that_was_interrupted_still_sends_its_notice(self):
+        class Stopped(Exception):
+            pass
+        sent = []
+
+        def stop():
+            raise Stopped
+        self.ctx.scheduled, self.ctx.notify, self.ctx.progress = True, lambda message, target: sent.append((message, target)), stop
+        with self.assertRaises(Stopped):
+            server.refresh(self.ctx, {})
+        self.assertEqual((len(self.written()), sent), (7, []))
+        self.ctx.progress, self.ctx.ai = lambda: None, Model([], [])
+        server.refresh(self.ctx, {})
+        server.refresh(self.ctx, {})
+        self.assertEqual(sent, [("7 new papers", "2026-01-02")])
+        self.assertNotIn("unsent", self.ctx.storage["2026-01-02"])
+
+    def test_a_list_stays_when_the_ai_fails(self):
+        self.ctx.ai = Model({"papers": [{"id": "2601.00006", "summary": "Sum"}]})
+        server.refresh(self.ctx, {})
+        self.assertEqual(self.written()["2601.00006"], "Sum")
+        self.assertEqual(self.ctx.storage["2026-01-02"]["problem"], "Today's limit is reached.")
+        with self.assertRaises(ValueError):
+            server.summaries(self.ctx, {})
+        self.ctx.ai = Model([], [])
+        server.summaries(self.ctx, {"date": "2026-01-02"})
+        self.assertEqual(self.ctx.storage["2026-01-02"]["problem"], "")
+
+    def test_one_paper_and_its_figure(self):
+        self.ctx.settings = {}
+        server.refresh(self.ctx, {})
+        paper = self.ctx.storage["2026-01-02"]["papers"][0]
+        self.ctx.ai = Model("Bright.", {"papers": [{"id": paper["id"], "figure": 1}]}, {"papers": [{"id": paper["id"], "figure": 7}]})
+        self.assertEqual(server.summary(self.ctx, {"date": "2026-01-02", "paper": paper, "text": "Introduction"}), "Bright.")
+        self.assertIn("Introduction", self.ctx.ai.prompts[0])
+        self.assertEqual((server._language(self.ctx, {"language": "zh"}), server._language(self.ctx, {"language": "??"})), ("zh", "en"))
+        figures = [{"url": f"https://arxiv.org/html/{paper['id']}v1/x{n}.png", "label": f"Figure {n}", "caption": "Light"} for n in (1, 2)]
+        ask = {"date": "2026-01-02", "papers": [{"paper": paper, "figures": figures}]}
+        self.assertEqual(server.figure(self.ctx, ask), {paper["id"]: figures[1]})
+        stored = self.ctx.storage["2026-01-02"]["papers"][0]
+        self.assertEqual((stored["figure"], stored["summary"]), (figures[1], "Bright."))
+        self.assertEqual(server.figure(self.ctx, ask), {})
+        for url in ("https://example.org/x.png", "https://arxiv.org/html/2601.99999v1/x.png", "javascript:alert(1)"):
+            with self.assertRaises(ValueError):
+                server.figure(self.ctx, {"papers": [{"paper": paper, "figures": [{**figures[0], "url": url}]}]})
+
+
+class TestRestore(unittest.TestCase):
+    PAPER = {"id": "2601.00001", "title": "Light", "abstract": "", "authors": ["Ada Li"], "authorCount": 1, "categories": ["quant-ph"],
+             "followed": [], "matches": [], "summary": "Bright."}
+
+    def test_an_export_joins_what_is_here(self):
+        ctx = Context()   # without a way to ask arXiv
+        server.mark(ctx, {"paper": self.PAPER, "liked": True})
+        ctx.storage["2026-01-01"] = {"papers": [{**self.PAPER, "id": "2601.00002", "recommendation": {}}]}
+        early, late = "2025-12-01T08:00:00+00:00", "2026-01-02T01:30:00-08:00"
+        # The like in the file is the later one, although its text sorts first.
+        self.assertEqual(server.restore(ctx, {"papers": [{"id": "2601.00001", "title": "Other", "liked": late, "saved": early},
+                                                         {"id": "2601.00002", "liked": "2025-12-01T08:00:00Z"},
+                                                         {"id": "2601.00002", "liked": "2025-12-02T08:00:00Z", "saved": late},
+                                                         {"id": "2601.00003", "liked": "", "saved": None}]}), [])
+        self.assertEqual(ctx.storage["library/2601"]["papers"], {
+            "2601.00001": {**self.PAPER, "liked": "2026-01-02T09:00:00+00:00", "saved": early},
+            "2601.00002": {**self.PAPER, "id": "2601.00002", "liked": early, "saved": late}})
+        for bad in ({}, {"papers": [{}] * 101}, *({"papers": [entry]} for entry in (
+                None, {"id": "x", "liked": early}, {"id": 1, "liked": early}, {"id": "2601.00001", "liked": "soon"}, {"id": "2601.00001", "liked": 5}))):
+            with self.assertRaises(ValueError):
+                server.restore(ctx, bad)
+
+    def test_the_other_papers_come_from_arxiv_at_once(self):
+        names = [f"P{chr(97 + n % 26)}{chr(97 + n // 26)} One" for n in range(60)]
+        names[40] = "Zoe Quark"
+        asked = []
+        raw = found(("2601.00005", "Light", names), ("hep-th/9901001", "Strings", ["Ada Li"]))
+        ctx = Context(settings={"authors": ["Someone Else"]}, fetch_metadata=lambda url, **_options: asked.append(url) or raw)
+        time = "2026-01-01T08:00:00+00:00"
+        ids = ["2601.00005", "2601.99999", "hep-th/9901001"]
+        # The preferences of the file aren't stored yet, but the cards follow them.
+        self.assertEqual(server.restore(ctx, {"papers": [{"id": key, "saved": time} for key in [*ids, ids[1]]],
+                                              "settings": {"authors": ["Zoe Quark"], "topics": ["light"]}}), ["2601.99999"])
+        self.assertEqual([parse_qs(urlsplit(url).query)["id_list"] for url in asked], [[",".join(ids)]])
+        kept = ctx.storage["library/2601"]["papers"]["2601.00005"]
+        self.assertEqual((kept["saved"], kept["liked"], kept["authorCount"], len(kept["authors"])), (time, "", 60, 20))
+        self.assertIn("Zoe Quark", kept["authors"])
+        self.assertEqual((kept["followed"], kept["matches"], ctx.settings["authors"]), (["Zoe Quark"], ["light"], ["Someone Else"]))
+        with self.assertRaises(ValueError):
+            server.restore(ctx, {"papers": [], "settings": {"authors": "Zoe Quark"}})
+        self.assertIn("hep-th/9901001", ctx.storage["library/9901"]["papers"])
 
 
 if __name__ == "__main__":

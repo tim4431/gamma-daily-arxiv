@@ -1,10 +1,18 @@
-// API v2 supplies React, icons and services. This is a plain browser
+// Gamma supplies React, icons and services. This is a plain browser
 // module. A clone is ready to open without bundling or installing packages.
 const words = (value) => value.split(/[,，\n]/).map((v) => v.trim()).filter(Boolean);
 const fields = ["categories", "topics", "authors", "exclude"];
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
 const SHELF = "library/";
 const LAYOUT = "daily-arxiv.layout";
+
+// Days are plain YYYY-MM-DD texts, compared and stored as such.
+const localDay = (at = new Date()) => at.getFullYear() + "-" + String(at.getMonth() + 1).padStart(2, "0") + "-" + String(at.getDate()).padStart(2, "0");
+function nextWeekday(day, step) {
+  const at = new Date(day + "T12:00:00");
+  do at.setDate(at.getDate() + step); while ([0, 6].includes(at.getDay()));
+  return localDay(at);
+}
 
 // The icons Gamma hands to a view have none of these. They share its 24-unit
 // grid and stroke.
@@ -15,6 +23,12 @@ const paths = {
   Cards: ["M5 3h14a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z", "M21 21v-4a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v4"],
   Lines: ["M4 6h16", "M4 12h16", "M4 18h16"],
   Hash: ["M4 9h16", "M4 15h16", "M10 3 8 21", "M16 3l-2 18"],
+  Mail: ["M5 5h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z", "m4 7 8 6 8-6"],
+  Sparkle: ["M12 3l1.9 5.1a3 3 0 0 0 1.8 1.8L21 12l-5.3 2.1a3 3 0 0 0-1.8 1.8L12 21l-1.9-5.1a3 3 0 0 0-1.8-1.8L3 12l5.3-2.1a3 3 0 0 0 1.8-1.8Z"],
+  Upload: ["M12 15V3", "m7 8 5-5 5 5", "M21 17v2a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-2"],
+  Chat: ["M20.5 11.5a8 8 0 0 1-11.7 7.1L3.5 20.5l1.9-5.3a8 8 0 1 1 15.1-3.7Z"],
+  Left: ["m15 18-6-6 6-6"],
+  Right: ["m9 18 6-6-6-6"],
 };
 
 // Texts, icons and React travel together to every component.
@@ -143,24 +157,124 @@ const typeset = (h, value) => value.replace(/\\[([]([^$]+?)\\[)\]]/g, (_, inner)
   .split(/((?<!\\)\$\$?(?:(?=[^\s$])(?:[^$\\]|\\.)*[^\s$]|(?=[^$]*[\\^_=<>])(?:[^$\\]|\\.)+)\$\$?)/)
   .flatMap((part, i) => i % 2 ? formula(h, part.replace(/^\$+|\$+$/g, "")) : plain(part)).filter(Boolean);
 
+// ------------------------------------------------------------ Pages on arXiv
+// arXiv shows most papers as a web page too, which any site may read. Figures
+// and the notes on authors come from there, straight to this browser.
+
+const PAGE = "https://arxiv.org/html/";
+const squash = (value) => value.replace(/\s+/g, " ").trim();
+
+// Text with its formulas in TeX, as in an abstract.
+function reading(node) {
+  const copy = node.cloneNode(true);
+  copy.querySelectorAll("math").forEach((math) => math.replaceWith("$" + (math.getAttribute("alttext") || math.textContent) + "$"));
+  return squash(copy.textContent);
+}
+
+function pageFigures(doc, id) {
+  const own = new RegExp("^" + (PAGE + id).replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(v\\d+)?/");
+  return [...doc.querySelectorAll("figure.ltx_figure")].filter((figure) => !figure.parentElement.closest("figure.ltx_figure")).flatMap((figure) => {
+    // Vector files come as an object. The widest panel stands for them all,
+    // since the first one can be a mere legend.
+    const files = [...figure.querySelectorAll("img.ltx_graphics[src], object.ltx_graphics[data]")].map((node) => ({
+      url: new URL(node.getAttribute("src") || node.getAttribute("data"), PAGE + id).href,
+      area: (Number(node.getAttribute("width")) || 1) * (Number(node.getAttribute("height")) || 1),
+    })).filter(({ url }) => own.test(url));
+    if (!files.length) return [];
+    const caption = figure.querySelector(":scope > figcaption")?.cloneNode(true);
+    const label = squash(caption?.querySelector(".ltx_tag")?.textContent || "").replace(/[:.]$/, "");
+    caption?.querySelectorAll(".ltx_tag").forEach((tag) => tag.remove());
+    return [{ url: files.reduce((a, b) => b.area > a.area ? b : a).url, label: label.slice(0, 80), caption: caption ? reading(caption).slice(0, 900) : "" }];
+  });
+}
+
+// Only a note that says so makes someone the corresponding author. A bare
+// address or an asterisk can mean anything.
+const contact = /correspond(?:ing author|ence)|contact author/i;
+function pageContacts(doc, authors) {
+  const named = [...doc.querySelectorAll(".ltx_creator.ltx_role_author")].filter((creator) =>
+    [...creator.querySelectorAll(".ltx_contact, .ltx_note")].some((note) => contact.test(note.textContent) || /correspondence/.test(note.className)))
+    .map((creator) => {
+      const name = creator.querySelector(".ltx_personname")?.cloneNode(true);
+      name?.querySelectorAll("sup, .ltx_note, .ltx_contact").forEach((node) => node.remove());
+      return squash(name?.textContent || "");
+    });
+  const notes = [...doc.querySelectorAll(".ltx_role_footnotetext")].map((note) => squash(note.textContent)).filter((note) => contact.test(note));
+  const found = authors.filter((author) => named.some((name) => same(name)(author) || same(author)(name)) || notes.some((note) => note.includes(plain(author))));
+  return found.length < authors.length || authors.length === 1 ? found : [];
+}
+
+// The introduction and the end say more about a result than its abstract.
+function pageText(doc) {
+  const text = [...doc.querySelectorAll(".ltx_p")].filter((node) => !node.closest("figure, .ltx_abstract, .ltx_authors, .ltx_note, .ltx_appendix, .ltx_bibliography"))
+    .map(reading).join("\n");
+  return text.length > 16000 ? text.slice(0, 10000) + "\n…\n" + text.slice(-6000) : text;
+}
+
+// Whether what has arrived holds a whole figure with a file. The rest of a
+// page is often most of it.
+function holdsFigure(source) {
+  let depth = 0, start = 0;
+  for (const tag of source.matchAll(/<figure\b[^>]*>|<\/figure>/g)) {
+    if (tag[0] === "</figure>") {
+      depth = Math.max(0, depth - 1);
+      if (!depth && /^<figure\b[^>]*\bltx_figure\b/.test(source.slice(start, start + 400)) && source.slice(start, tag.index).includes("ltx_graphics")) return true;
+    } else if (!depth++) start = tag.index;
+  }
+  return false;
+}
+
+const pages = new Map();
+let slots = 2;
+const waiting = [];
+async function turn(work) {
+  if (slots) --slots;
+  else await new Promise((go) => waiting.push(go));
+  try { return await work(); } finally { if (waiting.length) waiting.shift()(); else ++slots; }
+}
+
+// Null means that arXiv has no such page. ``whole`` reads it to the end.
+function readPage(paper, whole) {
+  const key = paper.id + (whole ? " whole" : "");
+  const known = pages.get(paper.id + " whole") || pages.get(key);
+  if (known) return known;
+  const result = turn(async () => {
+    const response = await fetch(PAGE + paper.id, { credentials: "omit", referrerPolicy: "no-referrer" });
+    if (response.status === 404) return null;
+    if (!response.ok) throw new Error("arXiv answered " + response.status);
+    let source = "";
+    const reader = response.body.getReader(), decoder = new TextDecoder();
+    for (let part = await reader.read(); !part.done; part = await reader.read()) {
+      source += decoder.decode(part.value, { stream: true });
+      if (!whole && holdsFigure(source)) { reader.cancel().catch(() => {}); break; }
+    }
+    const doc = new DOMParser().parseFromString(source, "text/html");
+    return { figures: pageFigures(doc, paper.id), contacts: pageContacts(doc, paper.authors), text: whole ? pageText(doc) : "" };
+  });
+  pages.set(key, result);
+  result.catch(() => pages.delete(key));   // the next look tries again
+  if (pages.size > 200) pages.delete(pages.keys().next().value);
+  return result;
+}
+
 // ---------------------------------------------------------------- Your data
 
+// The file holds only what the reader chose. arXiv has all the rest: the
+// lists, and what a card shows of a paper. The title helps people read it.
 async function collectData(gamma) {
-  const state = await gamma.getState();
-  const entries = await gamma.storage.list();
-  const values = await Promise.all(entries.map(async ({ key, updated }) => ({ key, updated, value: await gamma.storage.get(key) })));
-  const found = values.filter(({ value }) => value !== undefined);
-  const shelves = found.filter(({ key }) => key.startsWith(SHELF)).map(({ value }) => value);
+  const { settings, zone, schedules } = await gamma.getState();
+  // Titles come from the library of one Gamma, the language from its reader.
+  const { libraryTitles, language, ...preferences } = settings;
+  const keys = (await gamma.storage.list()).map(({ key }) => key).filter((key) => key.startsWith(SHELF));
+  const shelves = (await Promise.all(keys.map((key) => gamma.storage.get(key)))).filter(Boolean);
   if (shelves.some((shelf) => shelf.dataVersion !== 1)) throw new Error("A newer Daily arXiv wrote this data. Update the extension to export it.");
-  const papers = shelves.flatMap((shelf) => Object.values(shelf.papers));
   return {
     format: "daily-arxiv-export",
-    formatVersion: 1,
+    formatVersion: 2,
     exported: new Date().toISOString(),
-    preferences: { ...state.settings, zone: state.zone, schedules: state.schedules },
-    // Empty times mean that the paper is not liked or not saved.
-    papers: papers.map((paper) => ({ ...paper, url: "https://arxiv.org/abs/" + paper.id })),
-    lists: found.filter(({ key }) => DAY.test(key)).reverse().map(({ key, updated, value }) => ({ date: key, updated, ...value })),
+    preferences: { ...preferences, zone, schedules },
+    papers: shelves.flatMap((shelf) => Object.values(shelf.papers))
+      .map(({ id, title, liked, saved }) => ({ id, title, ...(liked && { liked }), ...(saved && { saved }) })),
   };
 }
 
@@ -188,11 +302,61 @@ async function copy(content) {
   }
 }
 
-function ExportData({ ui, collect }) {
+// What a file holds, checked before anything is changed. The first format
+// had the lists and whole papers too, which nothing here reads.
+function readExport(content) {
+  let data;
+  try { data = JSON.parse(content); } catch { /* Not JSON at all. */ }
+  const lists = [data?.papers, ...["categories", "authors", "topics"].map((key) => data?.preferences?.[key])];
+  if (data?.format !== "daily-arxiv-export" || !lists.every(Array.isArray)) {
+    throw new Error("Choose a file that Daily arXiv exported.");
+  }
+  if (![1, 2].includes(data.formatVersion)) throw new Error("A newer Daily arXiv wrote this file. Update the extension to load it.");
+  return data;
+}
+
+// Papers join the ones here. Preferences take the place of the old ones.
+// Gives back the ids of papers that arXiv doesn't know.
+async function loadExport(gamma, data, everything, language) {
+  const unknown = [];
+  const { libraryTitles = [] } = (await gamma.getState()).settings;
+  const { zone, schedules, ...preferences } = data.preferences;
+  const settings = { libraryTitles, ...preferences, language };
+  // The server asks arXiv for the papers of one call at once. The cards
+  // show the people and keywords the file follows.
+  for (let i = 0; everything && i < data.papers.length; i += 100) {
+    const papers = data.papers.slice(i, i + 100).map((paper) => ({ id: paper?.id, liked: paper?.liked, saved: paper?.saved }));
+    unknown.push(...await gamma.backend.call("restore", { papers, settings }));
+  }
+  await gamma.configure({ settings, zone, schedules: schedules?.refresh ? { refresh: schedules.refresh } : {} });
+  return unknown;
+}
+
+function YourData({ ui, first, checking, collect, restore }) {
   const { React, h, text, glyph } = ui;
   const [note, setNote] = React.useState("");
+  const [found, setFound] = React.useState(null);
+  const [loading, setBusy] = React.useState(false);
+  const busy = loading || checking;
+  const file = React.useRef(null);
+  const offer = React.useRef(null);
+  React.useEffect(() => { offer.current?.scrollIntoView({ block: "nearest" }); }, [found]);
+  const choose = async (event) => {
+    const chosen = event.target.files[0];
+    event.target.value = "";
+    if (!chosen) return;
+    setNote("");
+    setFound(null);
+    try { setFound(readExport(await chosen.text())); } catch (err) { setNote(err.message); }
+  };
+  const load = async (everything) => {
+    setBusy(true);
+    // The view shows the result, or what went wrong.
+    if (!await restore(found, everything)) setBusy(false);
+  };
   const run = async (deliver, done) => {
     setNote("");
+    setFound(null);
     const data = collect();
     try {
       await deliver(data.then((value) => JSON.stringify(value, null, 2)));
@@ -201,20 +365,33 @@ function ExportData({ ui, collect }) {
       setNote(err.message || text("Copying isn’t allowed here.", "此处无法复制。"));
     }
   };
-  const summary = ({ papers, lists }) => text(papers.length + " liked or saved, " + lists.length + " daily lists.",
-    papers.length + " 篇喜欢或收藏的论文，" + lists.length + " 份每日列表。");
+  const summary = ({ papers, preferences: { authors, topics } }) => {
+    const number = (list, one) => list.length + " " + one + (list.length === 1 ? "" : "s");
+    return text([number(papers, "liked or saved paper"), number(authors, "followed author"), number(topics, "keyword")].join(", ") + ".",
+      papers.length + " 篇喜欢或收藏的论文，" + authors.length + " 位关注的作者，" + topics.length + " 个关键词。");
+  };
   return h("section", null,
-    h("h3", null, text("Your data", "你的数据")),
-    h("p", { className: "daHint" }, text("Your preferences, liked and saved papers and the daily lists in one JSON file.",
-      "一个 JSON 文件，包含偏好设置、喜欢和收藏的论文，以及每日列表。")),
+    h("h3", null, first ? text("Used it before?", "之前用过？") : text("Your data", "你的数据")),
+    h("p", { className: "daHint" }, first ? text("Load the file you exported from another Gamma.", "载入从其他 Gamma 导出的文件。")
+      : text("Your preferences and the papers you liked or saved, in one small JSON file. Load it here or on another Gamma.",
+        "一个小型 JSON 文件，包含偏好设置以及喜欢和收藏的论文。可在这里或其他 Gamma 中载入。")),
     h("div", { className: "daDataActions" },
-      h("button", { type: "button", className: "uiBtn", onClick: () => run(async (content) =>
+      h("input", { ref: file, type: "file", hidden: true, accept: ".json,application/json", "aria-label": text("Exported file", "导出的文件"), onChange: choose }),
+      !first && h("button", { type: "button", className: "uiBtn", onClick: () => run(async (content) =>
         download("daily-arxiv-" + new Date().toISOString().slice(0, 10) + ".json", await content),
       (data) => text("Exported ", "已导出 ") + summary(data)) },
       glyph("Download"), text("Export my data", "导出我的数据")),
-      h("button", { type: "button", className: "uiBtn ghost", onClick: () => run(copy,
+      h("button", { type: "button", className: "uiBtn", disabled: busy, onClick: () => file.current.click() }, glyph("Upload"), text("Load a file…", "载入文件…")),
+      !first && h("button", { type: "button", className: "uiBtn ghost", onClick: () => run(copy,
         (data) => text("Copied ", "已复制 ") + summary(data)) }, text("Copy instead", "改为复制")),
-      h("span", { role: "status" }, note)));
+      h("span", { role: "status" }, note)),
+    found && h("div", { ref: offer, className: "daLoad", role: "group", "aria-label": text("Load this file", "载入此文件") },
+      h("p", null, summary(found), " ", found.exported && text("Exported ", "导出于 ") + ui.date(found.exported) + text(".", "。")),
+      h("p", { className: "daHint" }, text("The papers are added to yours, with their abstracts from arXiv. Your preferences are replaced.", "论文会添加到现有数据中，摘要取自 arXiv。偏好设置会被替换。")),
+      h("div", { className: "daDataActions" },
+        h("button", { type: "button", className: "uiBtn primary", disabled: busy, onClick: () => load(true) }, loading ? text("Loading…", "正在载入…") : text("Load everything", "全部载入")),
+        h("button", { type: "button", className: "uiBtn", disabled: busy, onClick: () => load(false) }, text("Only preferences", "仅偏好设置")),
+        h("button", { type: "button", className: "uiBtn ghost", disabled: busy, onClick: () => setFound(null) }, text("Cancel", "取消")))));
 }
 
 // -------------------------------------------------------------- Preferences
@@ -238,19 +415,22 @@ function libraryTitles(records) {
   return [...titles];
 }
 
-function Preferences({ ui, state, checking, first, save, collect, onReload, onCancel, onDone }) {
+function Preferences({ ui, state, checking, first, save, allowAi, collect, restore, onReload, onCancel, onDone }) {
   const { React, h, icons, text, glyph } = ui;
+  // Compared by content: allowing the AI makes a new revision too.
+  const stored = JSON.stringify([state.settings, state.daily, state.zone]);
   const current = () => ({
-    revision: state.revision,
+    stored,
     ...Object.fromEntries(fields.map((key) => [key, state.settings[key].join(", ")])),
     personalized: state.settings.personalized ?? true, libraryTitles: state.settings.libraryTitles || [],
+    figures: state.settings.figures || "first", summaries: !!state.settings.summaries, saveOnAdd: !!state.settings.saveOnAdd,
     notify: !!state.daily, daily: state.daily || "08:00", zone: state.zone,
   });
   const [draft, edit] = React.useState(current);
   const file = React.useRef(null);
   const [reading, setReading] = React.useState(false);
   const [fileError, setFileError] = React.useState("");
-  const changed = draft.revision !== state.revision;
+  const changed = draft.stored !== stored;
   const set = (key, value) => edit((prev) => ({ ...prev, [key]: value }));
   const readTitles = async (event) => {
     const bibliography = event.target.files[0];
@@ -278,15 +458,21 @@ function Preferences({ ui, state, checking, first, save, collect, onReload, onCa
     h("span", null, label),
     h("span", { className: "switch" },
       h("input", { type: "checkbox", checked: draft[key], disabled: checking || reading,
-        onChange: (event) => set(key, event.target.checked) }),
+        onChange: (event) => key === "summaries" && event.target.checked ? withAi(key, true) : set(key, event.target.checked) }),
       h("span", { className: "switchTrack" })));
+  // Gamma asks once whether this extension may use the AI.
+  const withAi = async (key, value) => { if (await allowAi()) set(key, value); };
+  const figureChoice = (value, label) => h("label", null, h("input", { type: "radio", name: "daFigures", value, checked: draft.figures === value, disabled: checking,
+    onChange: () => value === "ai" ? withAi("figures", value) : set("figures", value) }), h("span", null, label));
   const submit = async (event) => {
     event.preventDefault();
     if (changed || checking || reading) return;
     const settings = Object.fromEntries(fields.map((key) => [key, words(draft[key])]));
     settings.personalized = draft.personalized;
     settings.libraryTitles = draft.libraryTitles;
-    if (await save({ settings, zone: draft.zone.trim(), daily: draft.notify ? draft.daily : "", revision: draft.revision })) onDone();
+    for (const key of ["figures", "summaries", "saveOnAdd"]) settings[key] = draft[key];
+    settings.language = ui.locale;   // of the summaries
+    if (await save({ settings, zone: draft.zone.trim(), daily: draft.notify ? draft.daily : "", revision: state.revision })) onDone();
   };
 
   return h("form", { className: "daPreferences", onSubmit: submit },
@@ -323,6 +509,20 @@ function Preferences({ ui, state, checking, first, save, collect, onReload, onCa
             draft.libraryTitles.length > 0 && h("details", null,
               h("summary", null, text("Library titles", "文库标题") + " (" + draft.libraryTitles.length + ")"),
               h("ol", null, ...draft.libraryTitles.map((title) => h("li", { key: title }, title)))))),
+        !first && h("section", null,
+          h("h3", null, text("Cards", "卡片")),
+          h("fieldset", { className: "daChoice" }, h("legend", null, text("Figure", "图片")),
+            figureChoice("off", text("None", "无")), figureChoice("first", text("First one", "第一张")), figureChoice("ai", text("AI’s choice", "AI 选择"))),
+          h("small", null, text("Figures come from the paper’s page on arXiv. About one paper in twenty has none.", "图片来自论文的 arXiv 网页，约二十分之一的论文没有网页。")),
+          toggle("summaries", glyph("Sparkle"), text("AI summaries", "AI 摘要")),
+          h("small", null, text("Your AI model sums up each new paper in two or three sentences, five papers per request.",
+            "由你的 AI 模型用两三句话总结每篇新论文，每次请求处理五篇。")),
+          toggle("saveOnAdd", glyph("Bookmark"), text("Save papers I add to the library", "收藏我添加到文库的论文")),
+          h("small", null, text("Add to library then also puts the paper on your Saved list.", "点击“添加到文库”时，论文也会加入收藏。"))),
+        !first && h("section", null,
+          h("h3", null, text("In the AI chat", "在 AI 聊天中")),
+          h("small", null, text("Ask AI below a paper takes it to the chat for your question. To find, like or save papers or follow people there, type @ and choose Daily arXiv.",
+            "点击论文下方的“问 AI”，可在聊天中就该论文提问。要在聊天中查找、喜欢或收藏论文，或关注作者，请输入 @ 并选择 Daily arXiv。"))),
         h("section", null,
           toggle("notify", h(icons.Clock, { size: 16 }), text("Daily Inbox reminder", "每日收件箱提醒")),
           h("small", null, text("Gamma checks for new matches while the server is running, even with this tab closed.",
@@ -332,7 +532,7 @@ function Preferences({ ui, state, checking, first, save, collect, onReload, onCa
               h("input", { type: "time", required: true, value: draft.daily, disabled: checking,
                 onChange: (event) => set("daily", event.target.value) })),
             input("zone", text("Time zone", "时区"), "America/Los_Angeles"))),
-        !first && h(ExportData, { ui, collect }))),
+        h(YourData, { ui, first, checking, collect, restore }))),
     h("footer", { className: "daSave" },
       h("div", { className: "daColumn" },
         onCancel && h("button", { className: "uiBtn", type: "button", disabled: checking, onClick: onCancel }, text("Cancel", "取消")),
@@ -351,13 +551,29 @@ const initials = (name) => {
   const parts = name.split(/\s+/).filter(Boolean);
   return ((parts[0]?.[0] || "?") + (parts.length > 1 ? parts.at(-1)[0] : "")).toUpperCase();
 };
-// The server's rule: one surname, and given names that agree or abbreviate each other.
+// The server's rule: one surname, and given names that agree or abbreviate each
+// other. Jian-Wei is Jianwei, and a middle initial can be missing.
 const nameParts = (name) => plain(name).normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
 const same = (name) => (followed) => {
   const wanted = nameParts(followed), person = nameParts(name);
-  return wanted.length > 0 && wanted.length <= person.length && wanted.at(-1) === person.at(-1) && wanted.slice(0, -1).every((part, i) =>
+  if (!wanted.length || !person.length || wanted.pop() !== person.pop()) return false;
+  if (wanted.join("") === person.join("")) return true;
+  const given = wanted.length > person.length ? wanted.filter((part, i) => !i || part.length > 1) : wanted;
+  return given.length <= person.length && given.every((part, i) =>
     part === person[i] || part[0] === person[i][0] && Math.min(part.length, person[i].length) === 1);
 };
+// Finds the followed name that covers an author, if any. A long list asks for many names on every render.
+function follower(followed) {
+  const surnames = new Map(), known = new Map();
+  for (const name of followed) {
+    const surname = nameParts(name).at(-1);
+    surnames.set(surname, [...(surnames.get(surname) || []), name]);
+  }
+  return (name) => {
+    if (!known.has(name)) known.set(name, surnames.get(nameParts(name).at(-1))?.find(same(name)));
+    return known.get(name);
+  };
+}
 // Eight collaborator colours come with the host. A name keeps its colour.
 const tone = (name) => "peer-" + [...name].reduce((sum, c) => (sum * 31 + c.codePointAt(0)) >>> 0, 7) % 8;
 const face = (h, name) => h("span", { className: "daFace " + tone(name), "aria-hidden": true }, initials(name));
@@ -387,27 +603,103 @@ function excerpt(value, limit = 230, focus = 0) {
   return (start ? "… " : "") + value.slice(start, end).trim();
 }
 
-function usePaper({ ui, paper, original, entry, locked, mark, importPdf }) {
+// Reads the paper's page on arXiv once the card comes near the screen.
+function usePage({ ui, original, figures, wanted, choose }) {
+  const { React } = ui;
+  const card = React.useRef(null);
+  const [near, setNear] = React.useState(false);
+  const [page, setPage] = React.useState(null);
+  React.useEffect(() => {
+    if (near) return undefined;
+    const watch = new IntersectionObserver((entries) => { if (entries.some((entry) => entry.isIntersecting)) setNear(true); }, { rootMargin: "300px" });
+    watch.observe(card.current);
+    return () => watch.disconnect();
+  }, [near]);
+  const chosen = original.figure;
+  const read = near && (wanted || figures === "first" || figures === "ai" && !chosen);
+  React.useEffect(() => {
+    if (!read) return undefined;
+    let current = true;
+    readPage(original, figures === "ai" && !chosen).then((found) => {
+      if (!current) return;
+      setPage(found);
+      if (figures === "ai" && !chosen && found?.figures.length > 1) choose(original, found.figures);
+    }, () => { /* The card does without. */ });
+    return () => { current = false; };
+  }, [read, figures, !!chosen, original.id]);
+  return { card, contacts: page?.contacts || [], picture: figures === "off" ? null : (figures === "ai" && chosen) || page?.figures[0] };
+}
+
+// What the AI chat gets of a paper. Gamma's assistant can read all of it by this id.
+const quoted = ({ id, title, authors, authorCount, abstract }) => ["**" + title + "**",
+  authors.join(", ") + (authorCount > authors.length ? " (" + authorCount + " authors)" : "")
+  + " · [arXiv:" + id + "](https://arxiv.org/abs/" + id + ")", abstract].join("\n\n");
+
+function usePaper(props) {
+  const { ui, paper, original, entry, folded, figures, mark, importPdf, saveOnAdd, summarize, quote } = props;
   const { React, h, icons, text, glyph } = ui;
   const [open, setOpen] = React.useState(false);
   const [popped, setPopped] = React.useState("");
+  const [people, setPeople] = React.useState(false);
+  const [writing, setWriting] = React.useState(false);
   const heading = React.useId();
   const url = "https://arxiv.org/abs/" + paper.id;
   const link = { href: url, target: "_blank", rel: "noopener noreferrer" };
   const toggle = (name, icon, label, done) => {
     const on = !!entry?.[name];
     return h("button", { type: "button", className: "daAct da-" + name + (on && popped === name ? " pop" : ""), "aria-pressed": on, "aria-label": label,
-      disabled: locked, title: on ? done : label, onClick: () => { setPopped(on ? "" : name); mark(original, name); } },
+      title: on ? done : label, onClick: () => { setPopped(on ? "" : name); mark(original, name); } },
     glyph(icon, { size: 20, filled: on }), h("span", null, label));
   };
+  const write = async () => {
+    setWriting(true);
+    try { await summarize(original); } finally { setWriting(false); }
+  };
+  const add = () => {
+    importPdf(url);
+    if (saveOnAdd && !entry?.saved) mark(original, "saved");
+  };
   return {
-    open, setOpen, heading, link, followed: paper.followed, matches: paper.matches,
+    ...usePage({ ...props, figures: folded && !open ? "off" : figures, wanted: people }),
+    open, setOpen, people, setPeople, heading, link, followed: paper.followed, matches: paper.matches,
     like: toggle("liked", "Heart", text("Like", "喜欢"), text("Remove like", "取消喜欢")),
     save: toggle("saved", "Bookmark", text("Save", "收藏"), text("Remove from saved", "取消收藏")),
+    ask: h("button", { type: "button", className: "daAct da-ask", "aria-label": text("Ask AI", "问 AI"), title: text("Ask about this paper in the chat", "在聊天中询问这篇论文"),
+      onClick: () => quote(quoted(paper)) }, glyph("Chat", { size: folded ? 16 : 20 }), h("span", null, text("Ask AI", "问 AI"))),
     source: h("a", { ...link, className: "daAct", "aria-label": "arXiv", title: text("Open on arXiv", "在 arXiv 打开") }, h(icons.ExternalLink, { size: 16 }), h("span", null, "arXiv")),
     add: importPdf && h("button", { type: "button", className: "daAct", "aria-label": text("Add to library", "添加到文库"),
-      title: text("Add to library", "添加到文库"), onClick: () => importPdf(url) }, h(icons.Plus, { size: 16 }), h("span", null, text("Add to library", "添加到文库"))),
+      title: saveOnAdd ? text("Add to library and save", "添加到文库并收藏") : text("Add to library", "添加到文库"), onClick: add },
+    h(icons.Plus, { size: 16 }), h("span", null, text("Add to library", "添加到文库"))),
+    write: summarize && !paper.summary && h("button", { type: "button", className: "daText daWrite", disabled: writing, onClick: write },
+      glyph("Sparkle", { size: 14 }), writing ? text("Summarizing…", "正在总结…") : text("Summarize", "总结")),
   };
+}
+
+function Follow({ ui, name, following, follow }) {
+  const { h, text } = ui;
+  const on = following(name);
+  return h("button", { type: "button", className: "daText daFollow", "aria-pressed": !!on,
+    "aria-label": on ? text("Unfollow " + name, "取消关注 " + name) : text("Follow " + name, "关注 " + name),
+    onClick: () => follow(on || name, !!on) }, on ? text("Following", "已关注") : text("Follow", "关注"));
+}
+
+const Summary = ({ ui, paper }) => paper.summary ? ui.h("p", { className: "daSummary" },
+  ui.h("small", null, ui.glyph("Sparkle", { size: 14 }), ui.text("AI summary", "AI 摘要")), ...typeset(ui.h, paper.summary)) : null;
+
+function Figure({ ui, picture }) {
+  const { React, h, text } = ui;
+  const [state, setState] = React.useState("");
+  const [open, setOpen] = React.useState(false);
+  React.useEffect(() => { setState(""); setOpen(false); }, [picture?.url]);
+  if (!picture || state === "missing") return null;
+  const short = excerpt(picture.caption, 110);
+  return h("figure", { className: "daFigure" },
+    h("a", { href: picture.url, target: "_blank", rel: "noopener noreferrer", title: text("Open the figure", "打开图片") },
+      h("img", { src: picture.url, alt: [picture.label, plain(short)].filter(Boolean).join(": ") || text("Figure", "图"), className: state, decoding: "async", referrerPolicy: "no-referrer",
+        onLoad: () => setState("ready"), onError: () => setState("missing") })),
+    (picture.label || picture.caption) && h("figcaption", null, picture.label && h("strong", null, picture.label + " "), ...typeset(h, open ? picture.caption : short), " ",
+      short !== picture.caption && h("button", { type: "button", className: "daText", "aria-expanded": open, onClick: () => setOpen(!open) },
+        open ? text("Show less", "收起") : text("… more", "… 展开"))));
 }
 
 // Only explicit follows and keywords are filters. Show the strongest
@@ -442,61 +734,69 @@ function Reasons({ ui, followed, matches, recommendation, pick }) {
 }
 
 function Post(props) {
-  const { ui, paper, when, pick } = props;
-  const { h, text } = ui;
-  const { open, setOpen, heading, link, followed, matches, like, save, source, add } = usePaper(props);
-  const [people, setPeople] = ui.React.useState(false);
+  const { ui, paper, when, pick, following } = props;
+  const { h, text, glyph } = ui;
+  const { card, open, setOpen, people, setPeople, heading, link, followed, matches, contacts, picture, like, save, ask, source, add, write } = usePaper(props);
   // The person this reader follows signs the post, else the first author.
-  const lead = paper.authors.find((name) => followed.some(same(name))) || paper.authors[0] || "arXiv";
-  const mine = followed.find(same(lead));
+  const lead = paper.authors.find(following) || paper.authors[0] || "arXiv";
+  const last = paper.authors.at(-1);
+  // The corresponding or last author often leads the group.
+  const mail = contacts.map(plain);
+  const senior = [...[...mail].reverse(), last, paper.authors[0]].find((name) => name && name !== lead);
   const others = paper.authorCount - 1;
   const hidden = paper.authorCount - paper.authors.length;
   const short = excerpt(paper.abstract, 230, paper.abstractFocus);
-  return h("article", { className: "daPost", "aria-labelledby": heading },
+  const shown = open ? paper.abstract : paper.summary ? "" : short;
+  const envelope = h("span", { role: "img", "aria-label": text("Corresponding author", "通讯作者"), title: text("Corresponding author", "通讯作者") }, glyph("Mail", { size: 14 }));
+  return h("article", { className: "daPost", "aria-labelledby": heading, ref: card },
     h("header", { className: "daHead" }, face(h, lead),
       h("div", { className: "daWho" },
-        h("p", null, h("strong", null, lead), mine && h("button", { type: "button", className: "daText",
-          title: text("Show papers by this author", "只看这位作者"), onClick: () => pick(mine) }, text("Following", "已关注"))),
-        h("p", { className: "daMeta" }, [others > 0 && text("and " + others + (others === 1 ? " other" : " others"), "等 " + paper.authorCount + " 人"),
-          when, paper.categories[0]].filter(Boolean).join(" · "))),
+        h("p", null, h("strong", null, lead), paper.authors.length > 0 && h(Follow, { ...props, name: lead })),
+        h("p", { className: "daMeta" }, senior && text("with ", "与 ") + senior, mail.includes(senior) && envelope,
+          senior && others > 1 && text(" and " + (others - 1) + " more", " 等 " + paper.authorCount + " 人"),
+          senior && " · ", [when, paper.categories[0]].filter(Boolean).join(" · "))),
       others > 0 && h("button", { type: "button", className: "daPile", "aria-expanded": people, "aria-label": text("All authors", "全部作者"),
         title: text("All authors", "全部作者"), onClick: () => setPeople(!people) },
-      ...paper.authors.filter((name) => name !== lead).slice(0, 3).map((name) => face(h, name)),
+      ...paper.authors.filter((name) => name !== lead).slice(-3).map((name) => face(h, name)),
       others > 3 && h("span", { className: "daFace more" }, "+" + (others - 3)))),
-    people && h("ul", { className: "daPeople" }, ...paper.authors.map((name) => h("li", null, face(h, name), name)),
-      hidden > 0 && h("li", { className: "daMeta" }, text("and " + hidden + " more", "另有 " + hidden + " 人"))),
+    people && h("ul", { className: "daPeople" }, ...paper.authors.map((name) => h("li", { key: name }, face(h, name), h("span", null, name, mail.includes(name) && envelope,
+      name === last && others > 0 && h("small", null, text("last author", "末位作者"))), h(Follow, { ...props, name }))),
+    hidden > 0 && h("li", { className: "daMeta" }, text("and " + hidden + " more", "另有 " + hidden + " 人"))),
     h("h3", { id: heading }, h("a", link, ...typeset(h, paper.title))),
-    h("p", { className: "daAbstract" }, ...typeset(h, open ? paper.abstract : short), open && " ",
-      short !== paper.abstract && h("button", { type: "button", className: "daText", "aria-expanded": open, onClick: () => setOpen(!open) },
-        open ? text("Show less", "收起") : text("… more", "… 展开"))),
-    h(Reasons, { ui, followed: followed.filter((name) => name !== mine), matches, recommendation: paper.recommendation, pick }),
-    h("div", { className: "daActions" }, like, save, source, add));
+    h(Summary, { ui, paper }),
+    h("p", { className: "daAbstract" }, ...typeset(h, shown), shown && " ",
+      (paper.summary || short !== paper.abstract) && h("button", { type: "button", className: "daText", "aria-expanded": open, onClick: () => setOpen(!open) },
+        open ? text("Show less", "收起") : paper.summary ? text("Show abstract", "查看原文摘要") : text("… more", "… 展开")), write),
+    h(Figure, { ui, picture }),
+    h(Reasons, { ui, followed: followed.filter((name) => !same(lead)(name)), matches, recommendation: paper.recommendation, pick }),
+    h("div", { className: "daActions" }, like, save, ask, source, add));
 }
 
 function Row(props) {
-  const { ui, paper, when, pick } = props;
+  const { ui, paper, when, pick, following } = props;
   const { h, icons, text } = ui;
-  const { open, setOpen, heading, link, followed, matches, like, save, source, add } = usePaper(props);
-  const wanted = (name) => followed.some(same(name));
+  const { card, open, setOpen, heading, link, followed, matches, picture, like, save, ask, source, add, write } = usePaper({ ...props, folded: true });
   // A closed line starts with the people this reader follows.
-  const shown = open ? paper.authors : [...paper.authors].sort((a, b) => wanted(b) - wanted(a)).slice(0, 3);
+  const shown = open ? paper.authors : [...paper.authors].sort((a, b) => !!following(b) - !!following(a)).slice(0, 3);
   const more = paper.authorCount - shown.length;
-  return h("article", { className: "daRow" + (open ? " open" : "") + (when ? " dated" : ""), "aria-labelledby": heading },
+  return h("article", { className: "daRow" + (open ? " open" : "") + (when ? " dated" : ""), "aria-labelledby": heading, ref: card },
     h("div", { className: "daLine" },
       h("button", { type: "button", className: "daFold", "aria-expanded": open, "aria-label": text("Abstract", "摘要"),
         onClick: () => setOpen(!open) }, h(icons.ChevronDown, { size: 16 })),
       h("h3", { id: heading }, h("a", link, ...typeset(h, paper.title))),
       h("div", { className: "daFacts" },
-        h("p", { className: "daNames" }, ...shown.flatMap((name, i) => [i ? ", " : "", wanted(name) ? h("strong", null, name) : name]),
+        h("p", { className: "daNames" }, ...shown.flatMap((name, i) => [i ? ", " : "", following(name) ? h("strong", null, name) : name]),
           more > 0 && text(" +" + more, " 等 " + paper.authorCount + " 人")),
         h("p", { className: "daCategory" }, open ? paper.categories.join(", ") : paper.categories[0]),
         when && h("p", null, when)),
       // An open row names its quiet actions below the abstract.
-      h("div", { className: "daActions" }, !open && source, !open && add, like, save)),
+      h("div", { className: "daActions" }, !open && ask, !open && source, !open && add, like, save)),
     open && h("div", { className: "daMore" },
-      h("p", { className: "daAbstract" }, ...typeset(h, paper.abstract)),
+      h(Summary, { ui, paper }),
+      h("p", { className: "daAbstract" }, ...typeset(h, paper.abstract), " ", write),
+      h(Figure, { ui, picture }),
       h(Reasons, { ui, followed, matches, recommendation: paper.recommendation, pick }),
-      h("div", { className: "daActions" }, source, add)));
+      h("div", { className: "daActions" }, ask, source, add)));
 }
 
 function Empty({ ui, icon, title, children, action }) {
@@ -522,9 +822,12 @@ function Stories({ ui, papers, term, pick }) {
 }
 
 // The feed, the saved papers and the liked ones, as posts or as lines.
-function Papers({ ui, view, depth, place, attempt, visible, checking, library, kept, tab, setTab, layout, setLayout, query, setQuery, run, edit, selectDay, older, ...card }) {
+function Papers({ ui, view, depth, place, attempt, visible, checking, library, kept, tab, setTab, layout, setLayout, query, setQuery, run, edit, selectDay, older, summarizeDay, ...card }) {
   const { React, h, icons, text, glyph, date, locale } = ui;
-  const { days, editions, daily, zone } = view;
+  const { days, daily, zone } = view;
+  // A list keeps the people who were followed when it was made.
+  const current = (paper) => ({ ...paper, followed: [...new Set(paper.authors.map(card.following).filter(Boolean))] });
+  const editions = view.editions.map((edition) => ({ ...edition, data: { ...edition.data, papers: edition.data.papers.map(current) } }));
   const scroller = React.useRef(null);
   const term = query.trim().toLowerCase();
   // Another list starts at its top. The same one returns to its place, which
@@ -547,7 +850,7 @@ function Papers({ ui, view, depth, place, attempt, visible, checking, library, k
     return [...marked, ...[...kept.values()].filter((paper) => paper[name] && !library.get(paper.id)?.[name])]
       .sort((a, b) => at(b) - at(a) || (a.id < b.id ? 1 : -1));
   };
-  const all = tab === "feed" ? editions.flatMap(({ data }) => data.papers) : collection(tab);
+  const all = tab === "feed" ? editions.flatMap(({ data }) => data.papers) : collection(tab).map(current);
   // A followed name or topic shows the papers it brought in. Older lists may not
   // know it yet, so its whole words count too, as on the server. Other text searches.
   const reason = (paper) => [...paper.followed, ...paper.matches].some((name) => name.toLowerCase() === term);
@@ -556,17 +859,36 @@ function Papers({ ui, view, depth, place, attempt, visible, checking, library, k
   const hit = (paper) => phrase ? reason(paper) || phrase.test(contents(paper)) : contents(paper, ...paper.categories).includes(term);
   const count = (name) => [...library.values()].filter((paper) => paper[name]).length;
   const item = layout === "list" ? Row : Post;
-  const render = (paper, when) => h(item, { ...card, key: paper.id, ui, paper: readable(paper), original: paper, when, entry: library.get(paper.id), locked: checking, pick: setQuery });
+  const render = (paper, when, day = "") => h(item, { ...card, key: paper.id, ui, paper: readable(paper), original: paper, when, entry: library.get(paper.id), pick: setQuery,
+    choose: (chosen, figures) => card.choose(day, chosen, figures), summarize: card.summarize && ((chosen) => card.summarize(day, chosen)) });
   const tabs = [["feed", text("Feed", "动态")], ["saved", text("Saved", "收藏"), count("saved")], ["liked", text("Liked", "喜欢"), count("liked")]];
   const noMatch = () => h(Empty, { ui, key: "none", icon: h(icons.Search, { size: 20 }), title: text("No papers match this filter", "没有符合筛选条件的论文"),
     action: h("button", { type: "button", className: "uiBtn", onClick: () => setQuery("") }, text("Clear filter", "清除筛选")) },
   text("Try a shorter phrase.", "请尝试更短的关键词。"));
 
   // The first count speaks when a filter changes it.
-  const head = (title, picker, ...notes) => h("header", { className: "daDayHead" }, h("div", { className: "daTitle" }, h("h2", null, title), picker),
+  const head = (title, picker, ...notes) => h("header", { className: "daDayHead" }, h("div", { className: "daTitles" }, h("div", { className: "daTitle" }, h("h2", null, title), picker && picker[0]), picker && picker[1]),
     ...notes.filter(Boolean).map((note, i) => h("p", { className: "daHint", role: i || picker === false ? undefined : "status" }, note)));
-  const picker = (day) => h(React.Fragment, null, h(icons.ChevronDown, { size: 16 }), h("select", { "aria-label": text("Edition", "日期"), value: day,
-    disabled: checking, onChange: (event) => selectDay(event.target.value) }, ...days.map((value) => h("option", { value, key: value }, date(value)))));
+  // Any day can be asked for. arXiv has no list on weekends.
+  const newest = days[0] > localDay() ? days[0] : localDay();
+  const picker = (day) => {
+    const step = (icon, to, label) => h("button", { type: "button", className: "uiBtn sm iconSq ghost", disabled: to > newest, "aria-label": label, title: label, onClick: () => selectDay(to) }, glyph(icon));
+    return [h(React.Fragment, null, h(icons.ChevronDown, { size: 16 }), h("input", { type: "date", "aria-label": text("Day", "日期"), value: day, min: "1991-08-14", max: newest,
+      onClick: (event) => { try { event.currentTarget.showPicker(); } catch { /* The field still takes a typed date. */ } },
+      onChange: (event) => { if (event.target.value && event.target.validity.valid) selectDay(event.target.value); } })),
+    h("div", { className: "daSteps" }, step("Left", nextWeekday(day, -1), text("Day before", "前一天")), step("Right", nextWeekday(day, 1), text("Day after", "后一天")))];
+  };
+  const longDate = (day) => date(day, { weekday: "long", month: "long", day: "numeric", ...(day.slice(0, 4) !== localDay().slice(0, 4) && { year: "numeric" }) });
+  const missing = (day) => {
+    const weekend = [0, 6].includes(new Date(day + "T12:00:00").getDay());
+    const today = day === localDay();
+    return h(Empty, { ui, icon: h(icons.Calendar, { size: 20 }), title: weekend ? text("No list on weekends", "周末没有列表") : text("Not looked up yet", "尚未查询"),
+      action: weekend ? h("button", { type: "button", className: "uiBtn", onClick: () => selectDay(nextWeekday(day, -1)) }, text("Go to Friday", "转到周五"))
+        : h("button", { type: "button", className: "uiBtn primary", disabled: checking, onClick: () => run(today ? "" : day) }, h(icons.Search, null), text("Find papers", "查找论文")) },
+    weekend ? text("arXiv lists new papers from Monday to Friday.", "arXiv 仅在周一至周五发布新论文。")
+    : today ? text("Get arXiv’s newest list. Today’s may not be out yet.", "获取 arXiv 最新的列表。今天的列表可能尚未发布。")
+    : text("Get the papers arXiv listed on this day and rank them for you.", "获取 arXiv 当天发布的论文，并按你的兴趣排序。"));
+  };
 
   const more = () => h("button", { type: "button", className: "uiBtn", onClick: older }, text("Show earlier papers", "查看更早的论文"));
 
@@ -577,25 +899,31 @@ function Papers({ ui, view, depth, place, attempt, visible, checking, library, k
     body = shown.map(({ day, updated, data }, i) => {
       const papers = term ? data.papers.filter(hit) : data.papers;
       const total = data.papers.length;
+      if (!data.categories && !updated) return h("section", { key: day, className: "daDay", "aria-label": date(day) }, head(longDate(day), picker(day)), missing(day));
+      const unwritten = summarizeDay && total > 0 && !checking && data.papers.some((paper) => !paper.summary);
       return h("section", { key: day, className: "daDay", "aria-label": date(day) },
-        head(date(day, { weekday: "long", month: "long", day: "numeric" }), !i && picker(day),
+        head(longDate(day), !i && picker(day),
           text((term ? papers.length + " of " : "") + (total === 1 ? "1 paper" : total + " papers") + " from " + data.scanned + " new submissions",
             "来自 " + data.scanned + " 篇新投稿的 " + total + " 篇论文" + (term ? "，符合筛选 " + papers.length + " 篇" : ""))
-            + " · " + text("checked ", "更新于 ") + new Date(updated).toLocaleTimeString(locale, { hour: "numeric", minute: "2-digit" }),
+            + " · " + text("checked ", "更新于 ") + new Date(data.checked || updated).toLocaleTimeString(locale, { hour: "numeric", minute: "2-digit" }),
           data.capped && text("The feed reached arXiv’s limit. Try fewer categories.", "订阅源已达到 arXiv 上限，请减少分类。"),
           data.matched > total && text("Showing " + total + " of " + data.matched + " matches.",
-            "共匹配 " + data.matched + " 篇，显示前 " + total + " 篇。")),
+            "共匹配 " + data.matched + " 篇，显示前 " + total + " 篇。"),
+          unwritten && h(React.Fragment, null, data.problem ? data.problem + " " : text("Some papers have no AI summary yet. ", "部分论文还没有 AI 摘要。"),
+            h("button", { type: "button", className: "daText", onClick: () => summarizeDay(day) }, text("Write summaries", "生成摘要")))),
         !total ? h(Empty, { ui, icon: h(icons.Book, { size: 20 }), title: text("No new matches", "没有新匹配") },
           text("Try another topic or check the next arXiv announcement.", "请尝试其他主题，或等待 arXiv 的下次更新。"))
-        : h("div", { className: "daItems" }, ...papers.map((paper) => render(paper))));
+        : h("div", { className: "daItems" }, ...papers.map((paper) => render(paper, "", day))));
     });
-    if (!shown.length) body.push(head(date(editions[0].day, { weekday: "long", month: "long", day: "numeric" }), picker(editions[0].day)), noMatch());
-    const last = editions.at(-1).day;
+    if (!shown.length) body.push(head(longDate(editions[0].day), picker(editions[0].day)), noMatch());
+    const last = editions.at(-1).day, before = nextWeekday(last, -1);
     const caught = !term && editions[0].day === days[0] && all.length > 0;
     body.push(h("div", { key: "end", className: "daEnd" }, caught && h("span", { className: "daToken" }, h(icons.Check, { size: 20 })),
       caught && h("p", null, text("You’re all caught up.", "已经看完了。")),
       term && h("p", { className: "daHint" }, text("Searched back to ", "已搜索到 ") + date(last)),
-      last !== days.at(-1) && more()));
+      days.some((day) => day < last) ? more()
+        : editions.at(-1).updated && !term && h("button", { type: "button", className: "uiBtn", disabled: checking, onClick: () => { older(); run(before, true); } },
+          text("Find papers from " + date(before, { month: "long", day: "numeric" }), "查找 " + date(before, { month: "long", day: "numeric" }) + "的论文"))));
   } else {
     const papers = all.filter(hit);
     const shown = papers.slice(0, depth * 50);
@@ -624,7 +952,7 @@ function Papers({ ui, view, depth, place, attempt, visible, checking, library, k
         h("div", { className: "daTools" },
           h("span", { className: "daSwitcher", role: "group", "aria-label": text("Layout", "布局") },
             choice("feed", glyph("Cards"), text("Feed view", "动态视图")), choice("list", glyph("Lines"), text("List view", "列表视图"))),
-          tool(icons.Refresh, text("Refresh", "刷新"), run), tool(icons.Sliders, text("Preferences", "偏好设置"), edit)))),
+          tool(icons.Refresh, text("Refresh", "刷新"), () => run("")), tool(icons.Sliders, text("Preferences", "偏好设置"), edit)))),
     h("div", { className: "daColumn daPage" },
       h(Stories, { ui, papers: all, term, pick: setQuery }),
       h("div", { className: "daFind" },
@@ -644,7 +972,7 @@ function rememberedLayout() {
 }
 
 // For ui.test.mjs.
-export { collectData, excerpt, explanation, libraryTitles, plain, typeset };
+export { collectData, excerpt, explanation, follower, holdsFigure, libraryTitles, loadExport, nextWeekday, plain, quoted, readExport, same, typeset };
 
 export default function DailyArxiv({ React, gamma, state, navigation, locale, icons, visible }) {
   const ui = React.useMemo(() => toolkit({ React, icons, locale }), [React, icons, locale]);
@@ -693,8 +1021,10 @@ export default function DailyArxiv({ React, gamma, state, navigation, locale, ic
       const entries = await gamma.storage.list();
       const days = entries.filter(({ key }) => DAY.test(key)).reverse();
       const start = days.findIndex(({ key }) => key === selected);
-      const editions = [];
-      let filled = 0;
+      // A day nobody asked arXiv for yet has a page of its own.
+      const absent = DAY.test(selected) && start < 0;
+      const editions = absent ? [{ day: selected, updated: "", data: { papers: [], scanned: 0, matched: 0 } }] : [];
+      let filled = absent ? depth : 0;
       for (const entry of days.slice(Math.max(start, 0))) {
         // An empty day never ends the feed. It leads on to the one before.
         if (filled === depth) break;
@@ -707,14 +1037,13 @@ export default function DailyArxiv({ React, gamma, state, navigation, locale, ic
       if (!current) return;
       const papers = shelves.flatMap((shelf) => shelf?.dataVersion === 1 ? Object.values(shelf.papers) : []);
       setView({ days: days.map(({ key }) => key), editions, papers });
-      setNotice(selected && start < 0 ? text("This list expired. Showing the latest one.", "该列表已过期，已显示最新列表。") : "");
+      setNotice("");
     }
     load().catch((err) => { if (current) setNotice(err.message); });
     return () => { current = false; };
   }, [gamma.storage, selected, depth, state.storageVersion, visible, locale, attempt]);
 
-  // One write at a time. The server discards a check when a like lands during
-  // it, so likes wait for a running one, also when another device started it.
+  // One write at a time, in the order of the clicks.
   function queue(work) {
     const result = tail.current.then(work);
     tail.current = result.catch(() => {});
@@ -735,11 +1064,8 @@ export default function DailyArxiv({ React, gamma, state, navigation, locale, ic
     if (!on && tab === name) setKept((map) => map.has(paper.id) ? map : new Map(map).set(paper.id, entry));
     const call = () => gamma.backend.call("mark", { paper, [name]: on });
     try {
-      const stored = await queue(async () => {
-        while ((await gamma.getState()).running) await new Promise((done) => setTimeout(done, 1000));
-        // After a conflict the client has the new state, so one more try is enough.
-        return call().catch((err) => { if (err.status !== 409) throw err; return call(); });
-      });
+      // After a conflict the client has the new state, so one more try is enough.
+      const stored = await queue(() => call().catch((err) => { if (err.status !== 409) throw err; return call(); }));
       setView((prev) => ({ ...prev, papers: [...prev.papers.filter(({ id }) => id !== paper.id), ...(stored ? [stored] : [])] }));
     } catch (err) {
       setProblem(err.message);
@@ -747,7 +1073,90 @@ export default function DailyArxiv({ React, gamma, state, navigation, locale, ic
     setChanges((list) => list.filter((other) => other !== change));
   }
 
-  async function refresh(config) {
+  const following = React.useMemo(() => follower(state.settings.authors), [state.settings.authors]);
+  async function follow(name, remove) {
+    const running = state.running;
+    setProblem("");
+    try {
+      await queue(() => gamma.backend.call("follow", { authors: [name], remove }));
+      // New preferences stop a check that is on its way.
+      if (running) await refresh(null, "", true);
+    } catch (err) { setProblem(err.message); }
+  }
+
+  const ai = !!state.permissions?.ai;
+  // Whether Gamma lets this extension use the AI, asked if need be.
+  async function allowAi() {
+    try {
+      if (!ai && !gamma.permissions) throw new Error(text("Allow AI for this extension in Settings → Extensions first.", "请先在设置 → 扩展中允许此扩展使用 AI。"));
+      return ai || await gamma.permissions.request("ai");
+    } catch (err) {
+      setProblem(err.message);
+      return false;
+    }
+  }
+  async function summarize(day, paper) {
+    setProblem("");
+    try {
+      const page = await readPage(paper, true).catch(() => null);
+      await gamma.backend.call("summary", { date: day, paper, text: page?.text || "", language: locale });
+    } catch (err) {
+      setProblem(err.message);
+    }
+  }
+  async function summarizeDay(day) {
+    setProblem("");
+    if (!await allowAi()) return;
+    try { await gamma.backend.call("summaries", { date: day, language: locale }); } catch (err) { setProblem(err.message); }
+  }
+  // Cards that arrive together share a request.
+  const choices = React.useRef({ asked: new Set(), waiting: [] });
+  function choose(day, paper, figures) {
+    const { asked, waiting } = choices.current;
+    if (!ai || asked.has(paper.id)) return;
+    asked.add(paper.id);
+    waiting.push({ day, paper, figures: figures.slice(0, 12) });
+    clearTimeout(choices.current.timer);
+    choices.current.timer = setTimeout(send, 1500);
+  }
+  async function send() {
+    const { waiting } = choices.current;
+    while (waiting.length) {
+      const day = waiting[0].day;
+      const batch = waiting.filter((item) => item.day === day).slice(0, 5);
+      batch.forEach((item) => waiting.splice(waiting.indexOf(item), 1));
+      try {
+        await gamma.backend.call("figure", { date: day, papers: batch.map(({ paper, figures }) => ({ paper, figures })) });
+      } catch (err) {
+        // The first figure stays. Don't ask again until the view opens anew.
+        waiting.length = 0;
+        setProblem(text("The AI couldn’t choose figures. ", "AI 无法选择图片。") + err.message);
+        return;
+      }
+    }
+  }
+  React.useEffect(() => () => clearTimeout(choices.current.timer), []);
+
+  async function restore(data, everything) {
+    setProblem("");
+    try {
+      const { summaries, figures } = data.preferences;
+      if (summaries || figures === "ai") await allowAi();
+      const unknown = await queue(() => loadExport(gamma, data, everything, locale));
+      edit(false);
+      reload();
+      // The file has no lists. The newest one follows the preferences it brought.
+      await refresh(null);
+      if (unknown.length) setProblem((other) => [other, text("arXiv has no paper ", "arXiv 上没有论文 ") + unknown.join(", ") + text(".", "。")].filter(Boolean).join(" "));
+      return true;
+    } catch (err) {
+      setProblem(err.message);
+      return false;
+    }
+  }
+
+  // ``day`` asks for an earlier one. ``stay`` keeps the feed where it is.
+  async function refresh(config, day = "", stay = false) {
     setRefreshing(true);
     setProblem("");
     let saved = false;
@@ -762,9 +1171,9 @@ export default function DailyArxiv({ React, gamma, state, navigation, locale, ic
           // An old filter would hide what the new preferences bring in.
           setQuery("");
         }
-        await gamma.backend.call("refresh");
+        await gamma.backend.call("refresh", day ? { date: day } : {});
       });
-      openDay("");
+      if (!stay) openDay(day);
       return true;
     } catch (err) {
       setProblem(err.message);
@@ -783,19 +1192,23 @@ export default function DailyArxiv({ React, gamma, state, navigation, locale, ic
   const [minute, hour] = (state.schedules.refresh || "").split(" ");
   const daily = hour ? hour.padStart(2, "0") + ":" + minute.padStart(2, "0") : "";
   const first = !view?.editions.length;
+  // A new list is there before its summaries are.
+  const writing = !refreshing && state.settings.summaries && view?.editions.some(({ data }) => data.papers.some((paper) => !paper.summary))
+    && Date.now() - Math.max(...view.editions.map(({ updated }) => Date.parse(updated) || 0)) < 60000;
   let body;
   if (view && (editing || (first && !state.running))) {
     // The form stays when the first check fails, now with the saved preferences.
-    body = h(Preferences, { key: attempt, ui, state: { ...state, daily }, checking, first, save: refresh, collect: () => queue(() => collectData(gamma)),
+    body = h(Preferences, { key: attempt, ui, state: { ...state, daily }, checking, first, save: refresh, allowAi, collect: () => queue(() => collectData(gamma)), restore,
       onReload: () => setProblem(""), onDone: () => { edit(false); reload(); }, onCancel: first ? null : () => edit(false) });
   } else if (!first) {
     body = h(Papers, { ui, view: { ...view, daily, zone: state.zone }, depth, place, attempt, visible, checking, library, kept, tab, setTab: openTab, layout, setLayout: chooseLayout,
-      query, setQuery, mark, run: () => refresh(), edit: () => edit(true), selectDay: openDay, older: () => setDepth(depth + 1),
-      importPdf: gamma.workspace.importPdf });
+      query, setQuery, mark, run: (day, stay) => refresh(null, day, stay), edit: () => edit(true), selectDay: openDay, older: () => setDepth(depth + 1),
+      quote: gamma.chat.quote, importPdf: gamma.workspace.importPdf, saveOnAdd: state.settings.saveOnAdd, figures: state.settings.figures || "first", following, follow, choose,
+      summarize: ai && summarize, summarizeDay: state.settings.summaries && summarizeDay });
   }
   return h("section", { className: "dailyArxiv", "data-layout": layout, "aria-busy": checking },
     (problem || notice) && h("div", { className: "daNote", role: "alert" }, problem || notice,
       !view && h("button", { type: "button", className: "uiBtn sm", onClick: () => { setNotice(""); reload(); } }, text("Try again", "重试"))),
     (checking || (!view && !notice)) && h("div", { className: "daWorking", role: "status" }, h(icons.Refresh, { size: 14 }),
-      checking ? text("Checking arXiv…", "正在检查 arXiv…") : text("Loading your papers…", "正在加载论文…")), body);
+      !checking ? text("Loading your papers…", "正在加载论文…") : writing ? text("Writing summaries…", "正在生成摘要…") : text("Checking arXiv…", "正在检查 arXiv…")), body);
 }
