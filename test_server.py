@@ -179,5 +179,282 @@ class TestDailyArxiv(unittest.TestCase):
                          ["optical tweezers"])
 
 
+class TestRecommendations(unittest.TestCase):
+    def setUp(self):
+        self.notices = []
+        self.ctx = SimpleNamespace(
+            now=datetime(2026, 1, 2, 9, tzinfo=timezone.utc), storage={}, scheduled=False,
+            settings={"categories": ["quant-ph"]}, fetch_metadata=self.fetch,
+            notify=lambda message, target: self.notices.append((message, target)))
+
+    def fetch(self, url, **_options):
+        # The request is identical for every combination of interests.
+        self.assertEqual(url, "https://rss.arxiv.org/atom/quant-ph")
+        return self.raw
+
+    def refresh(self, *items):
+        self.raw = feed(*items)
+        server.refresh(self.ctx, {})
+        return self.ctx.storage[self.ctx.now.date().isoformat()]["papers"]
+
+    def mark(self, paper, **changes):
+        return server.mark(self.ctx, {"paper": paper, **changes})
+
+    def tomorrow(self):
+        self.ctx.now = self.ctx.now.replace(day=self.ctx.now.day + 1)
+
+    def test_likes_saves_and_removals_change_the_next_refresh(self):
+        first, second = self.refresh(entry("2601.00002", "Optical tweezers", summary=""),
+                                     entry("2601.00001", "Stellar winds", summary=""))
+        self.mark(first, liked=True)
+        self.mark(second, saved=True)
+        self.tomorrow()
+        items = [entry("2601.00003", "Optical tweezers for imaging", "Jun Lee", summary=""),
+                 entry("2601.00004", "Stellar winds in clusters", "Mei Li", summary=""),
+                 entry("2601.00005", "Charge conservation", "Leo Diaz", summary="")]
+        papers = self.refresh(*items)
+        self.assertEqual([p["id"] for p in papers], ["2601.00003", "2601.00004", "2601.00005"])
+        self.assertEqual(papers[0]["recommendation"], {"source": "liked", "terms": ["optical tweezers"]})
+        self.assertEqual(papers[1]["recommendation"], {"source": "saved", "terms": ["stellar winds"]})
+        self.assertNotIn("recommendation", papers[2])
+        self.assertEqual(self.refresh(*reversed(items)), papers)
+
+        self.mark(second, liked=True)
+        self.assertEqual(self.refresh(*items)[0]["id"], "2601.00004")
+        self.mark(second, liked=False, saved=False)
+        self.mark(first, liked=False)
+        self.assertEqual([p["id"] for p in self.refresh(*items)], ["2601.00005", "2601.00004", "2601.00003"])
+
+    def test_following_leads_and_back_catalog_tracks_current_follows(self):
+        self.refresh(entry("2601.00001", "Optical tweezers", "Tomás Levy"))
+        self.tomorrow()
+        self.ctx.settings.update(authors=["T. Levy"], topics=["lattice"], exclude=["survey"])
+        items = [entry("2601.00001", "Optical tweezers", "Tomás Levy"),
+                 entry("2601.00002", "Entanglement", "Tomás Levy"),
+                 entry("2601.00003", "Optical tweezers for imaging", "Jun Lee"),
+                 entry("2601.00004", "Lattice vibrations", "Mei Li"),
+                 entry("2601.00005", "Optical tweezers survey", "Tomás Levy"),
+                 entry("2601.00006", "Optical lenses", "Jun Lee")]
+        self.ctx.scheduled = True
+        papers = self.refresh(*items)
+        self.assertEqual(papers[0]["id"], "2601.00002")
+        self.assertEqual({p["id"] for p in papers}, {"2601.00002", "2601.00003", "2601.00004"})
+        discovery, = [p for p in papers if p["id"] == "2601.00003"]
+        self.assertEqual(discovery["recommendation"]["source"], "followed")
+        self.assertEqual(discovery["matches"], [])
+        self.assertEqual(discovery["followed"], [])
+        self.assertEqual(self.notices, [("3 new papers", "2026-01-03")])
+        self.ctx.settings["authors"] = []
+        self.assertEqual([p["id"] for p in self.refresh(*items)], ["2601.00004"])
+
+    def test_a_second_close_paper_breaks_a_tie_without_hiding_other_interests(self):
+        seed, other, extra = self.refresh(entry("2601.00003", "Optical tweezers", summary=""),
+                                         entry("2601.00002", "Stellar winds", summary=""),
+                                         entry("2601.00001", "Calibrating optical tweezers", summary=""))
+        self.mark(seed, liked=True)
+        self.mark(other, liked=True)
+        self.tomorrow()
+        candidates = [entry("2601.00004", "Imaging optical tweezers", "Jun Lee", summary=""),
+                      entry("2601.00005", "Mapping stellar winds", "Vic Yu", summary="")]
+        self.assertEqual(self.refresh(*candidates)[0]["id"], "2601.00005")
+        self.mark(extra, saved=True)
+        self.assertEqual([p["id"] for p in self.refresh(*candidates)], ["2601.00004", "2601.00005"])
+
+    def test_recent_history_is_bounded_by_mark_time_and_survives_expired_editions(self):
+        paper, = self.refresh(entry("2601.00001", "Optical tweezers"))
+        self.mark(paper, saved=True)
+        del self.ctx.storage["2026-01-02"]
+        self.tomorrow()
+        for i in range(200):
+            self.mark({**paper, "id": f"2512.{i:05}", "title": "Stellar dynamics"}, liked=True)
+        candidate = entry("2601.00002", "Optical tweezers for imaging", "Ana Chen", summary="")
+        self.ctx.settings["topics"] = ["lattice"]
+        self.assertFalse(self.refresh(candidate))
+        self.tomorrow()
+        self.mark(paper, liked=True)
+        self.assertEqual(self.refresh(candidate)[0]["recommendation"]["source"], "liked")
+        self.assertEqual(len(self.ctx.storage["library/2512"]["papers"]), 200)
+
+    def test_title_and_distinctive_terms_outweigh_boilerplate_and_repetition(self):
+        self.ctx.settings["libraryTitles"] = ["Quantum circuits with trapped ions"]
+        results = self.refresh(
+            entry("2601.00001", "Imaging trapped ions", summary="A new paper on quantum states."),
+            entry("2601.00002", "Quantum sensors", summary="We study " + "quantum " * 200),
+            entry("2601.00003", "Calibration of superconducting detectors", summary="Quantum circuits"),
+            entry("2601.00004", "Quantum optics", summary=""),
+            entry("2601.00005", "The", summary=""))
+        self.assertEqual(results[0]["id"], "2601.00001")
+        self.assertEqual(results[0]["recommendation"]["terms"], ["trapped ions"])
+        self.assertNotIn("recommendation", next(p for p in results if p["id"] == "2601.00005"))
+
+    def test_library_titles_opt_out_and_earlier_announcement(self):
+        self.ctx.settings.update(topics=["traps"], libraryTitles=["Optical tweezers"])
+        self.ctx.scheduled = True
+        related = entry("2601.00001", "Optical tweezers for imaging")
+        exact = entry("2601.00002", "Magnetic traps")
+        paper, = self.refresh(related)
+        self.assertEqual(paper["recommendation"]["source"], "library")
+        # A snapshot of a marked paper doesn't retain a personalized explanation.
+        self.assertNotIn("recommendation", self.mark(paper, saved=True))
+        self.assertEqual(self.refresh(exact)[1], paper)
+        self.assertEqual(self.notices[-1], ("1 new paper", "2026-01-02"))
+        self.refresh()
+        self.assertEqual(len(self.notices), 2)
+        self.ctx.settings["personalized"] = False
+        self.assertEqual([p["id"] for p in self.refresh(related, exact)], ["2601.00002"])
+        self.ctx.settings["topics"] = []
+        cold = self.refresh(related, exact)
+        self.assertEqual([p["id"] for p in cold], ["2601.00002", "2601.00001"])
+        self.assertFalse(any("recommendation" in p for p in cold))
+
+    def test_discoveries_are_limited_even_when_direct_matches_fill_the_feed(self):
+        seed, = self.refresh(entry("2601.00001", "Optical tweezers"))
+        self.mark(seed, saved=True)
+        self.tomorrow()
+        self.ctx.settings["topics"] = ["lattice"]
+        items = [entry(f"2601.{i:05}", "Optical tweezers for imaging", "Lee Kim") for i in range(2, 12)]
+        items += [entry(f"2601.{i:05}", "Lattice review", "Li Yang") for i in range(12, 42)]
+        result = self.refresh(*items)
+        self.assertEqual(len(result), 25)
+        self.assertEqual(sum(not p["matches"] for p in result), 5)
+        self.assertEqual(self.ctx.storage["2026-01-03"]["matched"], 40)
+
+    def test_unrelated_papers_cannot_ride_on_a_single_word_or_name(self):
+        seed, = self.refresh(entry("2601.00001", "Optical tweezers", "René Ross", summary=""))
+        self.mark(seed, liked=True)
+        self.tomorrow()
+        items = [entry("2601.00002", "Mineral deposits", "Rene Ross", summary=""),
+                 entry("2601.00003", "Optical lenses", "Lin Bai", summary=""),
+                 entry("2601.00004", "Surface tension", "R. Ross", summary=""),
+                 entry("2601.00005", "Detectors", "Jin Li", summary="Optical tweezers")]
+        papers = {p["id"]: p for p in self.refresh(*items)}
+        self.assertEqual(papers["2601.00002"]["recommendation"], {"source": "liked", "author": "Rene Ross"})
+        self.assertNotIn("recommendation", papers["2601.00004"])
+        self.ctx.settings["topics"] = ["gravity"]
+        self.assertEqual([p["id"] for p in self.refresh(*items)], ["2601.00005"])
+
+    def test_same_day_self_match_and_unknown_shelves_are_ignored(self):
+        item = entry("2601.00001", "Optical tweezers")
+        paper, = self.refresh(item)
+        self.mark(paper, liked=True)
+        self.ctx.storage["library/2601"]["papers"]["bad"] = {"saved": True}
+        self.ctx.storage["library/2602"] = {"dataVersion": 2, "entries": []}
+        self.assertEqual(self.refresh(item), [paper])
+        self.ctx.settings.update(topics=["lattice"], libraryTitles=["OPTICAL TWEEZERS"])
+        self.assertEqual(self.refresh(item), [])
+        self.assertEqual(self.ctx.storage["library/2602"]["dataVersion"], 2)
+
+    def test_keyword_centrality_rarity_and_abstract_length(self):
+        self.ctx.settings["topics"] = ["phonons", "Brillouin scattering"]
+        results = self.refresh(
+            entry("2601.00001", "Imaging phonons", summary=""),
+            entry("2601.00002", "Detectors", summary="We measure phonons. Phonons reveal this signal."),
+            entry("2601.00003", "Interferometry", summary="This optical signal comes from phonons."),
+            entry("2601.00004", "Theory", summary="Background material. " * 30 + "We also discuss phonons."),
+            entry("2601.00005", "Brillouin scattering", summary=""))
+        self.assertEqual([p["id"] for p in results], [f"2601.0000{i}" for i in [5, 1, 2, 3, 4]])
+        last = results[-1]
+        self.assertEqual(last["abstract"][last["abstractFocus"]:], "phonons.")
+
+    def test_keyword_variants_and_literal_opt_out(self):
+        self.ctx.settings["topics"] = ["optical tweezers", "AI", "C++", "physics"]
+        items = [entry("2601.00001", "Trapping", summary="Optical-tweezer arrays"),
+                 entry("2601.00002", "Optical tweezers"),
+                 entry("2601.00003", "Optical–tweezers"),
+                 entry("2601.00004", "Pairing and physic models in C"),
+                 entry("2601.00005", "AI for chemistry with C++"),
+                 entry("2601.00006", "Optical", summary="tweezers")]
+        matched = {p["id"]: p["matches"] for p in self.refresh(*items)}
+        self.assertEqual(matched, {"2601.00001": ["optical tweezers"], "2601.00002": ["optical tweezers"],
+                                   "2601.00003": ["optical tweezers"], "2601.00005": ["AI", "C++"]})
+        self.ctx.settings["personalized"] = False
+        self.assertEqual([p["id"] for p in self.refresh(*items)], ["2601.00005", "2601.00002"])
+
+    def test_context_learned_from_independent_abstracts_expires_with_the_keyword(self):
+        self.ctx.settings.update(topics=["quantum error correction"], exclude=["survey"])
+        self.refresh(
+            entry("2601.00001", "Decoder design", summary="Syndrome decoding enables quantum error correction."),
+            entry("2601.00002", "Noise models", summary="We study quantum error correction via syndrome decoding."),
+            entry("2601.00003", "Repeated text", summary="Quantum error correction using optical control. " * 10))
+        self.tomorrow()
+        items = [entry("2601.00004", "Faster syndrome decoding"),
+                 entry("2601.00005", "A survey of syndrome decoding"),
+                 entry("2601.00006", "Optical control of atoms"),
+                 entry("2601.00007", "Instruments", summary="We discuss syndrome decoding in passing.")]
+        paper, = self.refresh(*items)
+        self.assertEqual(paper["id"], "2601.00004")
+        self.assertEqual(paper["matches"], [])
+        self.assertEqual(paper["recommendation"], {"source": "topic", "topic": "quantum error correction",
+                                                    "terms": ["syndrome decoding"]})
+        self.ctx.settings["topics"] = ["other topic"]
+        self.assertFalse(self.refresh(*items))
+
+    def test_mutes_cover_keyword_variants_and_block_learning_from_hidden_papers(self):
+        self.ctx.settings.update(topics=["quantum error correction"], exclude=["ion traps"])
+        items = [entry("2601.00001", "Ion-trap devices", summary="Quantum error correction (QEC)."),
+                 entry("2601.00002", "New QEC architectures")]
+        self.assertEqual(self.refresh(*items), [])
+        self.ctx.settings["exclude"] = []
+        self.assertEqual(len(self.refresh(*items)), 2)
+
+    def test_context_must_be_specific_and_close_to_the_keyword(self):
+        self.ctx.settings["topics"] = ["ion traps"]
+        items = [
+            entry("2601.00001", "Cooling", summary="Laser beams in ion traps. Background on optical clocks."),
+            entry("2601.00002", "Confinement", summary="Ion traps need laser beams. We compare optical clocks."),
+            entry("2601.00003", "Laser beams in astrophysics"),
+            entry("2601.00004", "Optical clocks", summary="Laser beams are used here too.")]
+        self.assertEqual({p["id"] for p in self.refresh(*items)}, {"2601.00001", "2601.00002"})
+
+    def test_explicit_acronym_evidence_can_work_in_either_direction(self):
+        self.ctx.settings["topics"] = ["quantum error correction"]
+        definition = entry("2601.00001", "Devices", summary="Quantum error correction (QEC) improves storage.")
+        abbreviated = entry("2601.00002", "High fidelity QEC")
+        self.assertFalse(self.refresh(abbreviated))
+        papers = self.refresh(definition, abbreviated, entry("2601.00003", "Unknown qec string"))
+        self.assertEqual(len(papers), 2)
+        self.assertEqual(next(p for p in papers if not p["matches"])["recommendation"]["terms"], ["QEC"])
+        # A second, conflicting expansion disqualifies QEC as an inferred link.
+        conflict = entry("2601.00004", "Quantum energy conversion (QEC)")
+        self.assertEqual([p["id"] for p in self.refresh(definition, abbreviated, conflict)], ["2601.00001"])
+        self.ctx.settings["topics"] = ["LLM"]
+        papers = self.refresh(entry("2601.00005", "Pilot study", summary="Large language models (LLMs) for text."),
+                              entry("2601.00006", "Evaluating a large language model"))
+        self.assertEqual(len(papers), 2)
+        self.assertEqual(next(p for p in papers if not p["matches"])["recommendation"]["topic"], "LLM")
+
+    def test_keyword_discoveries_share_the_limit_and_leave_direct_matches_intact(self):
+        self.ctx.settings["topics"] = ["quantum error correction"]
+        items = [entry("2601.00001", "Introduction to quantum error correction (QEC)")]
+        items += [entry(f"2601.{i:05}", f"QEC detectors {i}") for i in range(2, 12)]
+        papers = self.refresh(*items)
+        self.assertEqual(papers[0]["matches"], ["quantum error correction"])
+        self.assertEqual(len(papers), 6)
+        self.assertEqual(papers, self.refresh(*reversed(items)))
+        self.ctx.settings["personalized"] = False
+        self.assertEqual([p["id"] for p in self.refresh(*items)], ["2601.00001"])
+
+    def test_equal_matches_cover_more_topics_and_avoid_near_duplicate_titles(self):
+        self.ctx.settings["topics"] = ["lattice", "imaging"]
+        titles = ["Imaging isolated ions", "Imaging trapped molecules", "Lattice spectroscopy", "Lattice vibrations"]
+        papers = self.refresh(*(entry(f"2601.{i:05}", title) for i, title in enumerate(titles)))
+        self.assertEqual([p["matches"][0] for p in papers[:2]], ["lattice", "imaging"])
+        self.tomorrow()
+        titles = ["Lattice spectroscopy with light", "Lattice vibrations in photonic crystals",
+                  "Lattice vibrations in photonic crystals revisited"]
+        items = [entry(f"2602.{i:05}", title) for i, title in enumerate(titles)]
+        self.assertEqual([p["title"] for p in self.refresh(*items)], [titles[2], titles[0], titles[1]])
+        self.ctx.settings["personalized"] = False
+        self.assertEqual([p["title"] for p in self.refresh(*items)], list(reversed(titles)))
+
+    def test_personalization_settings(self):
+        self.assertTrue(server.validate({})["personalized"])
+        self.assertEqual(server.validate({"libraryTitles": [" A, B ", "A, B"]})["libraryTitles"], ["A, B"])
+        for bad in ({"personalized": 1}, {"libraryTitles": "titles"}, {"libraryTitles": [None]},
+                    {"libraryTitles": ["a" * 401]}, {"libraryTitles": [str(n) for n in range(101)]}):
+            with self.assertRaises(ValueError):
+                server.validate(bad)
+
+
 if __name__ == "__main__":
     unittest.main()

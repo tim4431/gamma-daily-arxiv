@@ -1,7 +1,7 @@
 // node --test : how texts from arXiv are drawn, and what an export holds.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { collectData, excerpt, plain, typeset } from "./ui.js";
+import { collectData, excerpt, explanation, libraryTitles, plain, typeset } from "./ui.js";
 
 const h = (type, props, ...children) => ({ type, props: { children: children.length > 1 ? children : children[0] } });
 // Marks superscripts, subscripts and letters in a formula, e.g. ^{2} and /x/.
@@ -48,6 +48,41 @@ test("an excerpt never ends inside a formula", () => {
   assert.ok(short.length < value.length && short.endsWith("energy"));
   assert.equal(excerpt("A short abstract."), "A short abstract.");
   assert.ok(excerpt(String.raw`Under \$500 of compute. ` + "word ".repeat(80)).length > 200);
+});
+
+test("a late keyword stays visible in the collapsed abstract", () => {
+  const context = "We use optical tweezers to position individual atoms.";
+  const abstract = "Background. ".repeat(40) + context + " Results.".repeat(40);
+  const preview = excerpt(abstract, 230, abstract.indexOf("optical"));
+  assert.ok(preview.startsWith("… " + context));
+  assert.ok(preview.length < 240);
+  const math = "Background ".repeat(35) + "$" + "x + ".repeat(40) + "y$ " + context;
+  const late = excerpt(math, 230, math.indexOf("optical"));
+  assert.equal(late, "… " + context);
+  assert.equal(excerpt(abstract, 230, 9000), excerpt(abstract));
+});
+
+test("library import keeps only unique titles from CSL JSON within the settings budget", () => {
+  assert.deepEqual(libraryTitles([{ title: "  Light,   waves  ", note: "Private", DOI: "example" },
+    { title: "Light, waves" }, { title: "Entanglement" }, null, {}, { title: 5 }, { title: "  " },
+    { title: "x".repeat(401) }]), ["Light, waves", "Entanglement"]);
+  assert.deepEqual(libraryTitles({ title: "An object" }), []);
+  const large = Array.from({ length: 200 }, (_, i) => ({ title: "Article " + i }));
+  assert.equal(libraryTitles(large).length, 100);
+  const long = libraryTitles(large.map(({ title }) => ({ title: title + "光".repeat(300) })));
+  assert.ok(long.length > 0 && long.length < 100);
+  assert.ok(Buffer.byteLength(JSON.stringify(long)) <= 16 * 1024);
+});
+
+test("recommendation explanations identify the signal and shared words or author in both languages", () => {
+  const en = (english) => english, zh = (_, chinese) => chinese;
+  assert.equal(explanation(en, { source: "liked", terms: ["optical tweezers"] }), "Similar to a paper you liked · optical tweezers");
+  assert.equal(explanation(en, { source: "saved", author: String.raw`Ren\'e Ross` }), "René Ross also wrote a paper you saved");
+  assert.equal(explanation(zh, { source: "library", terms: ["light", "waves"] }), "与文库中的标题相似 · light · waves");
+  assert.equal(explanation(zh, { source: "followed", terms: ["imaging"] }), "与你关注的作者的论文相似 · imaging");
+  const topic = { source: "topic", topic: "quantum error correction", terms: ["syndrome decoding"] };
+  assert.equal(explanation(en, topic), "Related to “quantum error correction” · syndrome decoding");
+  assert.equal(explanation(zh, topic), "与「quantum error correction」相关 · syndrome decoding");
 });
 
 test("the export holds the preferences, papers and lists", async () => {

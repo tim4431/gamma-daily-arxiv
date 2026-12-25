@@ -1,8 +1,8 @@
 {
   "id": "daily-arxiv",
   "name": "Daily arXiv",
-  "description": "Follow authors and topics across arXiv. Scroll new papers like a social feed or scan them as a list. Like, save and export them.",
-  "version": "0.3.0",
+  "description": "Follow authors and topics across arXiv. Discover papers related to your likes, saves and library titles in a daily feed or list.",
+  "version": "0.4.0",
   "apiVersion": 2,
   "icon": "book",
   "views": [{ "id": "feed", "location": "tab" }],

@@ -1,7 +1,8 @@
 # Daily arXiv for Gamma
 
-New arXiv papers from the people and topics you follow, in a feed inside
-[Gamma](https://github.com/tim4431/gamma). Scroll it like social media or
+New arXiv papers from the people and topics you follow, plus recommendations
+based on your likes and saves, inside [Gamma](https://github.com/tim4431/gamma).
+Scroll the feed like social media or
 scan it line by line. Like and save papers, add them to your library, and
 let a daily check tell you when something new is out.
 
@@ -50,16 +51,72 @@ second one if `environment:` is already there. Then run
    - **arXiv categories**: where to look, such as `quant-ph, cs.LG`. Replace
      the ones already there. You can enter up to ten.
    - **Keywords**: words or phrases in the title or abstract, such as
-     `optical tweezers, Rydberg atoms`. One match is enough.
+     `optical tweezers, Rydberg atoms`. One match is enough. With
+     personalization on, `optical tweezers` also finds “optical-tweezer”.
    - **Followed authors**: such as `Ada Lovelace, A. Einstein`. Their papers
      come first, also without a keyword.
    - **Muted phrases**: such as `review, survey`. Papers with these phrases
      stay hidden, whoever wrote them.
 3. Press **Find papers**.
 
-Leave keywords and authors empty to see the newest 25 papers in your
-categories. You can change all of this later under **Preferences**, the
-sliders button at the top right.
+Leave keywords and authors empty to start with the newest 25 papers in your
+categories. As you like or save papers, related work moves up. You can change
+this under **Preferences**, the sliders button at the top right.
+
+## Personalize your feed
+
+**Personalized recommendations** is on by default. Each refresh, including
+the daily reminder, uses your current likes, saves and follows. Removing a
+like or save takes effect on the next refresh. Older daily lists stay as
+they were.
+
+- Followed authors come first. A keyword in the title or repeated in the
+  abstract carries more weight than a passing mention. A distinctive phrase
+  counts more than one that appears throughout the feed.
+- When papers score similarly, the feed favors tracked topics you haven't
+  seen yet and spaces out papers with nearly identical titles.
+- Up to five of the 25 picks per check can be close matches outside your
+  author and keyword filters. All picks come from your chosen categories
+  and respect muted phrases.
+- Look below the abstract for the reason, such as “Similar to a paper you
+  saved · optical tweezers”. In list view, expand the row to see it. For
+  long abstracts, the feed can preview the passage around your keyword.
+  Press **more** for the complete abstract from the beginning.
+- To get only your explicit matches, turn off **Personalized recommendations**
+  and press **Save and refresh**. This restores literal phrase matching
+  and the original order. With no keywords or authors this gives you the
+  newest papers first. Your likes and saves stay in place.
+
+### How tracked keywords find related papers
+
+Suppose you track **quantum error correction**. If two different papers
+use **syndrome decoding** near that phrase, Daily arXiv can suggest another
+paper titled *Faster syndrome decoding*. It looks for pairs of words that
+are more common around your keyword than in other submissions. A suggested
+paper must use the pair in its title or repeatedly in its abstract.
+
+If a paper spells out “quantum error correction (QEC)”, the feed can also
+connect **QEC** with the full phrase in either direction. It skips this
+connection if it finds conflicting definitions. These clues come from the
+current feed and your retained lists. Only direct mentions teach a link,
+so suggestions can't keep reinforcing themselves. A **Related to** label
+shows the connection. Pressing a keyword still filters to direct matches.
+
+### Use papers already in your library
+
+Gamma's extension API can't list your workspace papers. You can choose a
+folder to use as a starting point, even before your first like.
+
+1. In Gamma, export the folder with **Export → Bibliography → CSL JSON**.
+2. In Daily arXiv, open **Preferences → Import library titles** and choose
+   the JSON file. Expand **Library titles** to check the selection.
+3. Press **Save and refresh** (or **Find papers** on first use).
+
+The browser reads the file and keeps up to 100 distinct titles in file
+order, within 16 KiB. It skips empty titles and titles over 400 characters.
+Only the selected titles are saved in your private preferences. To update
+this snapshot, use **Replace library titles**. To forget it, press **Remove
+titles** and save. Neither action changes your library.
 
 ## Read your papers
 
@@ -124,7 +181,7 @@ The file holds everything the extension stores about you:
   "format": "daily-arxiv-export",
   "formatVersion": 1,
   "exported": "2026-12-24T08:00:00.000Z",
-  "preferences": { "categories": ["quant-ph"], "authors": [], "topics": [], "exclude": [], "zone": "UTC", "schedules": {} },
+  "preferences": { "categories": ["quant-ph"], "authors": [], "topics": [], "exclude": [], "personalized": true, "libraryTitles": [], "zone": "UTC", "schedules": {} },
   "papers": [
     { "id": "2612.01234", "title": "…", "authors": ["…"], "abstract": "…",
       "url": "https://arxiv.org/abs/2612.01234", "liked": "2026-12-24T07:30:00+00:00", "saved": "" }
@@ -143,8 +200,9 @@ papers. The example leaves out some fields.
 
 - To find papers, Gamma sends arXiv only your categories. A paper you open or
   add to your library is loaded from arXiv too.
-- Your authors, keywords, muted phrases, likes and saves never leave your
-  Gamma server.
+- Ranking runs on your Gamma server using your account alone. Authors,
+  keywords, muted phrases, likes, saves and imported titles stay private.
+  No recommendation service receives them.
 - Everything is stored in your own account on that server.
 - To delete it, turn the extension off in **Settings → Extensions** and
   press **Clear data**. Papers in your library stay.
@@ -155,13 +213,22 @@ papers. The example leaves out some fields.
 such as weekends. Otherwise try broader keywords or more categories. A paper
 that was on an earlier list isn't shown again.
 
-**How are papers chosen?** Daily arXiv reads the
-[arXiv news feed](https://info.arxiv.org/help/rss.html) of your categories
-and keeps new papers and cross-listings that match an author or a keyword.
-Followed authors come first, then matches in the title, then the newest.
-Each check adds up to 25 papers. There is no AI and no quality score.
+**How are recommendations chosen?** Daily arXiv reads new submissions and
+cross-listings from the [arXiv news feed](https://info.arxiv.org/help/rss.html).
+It compares each paper with your 200 most recently liked or saved papers,
+up to 50 earlier papers by authors you currently follow, and any library
+titles you imported. A like counts a little more than a save. Using both
+gives one paper a small extra boost. Earlier work by followed authors and
+imported titles are weaker signals.
 
-**Why is there a paper by someone I don't follow?** An initial matches every
+The closest paper matters most. Another close match can add a small bonus.
+Distinctive words, phrases in titles and shared authors help. A shared name
+or word alone can affect the order. Discoveries need more evidence, such
+as a second distinctive word or a [keyword connection](#how-tracked-keywords-find-related-papers).
+Tracked keywords work even before your first like.
+
+**Why is there a paper by someone I don't follow?** Look for a keyword or
+recommendation below the abstract. Also, an initial matches every
 first name that starts with it: `A. Einstein` also finds Anna Einstein.
 Enter the first and last name to narrow it down.
 
@@ -226,14 +293,18 @@ API 1, use commit `0c95daa`.
 
 ## Develop
 
-There is nothing to build or install. `server.py` fetches and picks papers
-and stores likes and saves. `ui.js` is a plain browser module that uses
+There is nothing to build or install. `server.py` fetches papers and stores
+lists, likes and saves. `ranking.py` combines BM25-style keyword scoring,
+local phrase and acronym expansion, and TF-IDF cosine similarity to earlier
+papers. Repeated abstract words have diminishing returns. Selection also
+considers topic coverage and title overlap. All indexes are rebuilt on
+refresh using the Python standard library. `ui.js` is a plain browser module that uses
 Gamma's own React. `ui.css` styles only this view. `gamma.json` is the
 manifest. Keep its id, `daily-arxiv`.
 
 ```sh
-python3 -m unittest   # picking, storing, likes and saves
-node --test           # drawing names and formulas, and the export
+python3 -m unittest   # ranking, filtering, notifications and marks
+node --test           # rendering, recommendation reasons, import and export
 ```
 
 The tests use invented papers and no network. See

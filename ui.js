@@ -219,26 +219,73 @@ function ExportData({ ui, collect }) {
 
 // -------------------------------------------------------------- Preferences
 
+// Gamma's bibliography export is a CSL JSON array. Read it on the device.
+// Keep only titles, leaving room for the other settings in Gamma's 32 KiB.
+function libraryTitles(records) {
+  if (!Array.isArray(records)) return [];
+  const titles = new Set();
+  const encoder = new TextEncoder();
+  let remaining = 16 * 1024;
+  for (const item of records) {
+    if (typeof item?.title !== "string") continue;
+    const title = item.title.trim().replace(/\s+/g, " ");
+    if (!title || title.length > 400 || titles.has(title)) continue;
+    remaining -= encoder.encode(JSON.stringify(title)).length + 2;
+    if (remaining < 0) break;
+    titles.add(title);
+    if (titles.size === 100) break;
+  }
+  return [...titles];
+}
+
 function Preferences({ ui, state, checking, first, save, collect, onReload, onCancel, onDone }) {
-  const { React, h, icons, text } = ui;
+  const { React, h, icons, text, glyph } = ui;
   const current = () => ({
     revision: state.revision,
     ...Object.fromEntries(fields.map((key) => [key, state.settings[key].join(", ")])),
+    personalized: state.settings.personalized ?? true, libraryTitles: state.settings.libraryTitles || [],
     notify: !!state.daily, daily: state.daily || "08:00", zone: state.zone,
   });
   const [draft, edit] = React.useState(current);
+  const file = React.useRef(null);
+  const [reading, setReading] = React.useState(false);
+  const [fileError, setFileError] = React.useState("");
   const changed = draft.revision !== state.revision;
   const set = (key, value) => edit((prev) => ({ ...prev, [key]: value }));
+  const readTitles = async (event) => {
+    const bibliography = event.target.files[0];
+    if (!bibliography) return;
+    event.target.value = "";
+    setReading(true);
+    setFileError("");
+    try {
+      const titles = libraryTitles(JSON.parse(await bibliography.text()));
+      if (!titles.length) throw new Error();
+      set("libraryTitles", titles);
+    } catch {
+      setFileError(text("Choose a CSL JSON bibliography with paper titles.", "请选择含有论文标题的 CSL JSON 书目文件。"));
+    } finally {
+      setReading(false);
+    }
+  };
   const input = (key, label, placeholder, hint) => h("label", { className: "daField" },
     h("span", null, label),
     // A long list stays readable. Its lines wrap.
     h(fields.includes(key) ? "textarea" : "input", { value: draft[key], placeholder, required: key === "categories", disabled: checking,
       rows: fields.includes(key) ? 1 : undefined, spellCheck: false, onChange: (event) => set(key, event.target.value) }),
     hint && h("small", null, hint));
+  const toggle = (key, icon, label) => h("label", { className: "daSwitch" }, icon,
+    h("span", null, label),
+    h("span", { className: "switch" },
+      h("input", { type: "checkbox", checked: draft[key], disabled: checking || reading,
+        onChange: (event) => set(key, event.target.checked) }),
+      h("span", { className: "switchTrack" })));
   const submit = async (event) => {
     event.preventDefault();
-    if (changed || checking) return;
+    if (changed || checking || reading) return;
     const settings = Object.fromEntries(fields.map((key) => [key, words(draft[key])]));
+    settings.personalized = draft.personalized;
+    settings.libraryTitles = draft.libraryTitles;
     if (await save({ settings, zone: draft.zone.trim(), daily: draft.notify ? draft.daily : "", revision: draft.revision })) onDone();
   };
 
@@ -247,25 +294,37 @@ function Preferences({ ui, state, checking, first, save, collect, onReload, onCa
       h("div", { className: "daColumn daForm" },
         h("header", null,
           h("h2", null, text("What do you want to follow?", "你想关注什么？")),
-          h("p", { className: "daHint" }, text("Start with arXiv categories. Add authors or keywords to narrow your picks.",
-            "先选择 arXiv 分类，再用作者或关键词筛选论文。"))),
+          h("p", { className: "daHint" }, text("Choose arXiv categories, then add authors or keywords to guide your feed.",
+            "先选择 arXiv 分类，再添加感兴趣的作者或关键词。"))),
         h("section", null,
           input("categories", text("arXiv categories", "arXiv 分类"), "quant-ph, cs.LG",
             text("Separate entries with commas. You can follow up to ten categories.", "用逗号分隔，最多关注十个分类。")),
           input("topics", text("Keywords", "关键词"), "optical tweezers, Rydberg atoms",
-            text("A phrase can match the title or abstract.", "在标题或摘要中查找短语。")),
+            draft.personalized ? text("Titles and repeated mentions in the abstract carry more weight.", "优先推荐标题中出现或摘要中多次提及关键词的论文。")
+              : text("Match phrases in the title or abstract.", "在标题或摘要中查找短语。")),
           h("div", { className: "daPair" },
             input("authors", text("Followed authors", "关注的作者"), "Ada Lovelace, A. Einstein",
               text("Papers by these authors appear first.", "优先显示这些作者的论文。")),
             input("exclude", text("Muted phrases", "屏蔽短语"), "review, survey",
-              text("Skip papers containing these phrases.", "忽略包含这些短语的论文。")))),
+              text("Skip papers containing these phrases.", "忽略包含这些短语的论文。"))),
+          toggle("personalized", glyph("Heart"), text("Personalized recommendations", "个性化推荐")),
+          h("small", null, text("Rank by keywords, follows, likes and saves. Include up to five related papers beyond your filters. Turn off for exact matches only.",
+            "根据关键词、关注、喜欢和收藏排序，并在筛选范围外推荐最多五篇相关论文。关闭后仅显示精确匹配。")),
+          (draft.personalized || draft.libraryTitles.length > 0) && h("div", { className: "daLibrary" },
+            draft.personalized && h("small", null, text("Optional. Export a Gamma folder as Bibliography → CSL JSON. Only titles are kept, up to 100.",
+              "可选。将 Gamma 文件夹导出为书目 → CSL JSON。只保留标题，最多 100 条。")),
+            h("div", { className: "daDataActions" },
+              h("input", { ref: file, type: "file", hidden: true, accept: ".json,application/json,application/vnd.citationstyles.csl+json", onChange: readTitles }),
+              draft.personalized && h("button", { type: "button", className: "uiBtn sm", disabled: checking || reading, onClick: () => file.current.click() },
+                h(icons.Book, { size: 16 }), draft.libraryTitles.length ? text("Replace library titles", "替换文库标题") : text("Import library titles", "导入文库标题")),
+              draft.libraryTitles.length > 0 && h("button", { type: "button", className: "uiBtn sm ghost", disabled: checking || reading,
+                onClick: () => { set("libraryTitles", []); setFileError(""); } }, text("Remove titles", "移除标题"))),
+            fileError && h("small", { role: "alert" }, fileError),
+            draft.libraryTitles.length > 0 && h("details", null,
+              h("summary", null, text("Library titles", "文库标题") + " (" + draft.libraryTitles.length + ")"),
+              h("ol", null, ...draft.libraryTitles.map((title) => h("li", { key: title }, title)))))),
         h("section", null,
-          h("label", { className: "daSwitch" }, h(icons.Clock, { size: 16 }),
-            h("span", null, text("Daily Inbox reminder", "每日收件箱提醒")),
-            h("span", { className: "switch" },
-              h("input", { type: "checkbox", checked: draft.notify, disabled: checking,
-                onChange: (event) => set("notify", event.target.checked) }),
-              h("span", { className: "switchTrack" }))),
+          toggle("notify", h(icons.Clock, { size: 16 }), text("Daily Inbox reminder", "每日收件箱提醒")),
           h("small", null, text("Gamma checks for new matches while the server is running, even with this tab closed.",
             "服务器运行时，Gamma 会每天检查新论文，关闭标签页后也可以。")),
           draft.notify && h("div", { className: "daPair" },
@@ -278,9 +337,10 @@ function Preferences({ ui, state, checking, first, save, collect, onReload, onCa
       h("div", { className: "daColumn" },
         onCancel && h("button", { className: "uiBtn", type: "button", disabled: checking, onClick: onCancel }, text("Cancel", "取消")),
         changed && !checking && h("span", { role: "alert" }, text("Preferences changed elsewhere.", "偏好设置已在别处更改。")),
-        changed && !checking ? h("button", { key: "reload", className: "uiBtn", type: "button", onClick: () => { edit(current()); onReload(); } },
+        changed && !checking ? h("button", { key: "reload", className: "uiBtn", type: "button", disabled: reading,
+          onClick: () => { edit(current()); setFileError(""); onReload(); } },
           text("Reload preferences", "重新加载偏好设置"))
-        : h("button", { className: "uiBtn primary", disabled: checking, type: "submit" },
+        : h("button", { className: "uiBtn primary", disabled: checking || reading, type: "submit" },
           h(icons.Search, null), first ? text("Find papers", "查找论文") : text("Save and refresh", "保存并刷新")))));
 }
 
@@ -302,14 +362,29 @@ const same = (name) => (followed) => {
 const tone = (name) => "peer-" + [...name].reduce((sum, c) => (sum * 31 + c.codePointAt(0)) >>> 0, 7) % 8;
 const face = (h, name) => h("span", { className: "daFace " + tone(name), "aria-hidden": true }, initials(name));
 
-// Long abstracts open in place. Never cut inside a formula.
-function excerpt(value, limit = 230) {
+// A late keyword deserves a visible preview too. Prefer a sentence boundary
+// near it and keep dollar-delimited formulas intact at both ends.
+function excerpt(value, limit = 230, focus = 0) {
   if (value.length <= limit + 60) return value;
-  let cut = value.slice(0, value.lastIndexOf(" ", limit));
-  // An escaped dollar sign is money.
-  const signs = cut.replace(/\\\$/g, "  ");
-  if (signs.split("$").length % 2 === 0) cut = cut.slice(0, signs.lastIndexOf("$"));
-  return cut.trimEnd();
+  const signs = value.replace(/\\\$/g, "  ");
+  const inFormula = (at) => signs.slice(0, at).split("$").length % 2 === 0;
+  let start = 0;
+  if (focus > limit / 2 && focus < value.length) {
+    const sentence = value.lastIndexOf(". ", focus);
+    start = sentence >= focus - limit / 2 ? sentence + 2 : value.lastIndexOf(" ", focus - Math.floor(limit / 3)) + 1;
+    if (inFormula(start)) {
+      const close = signs.indexOf("$", start);
+      start = close >= 0 && close < focus ? close + 1 : signs.lastIndexOf("$", start - 1);
+    }
+  }
+  let end = start + limit;
+  if (end >= value.length - 60) end = value.length;
+  else {
+    const space = value.lastIndexOf(" ", end);
+    if (space > start) end = space;
+    if (inFormula(end)) end = signs.lastIndexOf("$", end - 1);
+  }
+  return (start ? "… " : "") + value.slice(start, end).trim();
 }
 
 function usePaper({ ui, paper, original, entry, locked, mark, importPdf }) {
@@ -335,10 +410,31 @@ function usePaper({ ui, paper, original, entry, locked, mark, importPdf }) {
   };
 }
 
-// Why a paper is here. Each reason filters the feed.
-function Reasons({ ui, followed, matches, pick }) {
+// Only explicit follows and keywords are filters. Show the strongest
+// shared phrase or author separately, in the reader's current language.
+function explanation(text, reason) {
+  if (reason.source === "topic") {
+    return text("Related to “" + reason.topic + "”", "与「" + reason.topic + "」相关") + " · " + reason.terms.join(" · ");
+  }
+  if (reason.author) {
+    const name = plain(reason.author);
+    if (reason.source === "liked") return text(name + " also wrote a paper you liked", name + " 也参与撰写了你喜欢的论文");
+    if (reason.source === "saved") return text(name + " also wrote a paper you saved", name + " 也参与撰写了你收藏的论文");
+    return text(name + " also appears on a paper by an author you follow", name + " 也参与撰写了你关注的作者的论文");
+  }
+  const label = {
+    liked: text("Similar to a paper you liked", "与你喜欢的论文相似"),
+    saved: text("Similar to a paper you saved", "与你收藏的论文相似"),
+    followed: text("Similar to work by an author you follow", "与你关注的作者的论文相似"),
+    library: text("Similar to a library title", "与文库中的标题相似"),
+  }[reason.source];
+  return [label, ...reason.terms].join(" · ");
+}
+
+function Reasons({ ui, followed, matches, recommendation, pick }) {
   const { h, text } = ui;
-  return followed.length + matches.length > 0 && h("div", { className: "daTags" },
+  return !!(recommendation || followed.length || matches.length) && h("div", { className: "daTags" },
+    recommendation && h("small", { className: "daWhy" }, explanation(text, recommendation)),
     ...followed.map((name) => h("button", { key: "a" + name, type: "button", className: "daTag",
       title: text("Show papers by this author", "只看这位作者"), onClick: () => pick(name) }, face(h, name), name)),
     ...matches.map((name) => h("button", { key: "t" + name, type: "button", className: "daTag",
@@ -355,7 +451,7 @@ function Post(props) {
   const mine = followed.find(same(lead));
   const others = paper.authorCount - 1;
   const hidden = paper.authorCount - paper.authors.length;
-  const short = excerpt(paper.abstract);
+  const short = excerpt(paper.abstract, 230, paper.abstractFocus);
   return h("article", { className: "daPost", "aria-labelledby": heading },
     h("header", { className: "daHead" }, face(h, lead),
       h("div", { className: "daWho" },
@@ -373,7 +469,7 @@ function Post(props) {
     h("p", { className: "daAbstract" }, ...typeset(h, open ? paper.abstract : short), open && " ",
       short !== paper.abstract && h("button", { type: "button", className: "daText", "aria-expanded": open, onClick: () => setOpen(!open) },
         open ? text("Show less", "收起") : text("… more", "… 展开"))),
-    h(Reasons, { ui, followed: followed.filter((name) => name !== mine), matches, pick }),
+    h(Reasons, { ui, followed: followed.filter((name) => name !== mine), matches, recommendation: paper.recommendation, pick }),
     h("div", { className: "daActions" }, like, save, source, add));
 }
 
@@ -399,7 +495,7 @@ function Row(props) {
       h("div", { className: "daActions" }, !open && source, !open && add, like, save)),
     open && h("div", { className: "daMore" },
       h("p", { className: "daAbstract" }, ...typeset(h, paper.abstract)),
-      h(Reasons, { ui, followed, matches, pick }),
+      h(Reasons, { ui, followed, matches, recommendation: paper.recommendation, pick }),
       h("div", { className: "daActions" }, source, add)));
 }
 
@@ -487,7 +583,7 @@ function Papers({ ui, view, depth, place, attempt, visible, checking, library, k
             "来自 " + data.scanned + " 篇新投稿的 " + total + " 篇论文" + (term ? "，符合筛选 " + papers.length + " 篇" : ""))
             + " · " + text("checked ", "更新于 ") + new Date(updated).toLocaleTimeString(locale, { hour: "numeric", minute: "2-digit" }),
           data.capped && text("The feed reached arXiv’s limit. Try fewer categories.", "订阅源已达到 arXiv 上限，请减少分类。"),
-          data.matched > total && text("Showing the first " + total + " of " + data.matched + " matches.",
+          data.matched > total && text("Showing " + total + " of " + data.matched + " matches.",
             "共匹配 " + data.matched + " 篇，显示前 " + total + " 篇。")),
         !total ? h(Empty, { ui, icon: h(icons.Book, { size: 20 }), title: text("No new matches", "没有新匹配") },
           text("Try another topic or check the next arXiv announcement.", "请尝试其他主题，或等待 arXiv 的下次更新。"))
@@ -548,7 +644,7 @@ function rememberedLayout() {
 }
 
 // For ui.test.mjs.
-export { collectData, excerpt, plain, typeset };
+export { collectData, excerpt, explanation, libraryTitles, plain, typeset };
 
 export default function DailyArxiv({ React, gamma, state, navigation, locale, icons, visible }) {
   const ui = React.useMemo(() => toolkit({ React, icons, locale }), [React, icons, locale]);
