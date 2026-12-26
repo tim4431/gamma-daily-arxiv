@@ -62,16 +62,12 @@ test("a late keyword stays visible in the collapsed abstract", () => {
   assert.equal(excerpt(abstract, 230, 9000), excerpt(abstract));
 });
 
-test("library import keeps only unique titles from CSL JSON within the settings budget", () => {
+test("library import keeps every unique title from CSL JSON", () => {
   assert.deepEqual(libraryTitles([{ title: "  Light,   waves  ", note: "Private", DOI: "example" },
     { title: "Light, waves" }, { title: "Entanglement" }, null, {}, { title: 5 }, { title: "  " },
-    { title: "x".repeat(401) }]), ["Light, waves", "Entanglement"]);
+    { title: "x".repeat(900) }]), ["Light, waves", "Entanglement", "x".repeat(900)]);
   assert.deepEqual(libraryTitles({ title: "An object" }), []);
-  const large = Array.from({ length: 200 }, (_, i) => ({ title: "Article " + i }));
-  assert.equal(libraryTitles(large).length, 100);
-  const long = libraryTitles(large.map(({ title }) => ({ title: title + "光".repeat(300) })));
-  assert.ok(long.length > 0 && long.length < 100);
-  assert.ok(Buffer.byteLength(JSON.stringify(long)) <= 16 * 1024);
+  assert.equal(libraryTitles(Array.from({ length: 3000 }, (_, i) => ({ title: "光".repeat(300) + i }))).length, 3000);
 });
 
 test("recommendation explanations identify the signal and shared words or author in both languages", () => {
@@ -110,7 +106,7 @@ test("the export holds the choices of the reader and nothing arXiv has", async (
 
 test("a file loads in parts, the first format too, and replaces the preferences last", async () => {
   const calls = [];
-  const gamma = { getState: async () => ({ settings: { libraryTitles: ["Mine"] } }), configure: async (value) => calls.push(["configure", value]),
+  const gamma = { getState: async () => ({ settings: {} }), storage: { get: async () => ({ dataVersion: 1, titles: ["Kept"] }) }, configure: async (value) => calls.push(["configure", value]),
     backend: { call: async (name, { papers, settings }) => { calls.push([name, papers.length, papers[0], settings]); return papers.slice(99).map(({ id }) => id); } } };
   const papers = Array.from({ length: 150 }, (_, i) => ({ id: "2601." + String(i).padStart(5, "0"), title: "T", abstract: "Not sent", liked: "", saved: "2026-01-02T08:00:00Z" }));
   const data = { format: "daily-arxiv-export", formatVersion: 1, papers, lists: [{ date: "2026-01-02", papers: [] }],
@@ -118,7 +114,7 @@ test("a file loads in parts, the first format too, and replaces the preferences 
   const found = readExport(JSON.stringify(data));
   assert.deepEqual(await loadExport(gamma, found, true, "zh"), ["2601.00099"]);
   const sent = ({ id, liked, saved }) => ({ id, liked, saved });
-  const settings = { libraryTitles: ["Mine"], categories: ["quant-ph"], authors: ["Ada Li"], topics: [], language: "zh" };
+  const settings = { categories: ["quant-ph"], authors: ["Ada Li"], topics: [], language: "zh" };
   const configure = ["configure", { settings, zone: "UTC", schedules: { refresh: "0 8 * * *" } }];
   assert.deepEqual(calls, [["restore", 100, sent(papers[0]), settings], ["restore", 50, sent(papers[100]), settings], configure]);
   calls.length = 0;
@@ -132,6 +128,11 @@ test("a file loads in parts, the first format too, and replaces the preferences 
   await loadExport(gamma, readExport(JSON.stringify({ ...data, papers: papers.slice(0, 1), profiles: people })), true, "zh");
   assert.deepEqual(calls.map(([name]) => name), ["link", "restore", "configure"], "what can be refused comes before the papers");
   assert.deepEqual(calls[0][1], { people: { "Ada Li": "AbCdEfGhIjKl" } });
+  // Titles that version 0.6 kept among the settings make room there.
+  calls.length = 0;
+  gamma.getState = async () => ({ settings: { libraryTitles: ["Mine"] } });
+  await loadExport(gamma, found, false, "zh");
+  assert.deepEqual(calls, [["titles", { titles: ["Mine", "Kept"] }], configure]);
   const damaged = JSON.stringify({ ...current, preferences: { ...data.preferences, authors: null } });
   for (const bad of ["{", "[]", '{"format":"other"}', damaged]) assert.throws(() => readExport(bad), /Daily arXiv exported/);
   assert.throws(() => readExport(JSON.stringify({ ...data, formatVersion: 3 })), /newer Daily arXiv/);
@@ -152,7 +153,8 @@ test("the day before and after skip the weekend", () => {
 test("names match as on the server", () => {
   for (const [followed, name, expected] of [["Jian-Wei Pan", "Jianwei Pan", true], ["Eric Y. Ma", "Eric Ma", true], ["J. W. Pan", "Jian-Wei Pan", true],
     ["Eric Ma", "Eric Y. Ma", true], ["Eric Ma", "Emma Ma", false], ["E. Y. Ma", "Ma", false], ["Pan", "Jian-Wei Pan", true], [String.raw`Tom\'as Levy`, "T. Levy", true],
-    ["Tomaž Prosen", String.raw`Toma\v{z} Prosen`, true], ["Piotr Sołtan", String.raw`P. So{\l}tan`, true], ["Mustafa Gündoğan", String.raw`Mustafa G\"{u}ndo\u gan`, true]]) {
+    ["Tomaž Prosen", String.raw`Toma\v{z} Prosen`, true], ["Piotr Sołtan", String.raw`P. So{\l}tan`, true], ["Mustafa Gündoğan", String.raw`Mustafa G\"{u}ndo\u gan`, true],
+    ["Ada Li (Some Lab)", "Ada Li", true], ["(Some Lab)", "Ada Lab", false]]) {
     assert.equal(same(name)(followed), expected, followed + " / " + name);
     assert.equal(follower(["Ada Pan", followed])(name), expected ? followed : undefined);
   }
@@ -188,6 +190,7 @@ test("a bibliography file gives papers with the names, DOI and number of its rec
   assert.deepEqual(papers[0], { key: "file:0", title: "Cold atoms", letters: "coldatoms", authors: ["Ada Li", "Jan van Berg", "The Team"], year: "2024", doi: "10.1/x", arxiv: "", place: "" });
   assert.deepEqual(papers.slice(1).map(({ title, arxiv }) => [title, arxiv]), [["Preprint", "2601.00002"], ["2601.00003v2", "2601.00003"], ["Cold_atoms", ""], ["2023.0415", ""]]);
   assert.equal(papers[3].letters, papers[0].letters);
+  assert.equal(cslPapers([{ title: "Cold atoms (II)" }])[0].letters, "coldatomsii", "brackets count in a title");
   assert.deepEqual(cslPapers({ title: "Not a list" }), []);
 });
 

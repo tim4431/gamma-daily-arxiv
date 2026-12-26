@@ -10,13 +10,12 @@ else:
     from ranking import follows
 
 PROFILE = re.compile(r"[A-Za-z0-9_-]{12}")
-MOST = 200
 
 
 def read(links):
     """``{name: profile}`` as the page or a file gives it. An empty profile takes one back."""
-    if (not isinstance(links, dict) or not 0 < len(links) <= MOST or any(
-            not name.strip() or len(name) > 100 or not isinstance(profile, str) or profile and not PROFILE.fullmatch(profile)
+    if (not isinstance(links, dict) or not links or any(
+            not name.strip() or not isinstance(profile, str) or profile and not PROFILE.fullmatch(profile)
             for name, profile in links.items())):
         raise ValueError("Paste the link to a Google Scholar profile.")
     return {" ".join(name.split()): profile for name, profile in links.items()}

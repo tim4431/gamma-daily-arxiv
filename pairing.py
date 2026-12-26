@@ -42,6 +42,11 @@ def _surnames(authors):
     return [name[-1] for name in _people(authors)]
 
 
+def ends(authors, most=200):
+    """Enough of a large collaboration to compare it by, with its last author."""
+    return authors if len(authors) <= most else [*authors[:most - 1], authors[-1]]
+
+
 def read(papers, limit=100):
     """The papers of a request, checked."""
     if not isinstance(papers, list) or not 0 < len(papers) <= limit:
@@ -52,7 +57,7 @@ def read(papers, limit=100):
                 or any(not isinstance(name, str) for name in paper.get("authors", []))):
             raise ValueError("Send papers with a title and authors.")
     return [{**{field: paper.get(field, "").strip()[:most] for field, most in FIELDS.items()},
-             "authors": [name[:200] for name in paper.get("authors", [])[:200]]} for paper in papers]
+             "authors": [name[:200] for name in ends(paper.get("authors", []))]} for paper in papers]
 
 
 def clause(paper):

@@ -18,6 +18,10 @@ weekdays before it (`window` in `server.py`). For the checked day this search fo
 the 108 papers and no wrong one. The other 7 were held back by arXiv or cross-listed later.
 arXiv lists nothing on its holidays, and the papers then follow a day later.
 
+The feed takes any number of categories (78 on 2026-12-26) but holds 2000 entries, replaced
+papers included. When it is full, `_announced` asks for each half of the categories. The
+search gives 2000 papers per page, and `_listed_on` reads all pages.
+
 The search answers with an empty page now and then. `parse_search` treats that as an
 error, not as a day without papers.
 

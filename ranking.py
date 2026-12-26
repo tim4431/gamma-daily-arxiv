@@ -2,15 +2,17 @@
 
 import re
 import unicodedata
+from bisect import bisect_left
 from collections import Counter, defaultdict
 from heapq import nlargest
 from itertools import islice
 from math import log, sqrt
 from typing import NamedTuple
 
-LIMIT = 25
-DISCOVERIES = 5
+LIMIT = 25         # picks beside the papers by followed authors, which all stay
+DISCOVERIES = 5    # of these, outside the reader's filters
 AUTHOR_BOOST = 0.15
+CLOSE = 0.12       # the least similarity of a discovery
 BYLINE = 20
 
 
@@ -29,7 +31,9 @@ def _name(value):
     # arXiv sometimes supplies TeX, e.g. Tom\'as, M{\"u}ller, Toma\v{z} or So{\l}tan.
     value = re.sub(r"\\(ss|ae|AE|oe|OE|aa|AA|[oOlLij])(?![A-Za-z])\s*", lambda sign: _LETTERS[sign[1]], value)
     value = re.sub(r"""\\(?:['"^`~=.]|[vucHkr](?![A-Za-z]))\s*""", "", value)
-    return tuple(re.findall(r"[^\W_]+", _fold(value.replace("{", "").replace("}", ""))))
+    # A pasted list can name the affiliation too, as in Ada Li (Some Lab).
+    value = re.sub(r"\([^()]*\)", " ", value.replace("{", "").replace("}", ""))
+    return tuple(re.findall(r"[^\W_]+", _fold(value)))
 
 
 def _matches(wanted, person):
@@ -51,16 +55,33 @@ def follows(followed, name):
     return _matches(_name(followed), _name(name))
 
 
-def _byline(names, wanted):
-    """A list of reasonable size, even for huge collaborations. The people
-    this reader follows stay on it, and so does the last author, who often
-    leads the group."""
-    if len(names) <= BYLINE:
-        return names
-    keep = [i for i, name in enumerate(names) if any(_matches(want, _name(name)) for want in wanted)][:BYLINE - 1]
-    keep = {*keep, len(names) - 1}
-    keep.update(islice((i for i in range(len(names)) if i not in keep), BYLINE - len(keep)))
-    return [names[i] for i in sorted(keep)]
+class Follows:
+    """The followed authors by surname, as a long list meets every name of every paper."""
+
+    def __init__(self, authors=()):
+        self.authors = authors
+        self.surnames = defaultdict(list)
+        for place, author in enumerate(authors):
+            if name := _name(author):
+                self.surnames[name[-1]].append((place, name))
+
+    def _places(self, name):
+        person = _name(name) if self.surnames else ()
+        return [place for place, want in self.surnames.get(person[-1], ()) if _matches(want, person)] if person else []
+
+    def among(self, names):
+        """The followed authors who sign as one of these, in the reader's order."""
+        return [self.authors[place] for place in sorted({place for name in names for place in self._places(name)})]
+
+    def byline(self, names):
+        """A list of reasonable size, even for huge collaborations. The people
+        this reader follows stay on it, and so does the last author, who often
+        leads the group."""
+        if len(names) <= BYLINE:
+            return names
+        keep = {len(names) - 1, *(i for i, name in enumerate(names) if self._places(name))}
+        keep.update(islice((i for i in range(len(names)) if i not in keep), max(0, BYLINE - len(keep))))
+        return [names[i] for i in sorted(keep)]
 
 
 def _regular_noun(word):
@@ -142,18 +163,15 @@ def _features(paper):
 
 def history_examples(marks, settings, past):
     """Rebuild from this account on refresh. Removing a mark needs no model update."""
-    # Bound the index even when someone keeps years of saved papers. Past
-    # follows and imported titles are weaker evidence than a deliberate mark.
-    marked = nlargest(200, marks, key=lambda row: row[:2])
+    # Past follows and imported titles are weaker evidence than a deliberate mark.
+    marked = sorted(marks, key=lambda row: row[:2], reverse=True)
     examples = [(paper, source, weight) for _, _, paper, source, weight in marked]
     ids = {paper["id"] for paper, _, _ in examples}
-    wanted = [_name(a) for a in settings["authors"]]
-    if wanted:
-        # Check today's follows against the original byline. Old follow
-        # badges can refer to an author the reader has since unfollowed.
-        followed = (paper for paper in past if paper["id"] not in ids and paper.get("title")
-                    and any(_matches(want, name) for name in map(_name, paper.get("authors", [])) for want in wanted))
-        examples.extend((paper, "followed", 0.6) for paper in islice(followed, 50))
+    # Check today's follows against the original byline. Old follow
+    # badges can refer to an author the reader has since unfollowed.
+    wanted = Follows(settings["authors"])
+    examples.extend((paper, "followed", 0.6) for paper in past if paper["id"] not in ids and paper.get("title")
+                    and wanted.among(paper.get("authors", [])))
     titles = {_fold(paper["title"]) for paper, _, _ in examples}
     for title in settings["libraryTitles"]:
         folded = _fold(title)
@@ -169,7 +187,7 @@ def _evidence(overlap, similarity, author):
     # Require a second substantial word or a full name. An incidental word
     # in two abstracts shouldn't turn a one-word overlap into a discovery.
     supported = len(words) >= 2 and overlap[words[1]] >= 0.15 * overlap[words[0]]
-    strong = similarity >= 0.12 and (supported or bool(author))
+    strong = similarity >= CLOSE and (supported or bool(author))
     if author and similarity < AUTHOR_BOOST:
         return strong, {"author": author}
     terms = words[:2] if supported else words[:1]
@@ -215,7 +233,7 @@ def _recommendations(papers, examples):
     # Unlike an explicit follow, a surname or initials alone are too
     # ambiguous to infer a preference. Limit the effect of large collaborations.
     def names(paper):
-        for author in _byline(paper.get("authors", []), ()):
+        for author in Follows().byline(paper.get("authors", [])):
             parts = _name(author)
             if len(parts) >= 2 and len(parts[0]) > 1:
                 yield parts, author
@@ -231,41 +249,54 @@ def _recommendations(papers, examples):
         for parts, _ in names(seed):
             authors[parts].append(i)
 
+    def overlap(features, i):
+        """What a paper shares with one example. The index lists the examples in order."""
+        for term, value in features.items():
+            found = index.get(term, ())
+            at = bisect_left(found, (i,))
+            if at < len(found) and found[at][0] == i:
+                yield term, value * found[at][1]
+
     recommendations = {}
     for paper, features in zip(papers, candidates):
-        shared = defaultdict(dict)
+        # Years of saved papers make a long list of examples. So add up the
+        # similarities first, and look closer only at the best ones.
+        similarities = [0.0] * len(examples)
         for term, value in features.items():
             for i, other in index.get(term, ()):
-                shared[i][term] = value * other
+                similarities[i] += value * other
         people = {i: author for parts, author in names(paper) for i in authors.get(parts, ())}
         title = _fold(paper["title"]) if library_titles else ""
         neighbors = []
-        for i in sorted(shared.keys() | people.keys()):
-            seed, source, weight = examples[i]
-            if paper["id"] == seed.get("id") or title == library_titles.get(i):
-                continue
-            overlap = shared[i]
-            author = people.get(i)
-            similarity = sum(overlap.values())
-            # The same last author on both is most often the same group.
-            boost = AUTHOR_BOOST * (1.5 if author and senior(paper) == senior(seed) else 1) if author else 0
+        for i, similarity in enumerate(similarities):
+            seed, _, weight = examples[i]
+            boost = 0
+            if i in people:
+                # The same last author on both is most often the same group.
+                boost = AUTHOR_BOOST * (1.5 if senior(paper) == senior(seed) else 1)
             score = weight * (similarity + boost)
-            if score < 0.08:
-                continue
-            strong, evidence = _evidence(overlap, similarity, author)
-            # A single word can account for most of a very short title.
-            # Give it at most the same influence as an author match.
-            if not strong:
-                score = min(score, weight * AUTHOR_BOOST)
-            neighbors.append((strong, score, {"source": source, **evidence}))
-        if neighbors:
+            if score >= 0.08 and paper["id"] != seed.get("id") and title != library_titles.get(i):
+                neighbors.append((score, i))
+        neighbors.sort(key=lambda row: row[0], reverse=True)
+
+        def reason(i):
+            strong, evidence = _evidence(dict(overlap(features, i)), similarities[i], people.get(i))
+            return strong, {"source": examples[i][1], **evidence}
+
+        close = list(islice(((score, i) for score, i in neighbors if similarities[i] >= CLOSE and reason(i)[0]), 2))
+        if close:
             # A second close example corroborates the best one. Bound the
             # bonus so a large collection on one topic can't swamp the rest.
-            neighbors.sort(key=lambda row: row[:2], reverse=True)
-            strong, score, reason = neighbors[0]
-            if len(neighbors) > 1 and neighbors[1][0]:
-                score += 0.2 * neighbors[1][1]
-            recommendations[paper["id"]] = (score, strong, reason)
+            score, i = close[0]
+            score += sum(0.2 * other for other, _ in close[1:])
+        elif neighbors:
+            # A single word can account for most of a very short title.
+            # Give it at most the same influence as an author match.
+            score, i = max(((min(score, examples[i][2] * AUTHOR_BOOST), i) for score, i in neighbors),
+                           key=lambda row: (row[0], -row[1]))
+        else:
+            continue
+        recommendations[paper["id"]] = (score, bool(close), reason(i)[1])
     return recommendations
 
 
@@ -465,7 +496,8 @@ class _Candidate(NamedTuple):
 
 
 def _select(ranked):
-    """Rerank the short list as we fill it. Keep author priority absolute."""
+    """Rerank the short list as we fill it. Keep author priority absolute:
+    all papers by followed authors stay, and the best of the others."""
     shown = Counter()
     redundancy = defaultdict(float)
     words = {item.paper["id"]: set(re.findall(r"[^\W_]+", _fold(item.paper["title"]))) - STOP
@@ -483,13 +515,15 @@ def _select(ranked):
         return len(paper["followed"]), relevance, item.title_hits, len(paper["matches"]), paper["id"]
 
     picked = []
-    remaining = DISCOVERIES
-    for _ in range(LIMIT):
-        if not ranked:
-            break
+    room, remaining = LIMIT, DISCOVERIES
+    while ranked:
         position = max(range(len(ranked)), key=lambda i: priority(ranked[i]))
         item = ranked.pop(position)
         paper = item.paper
+        if not paper["followed"]:
+            if not room:
+                break
+            room -= 1
         picked.append(paper)
         shown.update(paper["matches"])
         if item.discovery:
@@ -507,17 +541,16 @@ def _select(ranked):
 
 
 def _wanted(settings):
-    return ([(author, _name(author)) for author in settings["authors"]],
+    return (Follows(settings["authors"]),
             _phrases(settings["topics"], variants=settings.get("personalized", True)))
 
 
 def _card(paper, title, abstract, authors, topics):
     """What a card shows of a paper, and where it has the keywords."""
-    names = [_name(a) for a in paper["authors"]] if authors else []
     fields = _topic_hits(title, abstract, topics)
-    return {**paper, "authors": _byline(paper["authors"], [want for _, want in authors]),
+    return {**paper, "authors": authors.byline(paper["authors"]),
             "authorCount": paper.get("authorCount", len(paper["authors"])),
-            "followed": [a for a, want in authors if any(_matches(want, other) for other in names)],
+            "followed": authors.among(paper["authors"]),
             "matches": list(fields), "abstract": paper["abstract"][:5000]}, fields
 
 
@@ -557,7 +590,7 @@ def shortlist(papers, settings, seen, examples=(), previous=(), past=()):
         in_title = sum(title for title, _, _ in hits[paper["id"]].values())
         followed, matches = paper["followed"], paper["matches"]
         affinity, strong, reason = related.get(paper["id"], (0, False, None))
-        discovery = bool(authors or topics) and not (followed or matches)
+        discovery = bool(settings["authors"] or topics) and not (followed or matches)
         if discovery and not strong:
             continue
         if reason:

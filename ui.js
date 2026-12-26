@@ -11,6 +11,7 @@ const fields = ["categories", "topics", "authors", "exclude"];
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
 const SHELF = "library/";
 const PEOPLE = "people";
+const TITLES = "titles";
 const LAYOUT = "daily-arxiv.layout";
 
 // Days are plain YYYY-MM-DD texts, compared and stored as such.
@@ -36,6 +37,7 @@ const paths = {
   Chat: ["M20.5 11.5a8 8 0 0 1-11.7 7.1L3.5 20.5l1.9-5.3a8 8 0 1 1 15.1-3.7Z"],
   Cross: ["M18 6 6 18", "m6 6 12 12"],
   Arrow: ["M5 12h14", "m13 6 6 6-6 6"],
+  Person: ["M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8Z", "M4.5 20.5a7.5 7.5 0 0 1 15 0"],
   Left: ["m15 18-6-6 6-6"],
   Right: ["m9 18 6-6-6-6"],
 };
@@ -325,16 +327,23 @@ function readExport(content) {
   if (![1, 2].includes(data.formatVersion)) throw new Error("A newer Daily arXiv wrote this file. Update the extension to load it.");
   // Someone may have put the whole address there by hand. Leave out what is no profile.
   const profiles = Object.entries(data.profiles || {}).map(([name, value]) => [name, typeof value === "string" ? profileIn(value) : ""]);
-  return { ...data, profiles: Object.fromEntries(profiles.filter(([name, profile]) => profile && name.trim() && name.length <= 100)) };
+  return { ...data, profiles: Object.fromEntries(profiles.filter(([name, profile]) => profile && name.trim())) };
+}
+
+// Library titles were a setting until version 0.6. They join the others before new settings leave them out.
+async function moveTitles(gamma, { libraryTitles }) {
+  if (!libraryTitles?.length) return;
+  const kept = await gamma.storage.get(TITLES);
+  await gamma.backend.call("titles", { titles: [...libraryTitles, ...(kept?.titles || [])] });
 }
 
 // Papers join the ones here. Preferences take the place of the old ones.
 // Gives back the ids of papers that arXiv doesn't know.
 async function loadExport(gamma, data, everything, language) {
   const unknown = [];
-  const { libraryTitles = [] } = (await gamma.getState()).settings;
   const { zone, schedules, ...preferences } = data.preferences;
-  const settings = { libraryTitles, ...preferences, language };
+  const settings = { ...preferences, language };
+  await moveTitles(gamma, (await gamma.getState()).settings);
   if (Object.keys(data.profiles).length) await gamma.backend.call("link", { people: data.profiles });
   // The server asks arXiv for the papers of one call at once. The cards
   // show the people and keywords the file follows.
@@ -412,24 +421,9 @@ function YourData({ ui, first, checking, collect, restore }) {
 
 // -------------------------------------------------------------- Preferences
 
-// Gamma's bibliography export is a CSL JSON array. Read it on the device.
-// Keep only titles, leaving room for the other settings in Gamma's 32 KiB.
-function libraryTitles(records) {
-  if (!Array.isArray(records)) return [];
-  const titles = new Set();
-  const encoder = new TextEncoder();
-  let remaining = 16 * 1024;
-  for (const item of records) {
-    if (typeof item?.title !== "string") continue;
-    const title = item.title.trim().replace(/\s+/g, " ");
-    if (!title || title.length > 400 || titles.has(title)) continue;
-    remaining -= encoder.encode(JSON.stringify(title)).length + 2;
-    if (remaining < 0) break;
-    titles.add(title);
-    if (titles.size === 100) break;
-  }
-  return [...titles];
-}
+// Gamma's bibliography export is a CSL JSON array. Read it on the device and keep only its titles.
+const libraryTitles = (records) => [...new Set((Array.isArray(records) ? records : [])
+  .map((item) => typeof item?.title === "string" ? squash(item.title) : "").filter(Boolean))];
 
 // Which Google Scholar profile belongs to an author. The link is the
 // reader's, or one of Wikidata's suggestions that the reader confirms.
@@ -498,7 +492,7 @@ function Person({ ui, name, link, find, close }) {
 // entries, what is typed so far, and whether all of it is edited as text.
 const entries = ({ list, typed }) => addWords(list, typed);
 
-function Terms({ ui, label, hint, placeholder, people, required, disabled, limit, field, change, ...person }) {
+function Terms({ ui, label, hint, placeholder, people, required, disabled, field, change, ...person }) {
   const { React, h, text, glyph } = ui;
   const id = React.useId();
   const box = React.useRef(null);
@@ -585,18 +579,18 @@ function Terms({ ui, label, hint, placeholder, people, required, disabled, limit
           enterKeyHint: "done", onKeyDown: press, onPaste: paste, onBlur: leave, onChange: (event) => type(event.target.value, event.nativeEvent.isComposing),
           onCompositionEnd: (event) => type(event.currentTarget.value) }))),
     people && !field.asText && field.list.includes(open) && h(Person, { ...person, key: open, ui, name: open, close: shut }),
-    h("small", { id: id + "hint", role: all.length > limit ? "alert" : undefined }, all.length > limit
-      ? text("That is " + all.length + ". You can keep up to " + limit + ".", "共 " + all.length + " 项，最多保留 " + limit + " 项。") : hint));
+    h("small", { id: id + "hint" }, hint));
 }
 
-function Preferences({ ui, state, checking, first, save, allowAi, collect, restore, addPapers, link, find, onReload, onCancel, onDone }) {
+function Preferences({ ui, state, titles, checking, first, save, allowAi, collect, restore, addPapers, link, find, onReload, onCancel, onDone }) {
   const { React, h, icons, text, glyph } = ui;
   // Compared by content: allowing the AI makes a new revision too.
   const stored = JSON.stringify([state.settings, state.daily, state.zone]);
+  const known = React.useMemo(() => titles.join("\n"), [titles]);
   const current = () => ({
-    stored,
+    stored, known,
     ...Object.fromEntries(fields.map((key) => [key, { list: state.settings[key], typed: "", asText: false }])),
-    personalized: state.settings.personalized ?? true, libraryTitles: state.settings.libraryTitles || [],
+    personalized: state.settings.personalized ?? true, titles: null,
     figures: state.settings.figures || "first", summaries: !!state.settings.summaries, saveOnAdd: !!state.settings.saveOnAdd,
     notify: !!state.daily, daily: state.daily || "08:00", zone: state.zone,
   });
@@ -604,7 +598,8 @@ function Preferences({ ui, state, checking, first, save, allowAi, collect, resto
   const file = React.useRef(null);
   const [reading, setReading] = React.useState(false);
   const [fileError, setFileError] = React.useState("");
-  const changed = draft.stored !== stored;
+  const changed = draft.stored !== stored || !!draft.titles && draft.known !== known;
+  const imported = draft.titles || titles;   // null until this form changes them
   const set = (key, value) => edit((prev) => ({ ...prev, [key]: value }));
   const readTitles = async (event) => {
     const bibliography = event.target.files[0];
@@ -613,9 +608,9 @@ function Preferences({ ui, state, checking, first, save, allowAi, collect, resto
     setReading(true);
     setFileError("");
     try {
-      const titles = libraryTitles(JSON.parse(await bibliography.text()));
-      if (!titles.length) throw new Error();
-      set("libraryTitles", titles);
+      const found = libraryTitles(JSON.parse(await bibliography.text()));
+      if (!found.length) throw new Error();
+      set("titles", found);
     } catch {
       setFileError(text("Choose a CSL JSON bibliography with paper titles.", "请选择含有论文标题的 CSL JSON 书目文件。"));
     } finally {
@@ -623,7 +618,7 @@ function Preferences({ ui, state, checking, first, save, allowAi, collect, resto
     }
   };
   const terms = (key, label, placeholder, hint) => h(Terms, { ui, label, placeholder, hint, link, find, people: key === "authors", required: key === "categories", disabled: checking,
-    limit: key === "categories" ? 10 : 50, field: draft[key], change: (next) => edit((prev) => ({ ...prev, [key]: { ...prev[key], ...next(prev[key]) } })) });
+    field: draft[key], change: (next) => edit((prev) => ({ ...prev, [key]: { ...prev[key], ...next(prev[key]) } })) });
   const toggle = (key, icon, label) => h("label", { className: "daSwitch" }, icon,
     h("span", null, label),
     h("span", { className: "switch" },
@@ -639,10 +634,9 @@ function Preferences({ ui, state, checking, first, save, allowAi, collect, resto
     if (changed || checking || reading) return;
     const settings = Object.fromEntries(fields.map((key) => [key, entries(draft[key])]));
     settings.personalized = draft.personalized;
-    settings.libraryTitles = draft.libraryTitles;
     for (const key of ["figures", "summaries", "saveOnAdd"]) settings[key] = draft[key];
     settings.language = ui.locale;   // of the summaries
-    if (await save({ settings, zone: draft.zone.trim(), daily: draft.notify ? draft.daily : "", revision: state.revision })) onDone();
+    if (await save({ settings, zone: draft.zone.trim(), daily: draft.notify ? draft.daily : "", revision: state.revision, titles: draft.titles })) onDone();
   };
 
   return h("form", { className: "daPreferences", onSubmit: submit },
@@ -653,32 +647,32 @@ function Preferences({ ui, state, checking, first, save, allowAi, collect, resto
           h("p", { className: "daHint" }, text("Choose arXiv categories, then add authors or keywords to guide your feed. Press Enter after each one, or paste a list with commas.",
             "先选择 arXiv 分类，再添加感兴趣的作者或关键词。每输入一项按回车键，也可以粘贴用逗号分隔的列表。"))),
         h("section", null,
-          terms("categories", text("arXiv categories", "arXiv 分类"), "quant-ph, cs.LG", text("You can follow up to ten categories.", "最多关注十个分类。")),
+          terms("categories", text("arXiv categories", "arXiv 分类"), "quant-ph, cs.LG", text("arXiv’s own codes, such as quant-ph or cs.LG.", "使用 arXiv 的分类代码，例如 quant-ph 或 cs.LG。")),
           terms("topics", text("Keywords", "关键词"), "optical tweezers, Rydberg atoms",
             draft.personalized ? text("Titles and repeated mentions in the abstract carry more weight.", "优先推荐标题中出现或摘要中多次提及关键词的论文。")
               : text("Match phrases in the title or abstract.", "在标题或摘要中查找短语。")),
           terms("authors", text("Followed authors", "关注的作者"), "Ada Lovelace, A. Einstein",
-            text("Papers by these authors appear first.", "优先显示这些作者的论文。")),
+            text("Papers by these authors appear first, and all together in the Followed tab.", "优先显示这些作者的论文，并汇总在“关注”标签页中。")),
           terms("exclude", text("Muted phrases", "屏蔽短语"), "review, survey",
             text("Skip papers containing these phrases.", "忽略包含这些短语的论文。")),
           toggle("personalized", glyph("Heart"), text("Personalized recommendations", "个性化推荐")),
           h("small", null, text("Rank by keywords, follows, likes and saves. Include up to five related papers beyond your filters. Turn off for exact matches only.",
             "根据关键词、关注、喜欢和收藏排序，并在筛选范围外推荐最多五篇相关论文。关闭后仅显示精确匹配。")),
-          (draft.personalized || draft.libraryTitles.length > 0) && h("div", { className: "daLibrary" },
-            draft.personalized && h("small", null, text("Start with papers you already have. Add them to your Saved list, or import only the titles of a folder you exported as Bibliography → CSL JSON, up to 100.",
-              "从已有的论文开始：把它们加入收藏，或将文件夹导出为书目 → CSL JSON，只导入标题（最多 100 条）。")),
+          (draft.personalized || imported.length > 0) && h("div", { className: "daLibrary" },
+            draft.personalized && h("small", null, text("Start with papers you already have. Add them to your Saved list, or import only the titles of a folder you exported as Bibliography → CSL JSON.",
+              "从已有的论文开始：把它们加入收藏，或将文件夹导出为书目 → CSL JSON，只导入标题。")),
             h("div", { className: "daDataActions" },
               h("input", { ref: file, type: "file", hidden: true, accept: ".json,application/json,application/vnd.citationstyles.csl+json", onChange: readTitles }),
               draft.personalized && h("button", { type: "button", className: "uiBtn sm", disabled: checking || reading, onClick: addPapers },
                 h(icons.Book, { size: 16 }), text("Add from library…", "从文库添加…")),
               draft.personalized && h("button", { type: "button", className: "uiBtn sm ghost", disabled: checking || reading, onClick: () => file.current.click() },
-                draft.libraryTitles.length ? text("Replace library titles…", "替换文库标题…") : text("Import titles only…", "仅导入标题…")),
-              draft.libraryTitles.length > 0 && h("button", { type: "button", className: "uiBtn sm ghost", disabled: checking || reading,
-                onClick: () => { set("libraryTitles", []); setFileError(""); } }, text("Remove titles", "移除标题"))),
+                imported.length ? text("Replace library titles…", "替换文库标题…") : text("Import titles only…", "仅导入标题…")),
+              imported.length > 0 && h("button", { type: "button", className: "uiBtn sm ghost", disabled: checking || reading,
+                onClick: () => { set("titles", []); setFileError(""); } }, text("Remove titles", "移除标题"))),
             fileError && h("small", { role: "alert" }, fileError),
-            draft.libraryTitles.length > 0 && h("details", null,
-              h("summary", null, text("Library titles", "文库标题") + " (" + draft.libraryTitles.length + ")"),
-              h("ol", null, ...draft.libraryTitles.map((title) => h("li", { key: title }, title)))))),
+            imported.length > 0 && h("details", null,
+              h("summary", null, text("Library titles", "文库标题") + " (" + imported.length + ")"),
+              h("ol", null, ...imported.map((title) => h("li", { key: title }, title)))))),
         !first && h("section", null,
           h("h3", null, text("Cards", "卡片")),
           h("fieldset", { className: "daChoice" }, h("legend", null, text("Figure", "图片")),
@@ -735,7 +729,7 @@ function arxivNumber(...values) {
 // A PDF without a record is often named after its number, as in 2601.12345v2.pdf.
 const FILE = new RegExp("^(?:arxiv[\\s_:.-]*)?(" + RECENT + ")(?:v\\d+)?(?:\\.pdf)?$", "i");
 // Titles are compared by their letters alone.
-const titleKey = (title) => nameParts(title).join("");
+const titleKey = (title) => parts(title).join("");
 
 // One shape for a paper from the workspace and one from a CSL JSON file.
 const entry = ({ id, title, authors, year, doi, arxivId, url, folders }) => {
@@ -750,13 +744,12 @@ const cslPapers = (records) => (Array.isArray(records) ? records : []).flatMap((
   year: String(item.issued?.["date-parts"]?.[0]?.[0] ?? ""), doi: typeof item.DOI === "string" ? item.DOI : "", arxivId: item.number, url: item.URL,
 })]);
 
-const MOST = 200;   // as many as the recommendations look at
 // Asks for the papers with a number at once and searches for the rest, also
 // when a number turns out to be wrong. ``ask`` answers {key: pair}.
 async function lookUp(papers, ask, tell) {
   const rest = papers.filter((paper) => !paper.arxiv), known = papers.filter((paper) => paper.arxiv);
   const send = async (batch) => {
-    const found = await ask(batch.map(({ key, title, authors, doi, arxiv }) => ({ key, title: FILE.test(title) ? "" : title, authors: authors.slice(0, 200), doi, arxiv })));
+    const found = await ask(batch.map(({ key, title, authors, doi, arxiv }) => ({ key, title: FILE.test(title) ? "" : title, authors: [...authors.slice(0, 199), ...authors.slice(199).slice(-1)], doi, arxiv })));
     return batch.map((paper) => [paper, found[paper.key] || null]);
   };
   while (known.length) {
@@ -823,7 +816,7 @@ function Library({ ui, gamma, library, tried, call, close, done }) {
     setBusy("");
     setPapers(found);
     setQuery("");
-    choose(new Set(rest(found).slice(0, MOST).map((paper) => paper.key)));
+    choose(new Set(rest(found).map((paper) => paper.key)));
   };
 
   const all = papers || [];
@@ -880,7 +873,7 @@ function Library({ ui, gamma, library, tried, call, close, done }) {
   if (!checking) {
     const term = query.trim().toLowerCase();
     const shown = term ? all.filter((paper) => [paper.title, ...paper.authors, paper.place, paper.arxiv, paper.doi, paper.year].join("\n").toLowerCase().includes(term)) : all;
-    const open = rest(shown), most = Math.min(open.length, MOST);
+    const open = rest(shown);
     const ticked = open.filter((paper) => chosen.has(paper.key)).length;
     const tick = (keys, on) => choose((before) => { const next = new Set(before); keys.forEach((key) => on ? next.add(key) : next.delete(key)); return next; });
     body = papers === null ? busy ? h("p", { role: "status" }, text("Reading your library…", "正在读取文库…"))
@@ -891,12 +884,8 @@ function Library({ ui, gamma, library, tried, call, close, done }) {
       h("div", { className: "daPickHead" },
         h("label", { className: "daSearch" }, h(icons.Search, { size: 16 }), h("input", { type: "search", value: query, onChange: (event) => { setQuery(event.target.value); setDepth(1); },
           placeholder: text("Filter by title, author or folder", "按标题、作者或文件夹筛选"), "aria-label": text("Filter your library", "筛选文库") })),
-        open.length > 0 && h("label", { className: "daTick" }, h("input", { type: "checkbox", checked: ticked >= most, ref: (box) => { if (box) box.indeterminate = ticked > 0 && ticked < most; },
-          onChange: () => {
-            const room = Math.max(0, MOST - asked.length);
-            if (ticked < most && room) tick(open.filter((paper) => !chosen.has(paper.key)).slice(0, room).map((paper) => paper.key), true);
-            else tick(open.map((paper) => paper.key), false);
-          } }), h("span", null, open.length > MOST ? text("Select the first " + MOST, "选择前 " + MOST + " 篇") : text("Select all " + open.length, "全选 " + open.length + " 篇")))),
+        open.length > 0 && h("label", { className: "daTick" }, h("input", { type: "checkbox", checked: ticked === open.length, ref: (box) => { if (box) box.indeterminate = ticked > 0 && ticked < open.length; },
+          onChange: () => tick(open.map((paper) => paper.key), ticked < open.length) }), h("span", null, text("Select all " + open.length, "全选 " + open.length + " 篇")))),
       shown.length ? h("ul", { className: "daPairs" }, ...shown.slice(0, depth * 100).map((paper) => {
         const saved = savedAs(paper.arxiv);
         return h("li", { key: paper.key }, h("label", { className: "daTick" },
@@ -905,7 +894,7 @@ function Library({ ui, gamma, library, tried, call, close, done }) {
           h("small", { className: "daKind" }, isSaved(paper) ? text("Already saved", "已收藏") : tried.has(paper.letters) ? text("Looked up", "已查找") : paper.arxiv && "arXiv:" + paper.arxiv)));
       })) : h("p", { className: "daHint" }, text("Nothing in your library matches.", "文库中没有匹配的论文。")), more(shown.length));
     foot = [h("button", { key: "cancel", type: "button", className: "uiBtn", onClick: close }, text("Cancel", "取消")),
-      h("button", { key: "find", type: "button", className: "uiBtn primary", disabled: !asked.length || asked.length > MOST, onClick: () => { setDepth(1); search(); } },
+      h("button", { key: "find", type: "button", className: "uiBtn primary", disabled: !asked.length, onClick: () => { setDepth(1); search(); } },
         h(icons.Search, null), asked.length ? text("Find " + number(asked.length) + " on arXiv", "在 arXiv 查找" + number(asked.length)) : text("Find on arXiv", "在 arXiv 查找"))];
   } else {
     const groups = { check: [], missing: [], "": [] };
@@ -959,7 +948,7 @@ function Library({ ui, gamma, library, tried, call, close, done }) {
       body)),
     h("input", { ref: file, type: "file", hidden: true, accept: ".json,application/json,application/vnd.citationstyles.csl+json", "aria-label": text("Bibliography file", "书目文件"), onChange: read }),
     h("footer", { className: "daSave" }, h("div", { className: "daColumn" },
-      (problem || asked.length > MOST && !checking) && h("span", { role: "alert" }, problem || text("Choose up to " + MOST + " papers at a time.", "每次最多选择 " + MOST + " 篇论文。")), ...foot)));
+      problem && h("span", { role: "alert" }, problem), ...foot)));
 }
 
 // The reader names the arXiv paper of one row.
@@ -987,13 +976,16 @@ function Correct({ ui, paper, correct, cancel }) {
 // ------------------------------------------------------------------- Papers
 
 const readable = (paper) => ({ ...paper, authors: paper.authors.map(plain) });
+// A pasted list can name the affiliation too, as in Ada Li (Some Lab).
+const bareName = (name) => name.replace(/\([^()]*\)/g, " ");
 const initials = (name) => {
-  const parts = name.split(/\s+/).filter(Boolean);
-  return ((parts[0]?.[0] || "?") + (parts.length > 1 ? parts.at(-1)[0] : "")).toUpperCase();
+  const all = bareName(name).split(/\s+/).filter(Boolean);
+  return ((all[0]?.[0] || "?") + (all.length > 1 ? all.at(-1)[0] : "")).toUpperCase();
 };
+const parts = (value) => plain(value).normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
 // The server's rule: one surname, and given names that agree or abbreviate each
 // other. Jian-Wei is Jianwei, and a middle initial can be missing.
-const nameParts = (name) => plain(name).normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
+const nameParts = (name) => parts(bareName(name));
 const same = (name) => (followed) => {
   const wanted = nameParts(followed), person = nameParts(name);
   if (!wanted.length || !person.length || wanted.pop() !== person.pop()) return false;
@@ -1275,8 +1267,8 @@ function Stories({ ui, papers, term, pick }) {
   return items.length > 0 && h("div", { className: "daStories", role: "group", "data-scrolls": true, "aria-label": text("People and topics", "作者和主题") }, ...items);
 }
 
-// The feed, the saved papers and the liked ones, as posts or as lines.
-function Papers({ ui, view, depth, place, attempt, visible, checking, library, kept, tab, setTab, addPapers, layout, setLayout, query, setQuery, run, edit, selectDay, older, summarizeDay, ...card }) {
+// The feed, the papers of followed authors, the saved ones and the liked ones, as posts or as lines.
+function Papers({ ui, view, depth, place, attempt, visible, checking, library, kept, dropped, anyone, failed, tab, setTab, addPapers, layout, setLayout, query, setQuery, run, edit, selectDay, older, summarizeDay, ...card }) {
   const { React, h, icons, text, glyph, date, locale } = ui;
   const { days, daily, zone } = view;
   // A list keeps the people who were followed when it was made.
@@ -1284,6 +1276,7 @@ function Papers({ ui, view, depth, place, attempt, visible, checking, library, k
   const editions = view.editions.map((edition) => ({ ...edition, data: { ...edition.data, papers: edition.data.papers.map(current) } }));
   const scroller = React.useRef(null);
   const term = query.trim().toLowerCase();
+  React.useEffect(() => { scroller.current.querySelector(".daTabs [aria-current]").scrollIntoView({ block: "nearest", inline: "nearest" }); }, [tab]);
   // Another list starts at its top. The same one returns to its place, which
   // the page forgets while the tab is hidden or the preferences are open.
   const list = [attempt, tab, tab === "feed" && editions[0].day, term].join("\n");
@@ -1304,10 +1297,20 @@ function Papers({ ui, view, depth, place, attempt, visible, checking, library, k
     return [...marked, ...[...kept.values()].filter((paper) => paper[name] && !library.get(paper.id)?.[name])]
       .sort((a, b) => at(b) - at(a) || (a.id < b.id ? 1 : -1));
   };
-  const all = tab === "feed" ? editions.flatMap(({ data }) => data.papers) : collection(tab).map(current);
+  // From all daily lists. Someone unfollowed here keeps the place too.
+  const listed = new Map();
+  const byFollowed = () => {
+    const stays = follower(dropped);
+    for (const { day, data } of view.lists || []) for (const paper of data.papers.map(current)) {
+      const left = paper.authors.map(stays).filter(Boolean);
+      if (!listed.has(paper.id) && (paper.followed.length || left.length)) listed.set(paper.id, { day, paper, left });
+    }
+    return [...listed.values()].map(({ paper }) => paper);
+  };
+  const all = tab === "feed" ? editions.flatMap(({ data }) => data.papers) : tab === "followed" ? byFollowed() : collection(tab).map(current);
   // A followed name or topic shows the papers it brought in. Older lists may not
   // know it yet, so its whole words count too, as on the server. Other text searches.
-  const reason = (paper) => [...paper.followed, ...paper.matches].some((name) => name.toLowerCase() === term);
+  const reason = (paper) => [...paper.followed, ...paper.matches, ...(listed.get(paper.id)?.left || [])].some((name) => name.toLowerCase() === term);
   const phrase = all.some(reason) && new RegExp("(?<![\\p{L}\\p{N}_])" + term.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&") + "(?![\\p{L}\\p{N}_])", "u");
   const contents = (paper, ...more) => [paper.title, ...paper.authors, ...paper.authors.map(plain), paper.abstract, ...more].join("\n").toLowerCase();
   const hit = (paper) => phrase ? reason(paper) || phrase.test(contents(paper)) : contents(paper, ...paper.categories).includes(term);
@@ -1315,7 +1318,7 @@ function Papers({ ui, view, depth, place, attempt, visible, checking, library, k
   const item = layout === "list" ? Row : Post;
   const render = (paper, when, day = "") => h(item, { ...card, key: paper.id, ui, paper: readable(paper), original: paper, when, entry: library.get(paper.id), pick: setQuery,
     choose: (chosen, figures) => card.choose(day, chosen, figures), summarize: card.summarize && ((chosen) => card.summarize(day, chosen)) });
-  const tabs = [["feed", text("Feed", "动态")], ["saved", text("Saved", "收藏"), count("saved")], ["liked", text("Liked", "喜欢"), count("liked")]];
+  const tabs = [["feed", text("Feed", "动态")], ["followed", text("Followed", "关注")], ["saved", text("Saved", "收藏"), count("saved")], ["liked", text("Liked", "喜欢"), count("liked")]];
   const noMatch = () => h(Empty, { ui, key: "none", icon: h(icons.Search, { size: 20 }), title: text("No papers match this filter", "没有符合筛选条件的论文"),
     action: h("button", { type: "button", className: "uiBtn", onClick: () => setQuery("") }, text("Clear filter", "清除筛选")) },
   text("Try a shorter phrase.", "请尝试更短的关键词。"));
@@ -1332,7 +1335,8 @@ function Papers({ ui, view, depth, place, attempt, visible, checking, library, k
       onChange: (event) => { if (event.target.value && event.target.validity.valid) selectDay(event.target.value); } })),
     h("div", { className: "daSteps" }, step("Left", nextWeekday(day, -1), text("Day before", "前一天")), step("Right", nextWeekday(day, 1), text("Day after", "后一天")))];
   };
-  const longDate = (day) => date(day, { weekday: "long", month: "long", day: "numeric", ...(day.slice(0, 4) !== localDay().slice(0, 4) && { year: "numeric" }) });
+  const otherYear = (day) => day.slice(0, 4) !== localDay().slice(0, 4) && { year: "numeric" };
+  const longDate = (day) => date(day, { weekday: "long", month: "long", day: "numeric", ...otherYear(day) });
   const missing = (day) => {
     const weekend = [0, 6].includes(new Date(day + "T12:00:00").getDay());
     const today = day === localDay();
@@ -1360,7 +1364,7 @@ function Papers({ ui, view, depth, place, attempt, visible, checking, library, k
           text((term ? papers.length + " of " : "") + (total === 1 ? "1 paper" : total + " papers") + " from " + data.scanned + " new submissions",
             "来自 " + data.scanned + " 篇新投稿的 " + total + " 篇论文" + (term ? "，符合筛选 " + papers.length + " 篇" : ""))
             + " · " + text("checked ", "更新于 ") + new Date(data.checked || updated).toLocaleTimeString(locale, { hour: "numeric", minute: "2-digit" }),
-          data.capped && text("The feed reached arXiv’s limit. Try fewer categories.", "订阅源已达到 arXiv 上限，请减少分类。"),
+          data.capped && text("arXiv cut off this list, so a few papers may be missing.", "arXiv 截断了此列表，可能缺少少量论文。"),
           data.matched > total && text("Showing " + total + " of " + data.matched + " matches.",
             "共匹配 " + data.matched + " 篇，显示前 " + total + " 篇。"),
           unwritten && h(React.Fragment, null, data.problem ? data.problem + " " : text("Some papers have no AI summary yet. ", "部分论文还没有 AI 摘要。"),
@@ -1378,20 +1382,28 @@ function Papers({ ui, view, depth, place, attempt, visible, checking, library, k
       days.some((day) => day < last) ? more()
         : editions.at(-1).updated && !term && h("button", { type: "button", className: "uiBtn", disabled: checking, onClick: () => { older(); run(before, true); } },
           text("Find papers from " + date(before, { month: "long", day: "numeric" }), "查找 " + date(before, { month: "long", day: "numeric" }) + "的论文"))));
+  } else if (tab === "followed" && !view.lists) {
+    body = failed ? [] : [h("p", { key: "wait", className: "daHint", role: "status" }, text("Loading your papers…", "正在加载论文…"))];
   } else {
     const papers = all.filter(hit);
     const shown = papers.slice(0, depth * 50);
-    const when = (paper) => (tab === "saved" ? text("Saved ", "收藏于 ") : text("Liked ", "喜欢于 "))
-      + date((kept.get(paper.id) || library.get(paper.id))[tab], { month: "short", day: "numeric" });
+    const short = { month: "short", day: "numeric" };
+    const when = (paper) => tab === "followed" ? date(listed.get(paper.id).day, { ...short, ...otherYear(listed.get(paper.id).day) })
+      : (tab === "saved" ? text("Saved ", "收藏于 ") : text("Liked ", "喜欢于 ")) + date((kept.get(paper.id) || library.get(paper.id))[tab], short);
     const add = tab === "saved" && h("button", { type: "button", className: "uiBtn sm", onClick: addPapers }, h(icons.Plus, { size: 16 }), text("Add from library…", "从文库添加…"));
-    body = [head(tab === "saved" ? text("Saved papers", "收藏的论文") : text("Liked papers", "喜欢的论文"), all.length > 0 && add ? [null, add] : null,
+    const title = { followed: text("Papers by authors you follow", "关注的作者的论文"), saved: text("Saved papers", "收藏的论文"), liked: text("Liked papers", "喜欢的论文") }[tab];
+    body = [head(title, all.length > 0 && add ? [null, add] : null,
       term ? text(papers.length + " of " + all.length, all.length + " 篇中的 " + papers.length + " 篇")
+        : tab === "followed" ? text("From your daily lists, latest first.", "来自每日列表，按时间倒序。")
         : text("Latest first. They stay here after their daily list expires.", "按时间倒序。每日列表过期后，论文仍会保留在这里。")),
-    !all.length ? h(Empty, { ui, icon: glyph(tab === "saved" ? "Bookmark" : "Heart", { size: 20 }),
+    !all.length && tab === "followed" ? h(Empty, { ui, icon: glyph("Person", { size: 20 }), title: anyone ? text("No papers by them yet", "还没有他们的论文") : text("You don’t follow anyone yet", "还没有关注任何人"),
+      action: h("button", { type: "button", className: "uiBtn", disabled: checking, onClick: edit }, h(icons.Sliders, null), text("Choose authors", "选择作者")) },
+    anyone ? text("They appear here once a daily list has them.", "每日列表中出现他们的论文后，会显示在这里。") : text("Press Follow next to a name, or add names in the preferences.", "点击姓名旁的“关注”，或在偏好设置中添加姓名。"))
+    : !all.length ? h(Empty, { ui, icon: glyph(tab === "saved" ? "Bookmark" : "Heart", { size: 20 }),
       title: tab === "saved" ? text("Nothing saved yet", "还没有收藏") : text("No likes yet", "还没有喜欢的论文"), action: add },
     tab === "saved" ? text("Save a paper in your feed to read it later, or start with papers from your library.", "在动态中收藏论文，方便以后阅读，也可以从文库中的论文开始。")
       : text("Like a paper in your feed to find it here again.", "在动态中喜欢的论文会出现在这里。"))
-    : !papers.length ? noMatch() : h("div", { className: "daItems" }, ...shown.map((paper) => render(paper, when(paper)))),
+    : !papers.length ? noMatch() : h("div", { className: "daItems" }, ...shown.map((paper) => render(paper, when(paper), listed.get(paper.id)?.day))),
     shown.length < papers.length && h("div", { className: "daEnd" }, more())];
   }
 
@@ -1435,6 +1447,7 @@ export default function DailyArxiv({ React, gamma, state, navigation, locale, ic
   const ui = React.useMemo(() => ({ ...toolkit({ React, icons, locale }), ...profiles(people || {}) }), [React, icons, locale, people]);
   const { h, text } = ui;
   const following = React.useMemo(() => follower(state.settings.authors), [state.settings.authors]);
+  const titles = React.useMemo(() => [...new Set([...state.settings.libraryTitles || [], ...view?.titles || []])], [state.settings.libraryTitles, view?.titles]);
   // A paper shows the photos of followed people alone, so to unfollow is enough to stop them.
   const cards = React.useMemo(() => ({ ...ui, ...profiles(Object.fromEntries(Object.entries(people || {}).filter(([name]) => following(name)))) }), [ui, people, following]);
   const [editing, edit] = React.useState(false);
@@ -1451,6 +1464,7 @@ export default function DailyArxiv({ React, gamma, state, navigation, locale, ic
   // Changes show at once, until the server has answered.
   const [changes, setChanges] = React.useState([]);
   const [kept, setKept] = React.useState(() => new Map());
+  const [dropped, setDropped] = React.useState([]);   // unfollowed since this tab was opened
   const root = React.useRef(null);
   const resume = React.useRef(null);   // gives what gets the focus after the library screen
   const tried = React.useRef(new Set());
@@ -1460,7 +1474,7 @@ export default function DailyArxiv({ React, gamma, state, navigation, locale, ic
   const checking = refreshing || state.running;
 
   // Choosing the same tab or day again starts at its top and repeats a read that failed.
-  const openTab = (name) => { setTab(name); setDepth(1); setKept(new Map()); reload(); };
+  const openTab = (name) => { setTab(name); setDepth(1); setKept(new Map()); setDropped([]); reload(); };
   const openDay = (day) => { select(day); openTab("feed"); };
   React.useEffect(() => {
     if (navigation?.target) {
@@ -1504,15 +1518,17 @@ export default function DailyArxiv({ React, gamma, state, navigation, locale, ic
         if (data.papers.length) ++filled;
       }
       const shelves = await Promise.all(entries.filter(({ key }) => key.startsWith(SHELF)).map(read));
-      const linked = await Promise.all(entries.filter(({ key }) => key === PEOPLE).map(read));
+      const [linked, titles] = await Promise.all([PEOPLE, TITLES].map((name) => entries.find(({ key }) => key === name)).map((entry) => entry && read(entry)));
+      const lists = tab === "followed" ? (await Promise.all(days.map(async (entry) => ({ day: entry.key, data: await read(entry) })))).filter(({ data }) => data) : null;
       if (!current) return;
       const papers = shelves.flatMap((shelf) => shelf?.dataVersion === 1 ? Object.values(shelf.papers) : []);
-      setView({ days: days.map(({ key }) => key), editions, papers, people: linked[0]?.dataVersion === 1 ? linked[0].people : undefined });
+      setView({ days: days.map(({ key }) => key), editions, papers, lists, people: linked?.dataVersion === 1 ? linked.people : undefined,
+        titles: titles?.dataVersion === 1 ? titles.titles : undefined });
       setNotice("");
     }
     load().catch((err) => { if (current) setNotice(err.message); });
     return () => { current = false; };
-  }, [gamma.storage, selected, depth, state.storageVersion, visible, locale, attempt]);
+  }, [gamma.storage, selected, depth, state.storageVersion, visible, locale, attempt, tab]);
 
   // One write at a time, in the order of the clicks.
   function queue(work) {
@@ -1551,6 +1567,7 @@ export default function DailyArxiv({ React, gamma, state, navigation, locale, ic
   async function follow(name, remove) {
     const running = state.running;
     setProblem("");
+    if (remove && tab === "followed") setDropped((names) => [...names, name]);
     try {
       await queue(() => gamma.backend.call("follow", { authors: [name], remove }));
       // New preferences stop a check that is on its way.
@@ -1637,10 +1654,13 @@ export default function DailyArxiv({ React, gamma, state, navigation, locale, ic
     try {
       await queue(async () => {
         if (config) {
-          const { settings, daily, zone, revision } = config;
+          const { settings, daily, zone, revision, titles } = config;
           const [hour, minute] = daily.split(":").map(Number);
           const schedules = daily ? { refresh: [minute, hour, "*", "*", "*"].join(" ") } : {};
+          await moveTitles(gamma, state.settings);
           await gamma.configure({ settings, zone, schedules }, { revision });
+          // Only now, as the settings can be refused.
+          if (titles) await gamma.backend.call("titles", { titles });
           saved = true;
           // An old filter would hide what the new preferences bring in.
           setQuery("");
@@ -1678,18 +1698,18 @@ export default function DailyArxiv({ React, gamma, state, navigation, locale, ic
   let body;
   if (view && (editing || (first && !state.running))) {
     // The form stays when the first check fails, now with the saved preferences.
-    body = h(Preferences, { key: attempt, ui, state: { ...state, daily }, checking, first, save: refresh, allowAi, collect: () => queue(() => collectData(gamma)), restore,
+    body = h(Preferences, { key: attempt, ui, state: { ...state, daily }, titles, checking, first, save: refresh, allowAi, collect: () => queue(() => collectData(gamma)), restore,
       addPapers, link: (name, profile) => call("link", { people: { [profile ? name : ui.linkedAs(name)]: profile } }), find: (name) => call("profiles", { name, language: locale }),
       onReload: () => setProblem(""), onDone: () => { edit(false); reload(); }, onCancel: first ? null : () => edit(false) });
   } else if (!first) {
-    body = h(Papers, { ui: cards, view: { ...view, daily, zone: state.zone }, depth, place, attempt, visible: visible && !adding, checking, library, kept, tab, setTab: openTab, addPapers, layout, setLayout: chooseLayout,
+    body = h(Papers, { ui: cards, view: { ...view, daily, zone: state.zone }, depth, place, attempt, visible: visible && !adding, checking, library, kept, dropped, anyone: state.settings.authors.length > 0, failed: !!notice, tab, setTab: openTab, addPapers, layout, setLayout: chooseLayout,
       query, setQuery, mark, run: (day, stay) => refresh(null, day, stay), edit: () => edit(true), selectDay: openDay, older: () => setDepth(depth + 1),
       quote: gamma.chat.quote, importPdf: gamma.workspace.importPdf, saveOnAdd: state.settings.saveOnAdd, figures: state.settings.figures || "first", following, follow, choose,
       summarize: ai && summarize, summarizeDay: state.settings.summaries && summarizeDay });
   }
   return h("section", { ref: root, className: "dailyArxiv", "data-layout": layout, "aria-busy": checking },
     (problem || notice) && h("div", { className: "daNote", role: "alert" }, problem || notice,
-      !view && h("button", { type: "button", className: "uiBtn sm", onClick: () => { setNotice(""); reload(); } }, text("Try again", "重试"))),
+      (!view || notice && tab === "followed" && !view.lists) && h("button", { type: "button", className: "uiBtn sm", onClick: () => { setNotice(""); reload(); } }, text("Try again", "重试"))),
     (checking || (!view && !notice)) && h("div", { className: "daWorking", role: "status" }, h(icons.Refresh, { size: 14 }),
       !checking ? text("Loading your papers…", "正在加载论文…") : writing ? text("Writing summaries…", "正在生成摘要…") : text("Checking arXiv…", "正在检查 arXiv…")),
     adding && view && h(Library, { ui, gamma, library, tried: tried.current, call, close: () => setAdding(false), done: (count) => {

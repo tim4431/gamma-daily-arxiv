@@ -12,7 +12,7 @@ No arXiv account, API key or AI service is needed. If you use an AI model in
 Gamma, it can also [sum up papers and choose their figure](#figures-and-ai-summaries),
 and you can [ask about them in the chat](#ask-in-the-chat).
 
-Version 0.6 needs a Gamma newer than 0.5.5. On an older one, Gamma offers the
+Version 0.7 needs a Gamma newer than 0.5.5. On an older one, Gamma offers the
 latest version that works there.
 
 ## Install
@@ -43,7 +43,7 @@ Everyone else on that server presses **Enable and open** for themselves.
    **More**.
 2. Enter what you want to follow. Press Enter or a comma after each entry.
    - **arXiv categories**: where to look, such as `quant-ph, cs.LG`. Replace
-     the ones already there. You can enter up to ten.
+     the ones already there.
    - **Keywords**: words or phrases in the title or abstract, such as
      `optical tweezers, Rydberg atoms`. One match is enough. With
      personalization on, `optical tweezers` also finds “optical-tweezer”.
@@ -52,6 +52,9 @@ Everyone else on that server presses **Enable and open** for themselves.
    - **Muted phrases**: such as `review, survey`. Papers with these phrases
      stay hidden, whoever wrote them.
 3. Press **Find papers**.
+
+Each list can be as long as you like. They share 32 KiB in Gamma, which is room for
+more than a thousand names.
 
 **To move a list in or out**, paste names separated by commas, semicolons or
 lines into a field, and each becomes its own entry. **Copy** puts the whole list on
@@ -74,9 +77,9 @@ they were.
   counts more than one that appears throughout the feed.
 - When papers score similarly, the feed favors tracked topics you haven't
   seen yet and spaces out papers with nearly identical titles.
-- Up to five of the 25 picks per check can be close matches outside your
-  author and keyword filters. All picks come from your chosen categories
-  and respect muted phrases.
+- Each check keeps every paper by an author you follow and the best 25 others. Up to
+  five of these can be close matches outside your author and keyword filters. All
+  come from your chosen categories and respect muted phrases.
 - Look below the abstract for the reason, such as “Similar to a paper you
   saved · optical tweezers”. In list view, expand the row to see it. For
   long abstracts, the feed can preview the passage around your keyword.
@@ -107,7 +110,8 @@ Put them on your **Saved** list, and the feed learns from them at the next check
 even before your first like.
 
 1. Press **Add from library…** in the **Saved** tab or under **Preferences**.
-2. Choose papers, up to 200 at a time. You can filter by title, author or folder.
+2. Choose papers, or **Select all**. You can filter by title, author or folder. arXiv
+   answers ten papers without a number every few seconds, so a large library takes a while.
 3. Press **Find on arXiv**. Each paper of your library is shown beside the one
    Daily arXiv found.
 4. Check the pairs, then press **Save**.
@@ -129,8 +133,7 @@ folder with **Export → Bibliography → CSL JSON** and choose that file instea
 
 **To use only the titles**, without saving papers or asking arXiv, choose such a file with
 **Preferences → Import titles only…**, then press **Save and refresh**. Daily arXiv
-keeps up to 100 titles of at most 400 characters, 16 KiB in all, in your
-preferences. **Replace library titles…** and **Remove titles** change that list.
+keeps them in your account. **Replace library titles…** and **Remove titles** change that list.
 
 ## Follow people
 
@@ -138,6 +141,10 @@ Press **Follow** next to a name. The small circles on a paper show all its
 authors, each with their own button. From the next check on, their papers come
 first, also without a keyword. **Following** stops it again. All names are listed
 under **Preferences → Followed authors**, where you can also type one.
+
+The **Followed** tab puts the papers of these people together, from all your daily lists.
+Press a name there to see one person's. A list from before you followed someone has only
+those of their papers that it picked at the time.
 
 **For the head of a group**, follow the professor. Daily arXiv looks at every
 author of a paper, not only the first, so a paper by a student counts. The list of
@@ -175,6 +182,7 @@ In both views:
 
 | To do this | Do this |
 |---|---|
+| See only papers by authors you follow | Open the **Followed** tab |
 | See only one author or topic | Press the name or topic, beside the feed or above the papers. Press it again to see everything |
 | Search titles, authors and abstracts | Type in **Filter papers** |
 | See another day | Press the date and choose one, or use the arrows beside it. If that day wasn't looked up yet, press **Find papers** |
@@ -221,7 +229,7 @@ Daily arXiv in **Settings → Extensions → Daily arXiv → Options → Permiss
 Model**. It counts towards your own bill or subscription. Gamma asks you before Daily
 arXiv may use it. In the same place you can change your answer and see today's number of
 requests. Ranking and the other features use no AI model. One request sums up five
-papers, so a full list of 25 takes five. Gamma allows an extension 200 requests a day.
+papers, so a list of 25 takes five. Gamma allows an extension 200 requests a day.
 
 Once you allowed AI, there is also a **Summarize** button below each abstract that has
 no summary yet. It reads the text of the paper too, not only its abstract, and works
@@ -344,11 +352,10 @@ that was on an earlier list isn't shown again.
 
 **How are recommendations chosen?** Daily arXiv reads new submissions and
 cross-listings from the [arXiv news feed](https://info.arxiv.org/help/rss.html).
-It compares each paper with your 200 most recently liked or saved papers,
-up to 50 earlier papers by authors you currently follow, and any library
-titles you imported. A like counts a little more than a save. Using both
-gives one paper a small extra boost. Earlier work by followed authors and
-imported titles are weaker signals.
+It compares each paper with all papers you liked or saved, the papers by authors
+you currently follow on your earlier lists, and any library titles you imported.
+A like counts a little more than a save. Using both gives one paper a small extra
+boost. Earlier work by followed authors and imported titles are weaker signals.
 
 The closest paper matters most. Another close match can add a small bonus.
 Distinctive words, phrases in titles and shared authors help. A shared name
@@ -388,6 +395,8 @@ An admin opens **Extensions…** and selects **Daily arXiv**.
   0.3.0 have no feed, likes, saves or export. Your likes and saves are kept
   and return with 0.3.0. Versions before 0.5.0 have no figures, summaries or
   earlier days, and saving their preferences resets the settings under **Cards**.
+  Versions before 0.7.0 stop with a message when a list has more than 50 entries, or
+  more than ten categories, and need the library titles imported again.
 
 ## Install by hand
 
@@ -442,8 +451,15 @@ SQLite database for each account, so there is no second database to back up. Its
 | `2026-12-24` | The list of a day, with the summaries and the figures the AI chose |
 | `library/2612` | The liked and saved papers with a number from that month, and when they were marked |
 | `people` | The Google Scholar profile of each linked author |
+| `titles` | The titles imported from the library |
 
 Preferences are the extension's settings, a small JSON object.
+
+Nothing here limits how much a reader enters. What is left comes from outside. Gamma takes 32 KiB of
+settings, 1 MiB for each key and 32 MiB in all. So one list holds some 300 papers, and very
+long lists expire before the 60 days are over, first to go when likes and saves need the room
+(`_fitting` and `_expired` in `server.py`). The chat gets 20,000 characters per answer and reads on with `skip`.
+arXiv puts 2000 entries into a feed, so categories that fill one are read in parts.
 
 ```sh
 python3 -m unittest   # ranking, days, people, notifications, marks, library papers and AI requests

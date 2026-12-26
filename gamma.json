@@ -2,7 +2,7 @@
   "id": "daily-arxiv",
   "name": "Daily arXiv",
   "description": "Follow authors and topics across arXiv in a daily feed with figures. Like, save and search papers, and ask the AI chat to do it for you.",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "apiVersion": "^2.1.0",
   "icon": "book",
   "permissions": {
@@ -20,13 +20,14 @@
     {
       "id": "papers", "title": "Read your lists",
       "chat": {
-        "description": "Read the papers picked for a day, or the saved or liked ones, with their ids, authors, a summary and the reason they were picked.",
+        "description": "Read the papers picked for a day, those by followed authors on any day, or the saved or liked ones, with their ids, authors, a summary and the reason they were picked.",
         "changes": false,
         "arguments": {
-          "list": { "type": "string", "choices": ["day", "saved", "liked"], "description": "Which list, day by default" },
-          "date": { "type": "string", "description": "The day as YYYY-MM-DD, the newest by default" },
+          "list": { "type": "string", "choices": ["day", "followed", "saved", "liked"], "description": "Which list, day by default" },
+          "date": { "type": "string", "description": "The day as YYYY-MM-DD, the newest by default. Without it, followed covers all days" },
           "search": { "type": "string", "description": "Only papers with all of these words in their title, abstract or authors" },
-          "limit": { "type": "integer", "description": "How many papers, 20 by default, at most 50" }
+          "limit": { "type": "integer", "description": "How many papers, 20 by default. About 25 fit in one answer" },
+          "skip": { "type": "integer", "description": "How many of the found papers to leave out, to read on after an earlier answer" }
         }
       }
     },
@@ -67,6 +68,7 @@
     { "id": "restore", "title": "Load an export" },
     { "id": "pair", "title": "Find library papers on arXiv" },
     { "id": "save", "title": "Save several papers" },
+    { "id": "titles", "title": "Keep library titles" },
     { "id": "link", "title": "Link a Google Scholar profile" },
     { "id": "profiles", "title": "Look up Google Scholar profiles" }
   ]

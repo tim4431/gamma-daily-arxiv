@@ -335,6 +335,23 @@
 }
 @container (max-width: 479px) {
   .dailyArxiv .daRow:not(.open) .daCategory, .dailyArxiv .daPile .more { display: none; }
+  /* All four tabs fit, without their counts. */
+  .dailyArxiv .daTabs .daCount { display: none; }
+  .dailyArxiv .daTabs { margin-inline-start: calc(var(--edge) - var(--space-3)); }
+  .dailyArxiv .daTabs button { padding-inline: var(--space-3); }
+  .dailyArxiv .daTabs button[aria-current]::after { inset-inline: var(--space-3); }
+}
+@container (max-width: 374px) {
+  .dailyArxiv .daTabs { margin-inline-start: calc(var(--edge) - var(--space-2)); }
+  .dailyArxiv .daTabs button { padding-inline: var(--space-2); }
+  .dailyArxiv .daTabs button[aria-current]::after { inset-inline: var(--space-2); }
+}
+@container (max-width: 339px) {
+  /* One place for both layouts. It shows the one to change to. */
+  .dailyArxiv .daTools { gap: 0; }
+  .dailyArxiv .daSwitcher { display: grid; margin: 0; }
+  .dailyArxiv .daSwitcher button { grid-area: 1 / 1; }
+  .dailyArxiv .daSwitcher button[aria-pressed="true"] { opacity: 0; pointer-events: none; }
 }
 @container (min-width: 480px) {
   .dailyArxiv .daPost .daActions { margin-inline-start: 0; }
