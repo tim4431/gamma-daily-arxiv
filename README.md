@@ -1,12 +1,12 @@
 # Daily arXiv for Gamma
 
-New arXiv papers from the people and topics you follow, plus recommendations
-based on your likes and saves, inside [Gamma](https://github.com/tim4431/gamma).
-Scroll the feed with a figure from each paper, or scan it line by line. Like and
-save papers, follow their authors, look up any earlier day, and let a daily check
-tell you when something new is out.
+New arXiv papers inside [Gamma](https://github.com/tim4431/gamma), in two ways. The
+**Feed** recommends papers by what you follow, like and save. **Followed** has every
+paper by the people and on the keywords you follow. Each paper starts with the head of
+its group and says what it was selected for. Like and save papers, look up any earlier
+day, and let a daily check tell you when something new is out.
 
-![The feed: a post by a followed author with an AI summary, a figure, and Like and Save buttons. The followed people and topics are listed beside it](docs/feed.webp)
+![The feed: a post by a followed author with what it was selected for, an AI summary, a figure, and Like and Save buttons. The followed people and topics are listed beside it](docs/feed.webp)
 
 No arXiv account, API key or AI service is needed. If you use an AI model in
 Gamma, it can also [sum up papers and choose their figure](#figures-and-ai-summaries),
@@ -48,13 +48,13 @@ Everyone else on that server presses **Enable and open** for themselves.
      `optical tweezers, Rydberg atoms`. One match is enough. With
      personalization on, `optical tweezers` also finds “optical-tweezer”.
    - **Followed authors**: such as `Ada Lovelace, A. Einstein`. Their papers
-     come first, also without a keyword.
+     count also without a keyword.
    - **Muted phrases**: such as `review, survey`. Papers with these phrases
      stay hidden, whoever wrote them.
 3. Press **Find papers**.
 
-Each list can be as long as you like. They share 32 KiB in Gamma, which is room for
-more than a thousand names.
+Each list can be as long as you like. Gamma 0.5.7 and older keep 32 KiB of preferences,
+which is room for more than a thousand names. Newer versions have no such limit.
 
 **To move a list in or out**, paste names separated by commas, semicolons or
 lines into a field, and each becomes its own entry. **Copy** puts the whole list on
@@ -65,26 +65,46 @@ Leave keywords and authors empty to start with the newest 25 papers in your
 categories. As you like or save papers, related work moves up. You can change
 this under **Preferences**, the sliders button at the top right.
 
-## Personalize your feed
+## The feed and what you follow
 
-**Personalized recommendations** is on by default. Each refresh, including
+| Tab | What is in it |
+|---|---|
+| **Feed** | The papers of one day that suit you best. It starts with 25, and **Show 25 more from this day** goes on |
+| **Followed** | Every paper by the people and on the keywords you follow, from all your daily lists. **People** and **Keywords** show one kind |
+| **Saved**, **Liked** | What you put there. It stays until you take it off |
+
+Each paper says why it is there, below its authors:
+
+- **Selected for: Ada Lovelace #optical tweezers** names the people and keywords you
+  follow. Press one to see only its papers.
+- **Similar to a paper you saved · optical tweezers** is a recommendation.
+- **New in quant-ph** is a new paper of your categories that fills up the feed.
+
+The line below the date counts them, such as *25 of 124 new papers · 13 from what you
+follow*. Press the second number to see all of those.
+
+**When you follow someone or something new**, your earlier lists don't have all of their
+papers yet. The Followed tab then offers **Check them again**. This asks arXiv for each day
+once more, which takes a few seconds per day.
+
+### How the feed is chosen
+
+**Personalized recommendations** is on by default. Each check, including
 the daily reminder, uses your current likes, saves and follows. Removing a
-like or save takes effect on the next refresh. Older daily lists stay as
-they were.
+like or save takes effect on the next check. **Check again** below the date
+does it at once.
 
-- Followed authors come first. A keyword in the title or repeated in the
+- At most half of the feed comes from what you follow, unless there is too little else. The
+  rest is in the Followed tab.
+- A followed author counts more than a keyword. A keyword in the title or repeated in the
   abstract carries more weight than a passing mention. A distinctive phrase
   counts more than one that appears throughout the feed.
 - When papers score similarly, the feed favors tracked topics you haven't
   seen yet and spaces out papers with nearly identical titles.
-- Each check keeps every paper by an author you follow and the best 25 others. Up to
-  five of these can be close matches outside your author and keyword filters. All
-  come from your chosen categories and respect muted phrases.
-- Look below the abstract for the reason, such as “Similar to a paper you
-  saved · optical tweezers”. In list view, expand the row to see it. For
-  long abstracts, the feed can preview the passage around your keyword.
+- All papers come from your chosen categories and respect muted phrases.
+- For long abstracts, the feed can preview the passage around your keyword.
   Press **more** for the complete abstract from the beginning.
-- To get only your explicit matches, turn off **Personalized recommendations**
+- To get only papers from what you follow, turn off **Personalized recommendations**
   and press **Save and refresh**. This restores literal phrase matching
   and the original order. With no keywords or authors this gives you the
   newest papers first. Your likes and saves stay in place.
@@ -138,33 +158,63 @@ keeps them in your account. **Replace library titles…** and **Remove titles** 
 ## Follow people
 
 Press **Follow** next to a name. The small circles on a paper show all its
-authors, each with their own button. From the next check on, their papers come
-first, also without a keyword. **Following** stops it again. All names are listed
+authors, each with their own button. **Following** stops it again. All names are listed
 under **Preferences → Followed authors**, where you can also type one.
 
-The **Followed** tab puts the papers of these people together, from all your daily lists.
-Press a name there to see one person's. A list from before you followed someone has only
-those of their papers that it picked at the time.
+### The head of the group
 
-**For the head of a group**, follow the professor. Daily arXiv looks at every
-author of a paper, not only the first, so a paper by a student counts. The list of
-authors marks the last author, who often leads the group. An envelope marks the
-corresponding author where the paper's page on arXiv names one. About one paper in
-three does. Also without following anyone, a like helps: a new paper with the same
-last author as one you liked moves up more than one that shares another author.
+A paper starts with the author you most likely know, not with the first one:
 
-**To add a photo and a link to Google Scholar**, press a name under **Preferences →
-Followed authors**. Paste the address of the person's profile, or press **Suggest
-profiles** and choose one. This is saved at once. In the feed view,
-the photo then stands beside the person's papers, and the name opens the profile. Follow the
-full first name for this, as `A. Lovelace` could be someone else.
+1. someone you follow,
+2. or else the corresponding author, marked with an envelope, unless that is only the first author,
+3. or else the last author, marked as such. In most fields this is the head of the group.
 
-Suggestions come from Wikidata, which doesn't know everyone. Check them, as several people
-can share a name. They need a Gamma newer than 0.5.6. Pasting a link works on 0.5.6 too.
+arXiv doesn't say who the corresponding author is. Daily arXiv reads the paper's page there
+and takes the authors it calls corresponding. If it calls nobody so, but only a few of the
+authors give an email address, those count. This uses no AI.
+
+**To follow a group**, follow the professor. Daily arXiv looks at every
+author of a paper, so a paper by a student counts too. Also without following anyone, a
+like helps: a new paper with the same last author as one you liked moves up more than one
+that shares another author.
+
+### Match names to people
+
+A name is only what stands on a paper. The same person may sign as *Chris* and as
+*Christopher*, and two people can share one name. So let Daily arXiv find out who the people
+you follow are:
+
+1. Press **Match people…** in the **Followed** tab or under **Preferences**.
+2. Press **Match**. It looks up five names about every half minute. Press **Done** to
+   read on meanwhile, and leave the tab open.
+3. Look at the names under **To check** and **Not found**.
+
+![The people you follow, each with what was found: matched by their papers on ORCID, two suggestions to choose from, or nothing yet](docs/people.webp)
+
+| Label | What it means | What to do |
+|---|---|---|
+| **Same papers on ORCID** | The papers with this name are on this person's [ORCID](https://orcid.org/) record | Nothing. **Change** it if it is wrong |
+| **Is it one of these?** | Several people have the name, the papers don't tell enough, or most papers are signed in a similar way | Press **It's them**, or **None of these** |
+| **No profile found for the author of these papers** | There are papers, but no public record that claims them | **Enter it** if you know the profile, or leave it |
+| **No paper on arXiv is signed like this** | The name may be misspelled | Check the spelling |
+
+**Enter it** takes the link to an ORCID or Google Scholar profile, or another name the
+person signs with. What you say here stays, unless you press **Look again** for that name.
+
+For a matched person, papers under their other names count too. The photo and the
+link to Google Scholar appear if there is such a profile. A name in the preferences has a
+**?** as long as it needs a look. Press a name there to see or change who it is.
+
+The place in brackets helps: with `Sergio Boixo (Google)`, someone at Google is chosen
+among people of that name. Initials such as `NIST` work too. arXiv itself knows only the name.
+
+Google Scholar allows no search by programs. Its profiles come from Wikidata, which knows
+many researchers but not all, or from you. Gamma 0.5.6 gets no answer from Wikidata, so paste
+these links yourself there.
 
 Names are compared with care: `Jian-Wei Pan` also finds Jianwei Pan, and
-`Eric Ma` also finds Eric Y. Ma. Two people with the same name can't be told
-apart.
+`Eric Ma` also finds Eric Y. Ma. When two people sign with exactly the same name, arXiv
+doesn't tell their papers apart, so you see both.
 
 ## Read your papers
 
@@ -182,11 +232,11 @@ In both views:
 
 | To do this | Do this |
 |---|---|
-| See only papers by authors you follow | Open the **Followed** tab |
+| See everything from what you follow | Open the **Followed** tab |
 | See only one author or topic | Press the name or topic, beside the feed or above the papers. Press it again to see everything |
 | Search titles, authors and abstracts | Type in **Filter papers** |
 | See another day | Press the date and choose one, or use the arrows beside it. If that day wasn't looked up yet, press **Find papers** |
-| Look for new papers now | Press **Refresh** |
+| Look for new papers now | Press **Refresh**, or **Check again** below the date of a day |
 | Open the paper on arXiv | Press its title |
 
 It works on phones and follows Gamma's theme and language (English and
@@ -205,8 +255,9 @@ Chinese).
 
 To do both at once, turn on **Preferences → Save papers I add to the library**.
 
-Gamma keeps your last 60 daily lists. Liked and saved papers stay until you
-press the button again. Both are private to your account and the same on
+Liked and saved papers never expire. They stay until you press the button again, however
+many there are. Of the daily lists, Gamma keeps the last 60, as arXiv still has the older ones:
+choose the day to get it back. All of this is private to your account and the same on
 all your devices. If your workspace is shared, a paper you add to the
 library is visible to its members.
 
@@ -229,7 +280,8 @@ Daily arXiv in **Settings → Extensions → Daily arXiv → Options → Permiss
 Model**. It counts towards your own bill or subscription. Gamma asks you before Daily
 arXiv may use it. In the same place you can change your answer and see today's number of
 requests. Ranking and the other features use no AI model. One request sums up five
-papers, so a list of 25 takes five. Gamma allows an extension 200 requests a day.
+papers, so a list of 25 takes five. Only the papers in the feed get one. Gamma allows an
+extension 200 requests a day.
 
 Once you allowed AI, there is also a **Summarize** button below each abstract that has
 no summary yet. It reads the text of the paper too, not only its abstract, and works
@@ -263,20 +315,24 @@ attached for your next messages until you remove it.
 Under **Preferences**, turn on **Daily Inbox reminder**, choose a time and
 time zone, such as `America/Los_Angeles`, and press **Save and refresh**.
 Gamma then checks arXiv every day, also when no browser is open. You get one
-Inbox message if there are new papers and none if there aren't. The Gamma
-server has to be running for this.
+Inbox message if there are new papers from what you follow, and none if there aren't. If you
+follow nothing yet, any new paper counts. The Gamma server has to be running for this.
+
+arXiv's new list comes out at midnight in New York, Monday to Friday. That is 13:00 in
+Shanghai in winter and 12:00 in summer. A check before that time gets the list of the day
+before. The preferences say when it is on your clock.
 
 ## Save your settings to a file, and load them
 
 Everything is under **Preferences → Your data**.
 
 - **Export my data** downloads one small JSON file with your preferences, the
-  papers you liked or saved and the profiles you linked. **Copy instead** puts the same text on the
+  papers you liked or saved and who the people you follow are. **Copy instead** puts the same text on the
   clipboard, for a phone app that doesn't offer downloads.
 - **Load a file…** reads such a file, here or on another Gamma. First you see what
   is in it. **Load everything** replaces your preferences, adds the papers to
   yours and gets today's list. **Only preferences** leaves your papers alone. Both add
-  the linked profiles.
+  who the people are.
 
 Loading never removes a paper.
 
@@ -294,7 +350,7 @@ The file holds only what you chose:
     "personalized": true, "figures": "first", "summaries": false, "saveOnAdd": false,
     "zone": "UTC", "schedules": { "refresh": "0 8 * * *" }
   },
-  "profiles": { "Ada Lovelace": "AbCdEfGhIjKl" },
+  "people": { "Ada Lovelace": { "scholar": "AbCdEfGhIjKl", "orcid": "0000-0002-1825-0097", "names": ["Augusta Ada King"] } },
   "papers": [
     { "id": "2612.01234", "title": "…", "liked": "2026-12-24T07:30:00+00:00" },
     { "id": "2612.04321", "title": "…", "saved": "2026-12-24T07:31:00+00:00" }
@@ -302,9 +358,9 @@ The file holds only what you chose:
 }
 ```
 
-`topics` are your keywords, `exclude` your muted phrases. `profiles` has the id in the
-address of each Google Scholar profile, and is missing if you linked none. `liked` and `saved` say when you
-pressed the button. The title is only there so that you can read the file.
+`topics` are your keywords, `exclude` your muted phrases. `people` has the ids in the
+addresses of the Google Scholar and ORCID profiles and the other names someone signs with, for
+those who are matched. `liked` and `saved` say when you pressed the button. The title is only there so that you can read the file.
 
 | Not in the file | How you get it back |
 |---|---|
@@ -315,7 +371,7 @@ pressed the button. The title is only there so that you can read the file.
 | Library titles | [Import them](#use-papers-already-in-your-library) on the other Gamma |
 | Your permission to use the AI | Gamma asks you again |
 
-Files from version 0.3 and 0.4 load too. Their daily lists are left out.
+Files from every version since 0.3 load too. The daily lists in those of 0.3 and 0.4 are left out.
 
 ## Privacy
 
@@ -325,13 +381,18 @@ Files from version 0.3 and 0.4 load too. Their daily lists are left out.
 - **Find on arXiv** sends arXiv the numbers of the library papers you chose. For a paper
   without one, or with one arXiv doesn't know, it sends its DOI and words and names from
   its title and authors.
-- **Suggest profiles** sends that author's name to Wikidata. Once you link a profile, your
-  browser loads its photo from Google, which then sees your network address and whose
-  photo it is. Remove the link or unfollow the person to stop this.
+- **Match people**, **Look up** and a pasted profile send the names of the authors you follow,
+  with your categories, to arXiv, and the names and numbers of papers found there to ORCID and
+  Wikidata. Nobody gets your account or your likes. Without pressing one of these, no name
+  leaves your server.
+- Once someone has a Google Scholar profile, your browser loads its photo from Google, which then
+  sees your network address and whose photo it is. Remove the link or unfollow the person to
+  stop this.
 - Your browser loads the figures from arXiv when a paper comes on the screen. arXiv
   then sees your network address and which paper it is, as if you had opened the
   paper there. **Figure: None** stops this. Your browser also reads the paper's page
-  there when you open its list of authors or press **Summarize**.
+  there to tell the corresponding author, when a paper comes on the screen, you open its list
+  of authors or press **Summarize**.
 - If you turn on an AI setting or press **Summarize**, your AI provider gets the
   titles, abstracts and captions, and for a single summary also text of the paper. It
   doesn't get your likes, saves or the people you follow. In the chat, it gets the
@@ -346,9 +407,15 @@ Files from version 0.3 and 0.4 load too. Their daily lists are left out.
 
 ## Questions
 
-**Why do I see few papers, or none?** arXiv publishes nothing on some days,
-such as weekends. Otherwise try broader keywords or more categories. A paper
-that was on an earlier list isn't shown again.
+**Why do I see few papers, or none?** The feed says which it is:
+
+| It says | Reason | What helps |
+|---|---|---|
+| arXiv has nothing new for this day | arXiv publishes nothing on weekends and holidays. On a Saturday or Sunday, Daily arXiv shows Friday's list | Wait for the time at the end of the feed, or press **Check again** later |
+| None of the new papers matched | **Personalized recommendations** is off, and none has your authors or keywords | Turn it on, or add keywords |
+
+A paper that was on an earlier list isn't shown again. A list from before version 0.7 has
+only what it kept at the time. Press **Check again** below its date.
 
 **How are recommendations chosen?** Daily arXiv reads new submissions and
 cross-listings from the [arXiv news feed](https://info.arxiv.org/help/rss.html).
@@ -363,8 +430,8 @@ or word alone can affect the order. Discoveries need more evidence, such
 as a second distinctive word or a [keyword connection](#how-tracked-keywords-find-related-papers).
 Tracked keywords work even before your first like.
 
-**Why is there a paper by someone I don't follow?** Look for a keyword or
-recommendation below the abstract. Also, an initial matches every
+**Why is there a paper by someone I don't follow?** Look at **Selected for** or the
+recommendation below the authors. Also, an initial matches every
 first name that starts with it: `A. Einstein` also finds Anna Einstein.
 Enter the first and last name to narrow it down.
 
@@ -396,7 +463,8 @@ An admin opens **Extensions…** and selects **Daily arXiv**.
   and return with 0.3.0. Versions before 0.5.0 have no figures, summaries or
   earlier days, and saving their preferences resets the settings under **Cards**.
   Versions before 0.7.0 stop with a message when a list has more than 50 entries, or
-  more than ten categories, and need the library titles imported again.
+  more than ten categories, and need the library titles imported again. They keep
+  the photos and profile links, but don't count the other names someone signs with.
 
 ## Install by hand
 

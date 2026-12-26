@@ -1,7 +1,7 @@
 {
   "id": "daily-arxiv",
   "name": "Daily arXiv",
-  "description": "Follow authors and topics across arXiv in a daily feed with figures. Like, save and search papers, and ask the AI chat to do it for you.",
+  "description": "Follow authors and topics on arXiv, in a daily feed that recommends papers and shows their figures. Like, save and search papers, and ask the AI chat to do it for you.",
   "version": "0.7.0",
   "apiVersion": "^2.1.0",
   "icon": "book",
@@ -13,14 +13,18 @@
     {
       "id": "refresh", "title": "Find papers", "background": true, "schedule": true,
       "chat": {
-        "description": "Get the newest arXiv list, or the one of an earlier weekday, and pick the papers that fit the user's authors, keywords, likes and saves. Read the result with the action papers.",
-        "arguments": { "date": { "type": "string", "description": "An earlier day as YYYY-MM-DD. Leave it out for the newest list." } }
+        "description": "Get the newest arXiv list, or the one of an earlier weekday, and rank its papers by the user's authors, keywords, likes and saves. Read the result with the action papers.",
+        "arguments": {
+          "date": { "type": "string", "description": "An earlier day as YYYY-MM-DD. Leave it out for the newest list." },
+          "more": { "type": "boolean", "description": "true for 25 more recommended papers of that day" },
+          "again": { "type": "boolean", "description": "true to go through all kept lists again after the user followed someone or something new. This can take minutes." }
+        }
       }
     },
     {
       "id": "papers", "title": "Read your lists",
       "chat": {
-        "description": "Read the papers picked for a day, those by followed authors on any day, or the saved or liked ones, with their ids, authors, a summary and the reason they were picked.",
+        "description": "Read the papers of a day, all papers by followed authors or on followed keywords from any day, or the saved or liked ones, with their ids, authors, a summary and why they were selected.",
         "changes": false,
         "arguments": {
           "list": { "type": "string", "choices": ["day", "followed", "saved", "liked"], "description": "Which list, day by default" },
@@ -45,7 +49,7 @@
     {
       "id": "follow", "title": "Follow authors or keywords",
       "chat": {
-        "description": "Follow authors, such as the head of a group, or keywords. Their papers come first in the next list. Answers with everything followed now.",
+        "description": "Follow authors, such as the head of a group, or keywords. Every new paper by or on them then counts as followed and leads the feed. Answers with everything followed now.",
         "arguments": {
           "authors": { "type": "strings", "description": "Full names" },
           "topics": { "type": "strings", "description": "Keywords or short phrases" },
@@ -56,7 +60,7 @@
     {
       "id": "summaries", "title": "Write missing summaries", "background": true,
       "chat": {
-        "description": "Write a short AI summary for each paper of a day that has none, and keep it with the paper.",
+        "description": "Write a short AI summary for each paper in the feed of a day that has none, and keep it with the paper.",
         "arguments": {
           "date": { "type": "string", "description": "The day as YYYY-MM-DD, the newest by default" },
           "language": { "type": "string", "description": "A language code such as en or zh. Leave it out for the usual one." }
@@ -69,7 +73,7 @@
     { "id": "pair", "title": "Find library papers on arXiv" },
     { "id": "save", "title": "Save several papers" },
     { "id": "titles", "title": "Keep library titles" },
-    { "id": "link", "title": "Link a Google Scholar profile" },
-    { "id": "profiles", "title": "Look up Google Scholar profiles" }
+    { "id": "link", "title": "Keep who an author is" },
+    { "id": "identify", "title": "Find out who authors are" }
   ]
 }

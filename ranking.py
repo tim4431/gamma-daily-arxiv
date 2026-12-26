@@ -9,8 +9,9 @@ from itertools import islice
 from math import log, sqrt
 from typing import NamedTuple
 
-LIMIT = 25         # picks beside the papers by followed authors, which all stay
-DISCOVERIES = 5    # of these, outside the reader's filters
+LIMIT = 25         # papers the feed of a day starts with
+OUTSIDE = 5        # every fifth of them comes from outside what the reader follows
+FOLLOWING = 0.5    # what a followed author adds to the rank in the feed
 AUTHOR_BOOST = 0.15
 CLOSE = 0.12       # the least similarity of a discovery
 BYLINE = 20
@@ -27,13 +28,15 @@ _LETTERS = {"ss": "ß", "ae": "æ", "AE": "Æ", "oe": "œ", "OE": "Œ", "aa": "�
             "o": "ø", "O": "Ø", "l": "ł", "L": "Ł", "i": "i", "j": "j"}
 
 
-def _name(value):
-    # arXiv sometimes supplies TeX, e.g. Tom\'as, M{\"u}ller, Toma\v{z} or So{\l}tan.
+def _bare(value):
+    """A name without its TeX, as in Tom\\'as, M{\\"u}ller, Toma\\v{z} or So{\\l}tan, and without the affiliation of Ada Li (Some Lab)."""
     value = re.sub(r"\\(ss|ae|AE|oe|OE|aa|AA|[oOlLij])(?![A-Za-z])\s*", lambda sign: _LETTERS[sign[1]], value)
     value = re.sub(r"""\\(?:['"^`~=.]|[vucHkr](?![A-Za-z]))\s*""", "", value)
-    # A pasted list can name the affiliation too, as in Ada Li (Some Lab).
-    value = re.sub(r"\([^()]*\)", " ", value.replace("{", "").replace("}", ""))
-    return tuple(re.findall(r"[^\W_]+", _fold(value)))
+    return re.sub(r"\([^()]*\)", " ", value.replace("{", "").replace("}", ""))
+
+
+def _name(value):
+    return tuple(re.findall(r"[^\W_]+", _fold(_bare(value))))
 
 
 def _matches(wanted, person):
@@ -55,14 +58,24 @@ def follows(followed, name):
     return _matches(_name(followed), _name(name))
 
 
-class Follows:
-    """The followed authors by surname, as a long list meets every name of every paper."""
+def distinct(names):
+    """Each author once, whether typed as Vladan Vuletić or Vladan Vuletic."""
+    kept = {}
+    for name in names:
+        *given, surname = _name(name) or ("", name)
+        kept.setdefault(("".join(given), surname), name)
+    return list(kept.values())
 
-    def __init__(self, authors=()):
+
+class Follows:
+    """The followed authors by surname, as a long list meets every name of every
+    paper. ``others`` holds more names that some of them sign with."""
+
+    def __init__(self, authors=(), others=None):
         self.authors = authors
         self.surnames = defaultdict(list)
         for place, author in enumerate(authors):
-            if name := _name(author):
+            for name in filter(None, map(_name, [author, *(others or {}).get(author, ())])):
                 self.surnames[name[-1]].append((place, name))
 
     def _places(self, name):
@@ -169,7 +182,7 @@ def history_examples(marks, settings, past):
     ids = {paper["id"] for paper, _, _ in examples}
     # Check today's follows against the original byline. Old follow
     # badges can refer to an author the reader has since unfollowed.
-    wanted = Follows(settings["authors"])
+    wanted, _ = _wanted(settings)
     examples.extend((paper, "followed", 0.6) for paper in past if paper["id"] not in ids and paper.get("title")
                     and wanted.among(paper.get("authors", [])))
     titles = {_fold(paper["title"]) for paper, _, _ in examples}
@@ -488,16 +501,20 @@ def _topic_links(candidates, hits, past, topics, exclude):
     return related
 
 
+FOLLOWED, RELATED, OTHER = 2, 1, 0
+
+
 class _Candidate(NamedTuple):
     paper: dict
+    group: int
+    lead: int
     relevance: float
     title_hits: int
-    discovery: bool
 
 
-def _select(ranked):
-    """Rerank the short list as we fill it. Keep author priority absolute:
-    all papers by followed authors stay, and the best of the others."""
+def _select(ranked, room):
+    """The feed of a day, best first, reranked as it fills. Then the rest of
+    what the reader follows, and how many papers the feed leaves out."""
     shown = Counter()
     redundancy = defaultdict(float)
     words = {item.paper["id"]: set(re.findall(r"[^\W_]+", _fold(item.paper["title"]))) - STOP
@@ -512,24 +529,24 @@ def _select(ranked):
             if coverage is not None:
                 relevance += 0.04 / (1 + coverage)
             relevance *= 1 - 0.45 * redundancy[paper["id"]]
-        return len(paper["followed"]), relevance, item.title_hits, len(paper["matches"]), paper["id"]
+        return item.lead, relevance, item.title_hits, len(paper["matches"]), paper["id"]
 
-    picked = []
-    room, remaining = LIMIT, DISCOVERIES
-    while ranked:
-        position = max(range(len(ranked)), key=lambda i: priority(ranked[i]))
+    picked, followed = [], 0
+    while ranked and len(picked) < room:
+        outside = len(picked) % OUTSIDE == OUTSIDE - 1
+        # Counted for each stretch of the feed, so a longer one starts like the short one.
+        enough = followed >= LIMIT // 2 * (len(picked) // LIMIT + 1)
+
+        def place(item):
+            if item.group == FOLLOWED:
+                return OTHER - 1 if enough else FOLLOWED
+            return FOLLOWED + 1 if outside and item.group == RELATED else item.group
+        position = max(range(len(ranked)), key=lambda i: (place(ranked[i]), priority(ranked[i])))
         item = ranked.pop(position)
         paper = item.paper
-        if not paper["followed"]:
-            if not room:
-                break
-            room -= 1
+        followed += item.group == FOLLOWED
         picked.append(paper)
         shown.update(paper["matches"])
-        if item.discovery:
-            remaining -= 1
-            if not remaining:
-                ranked = [other for other in ranked if not other.discovery]
         title = words.pop(paper["id"], set())
         if len(title) >= 3:
             for key, other in words.items():
@@ -537,11 +554,12 @@ def _select(ranked):
                 if common >= 3:
                     similarity = common / (len(title) + len(other) - common)
                     redundancy[key] = max(redundancy[key], 2 * similarity - 1)
-    return picked
+    rest = sorted((item for item in ranked if item.paper["followed"] or item.paper["matches"]), key=priority, reverse=True)
+    return picked, [item.paper for item in rest], len(ranked)
 
 
 def _wanted(settings):
-    return (Follows(settings["authors"]),
+    return (Follows(settings["authors"], settings.get("names")),
             _phrases(settings["topics"], variants=settings.get("personalized", True)))
 
 
@@ -555,17 +573,21 @@ def _card(paper, title, abstract, authors, topics):
 
 
 def cards(papers, settings):
-    """Papers the reader asked for by name. Nothing ranks or hides them."""
+    """Papers with what the reader follows now. Nothing ranks or hides them."""
     wanted = _wanted(settings)
     return [_card(paper, _fold(paper["title"]), _fold(paper["abstract"]), *wanted)[0] for paper in papers]
 
 
-def shortlist(papers, settings, seen, examples=(), previous=(), past=()):
+def shortlist(papers, settings, seen, examples=(), past=(), room=LIMIT):
+    """The feed of a day, what else the reader follows in it, and how many
+    papers are left for a longer feed. The feed recommends: at most half of it
+    is what the reader follows, as long as there is something else. Without personalization it
+    holds direct matches alone."""
     personalized = settings.get("personalized", True)
     authors, topics = _wanted(settings)
     exclude = _phrases(settings["exclude"], variants=personalized)
     candidates, hits = [], {}
-    for paper in [*papers, *previous]:
+    for paper in papers:
         if paper["id"] in seen:
             continue
         title = _fold(paper["title"])
@@ -584,23 +606,22 @@ def shortlist(papers, settings, seen, examples=(), previous=(), past=()):
         for key, link in _topic_links(candidates, hits, past, topics, exclude).items():
             if key not in related or not related[key][1] or related[key][0] < link[0]:
                 related[key] = link
-    earlier = {paper["id"] for paper in previous}
-    ranked, kept = [], []
+    ranked = []
     for paper in candidates:
         in_title = sum(title for title, _, _ in hits[paper["id"]].values())
         followed, matches = paper["followed"], paper["matches"]
         affinity, strong, reason = related.get(paper["id"], (0, False, None))
-        discovery = bool(settings["authors"] or topics) and not (followed or matches)
-        if discovery and not strong:
-            continue
+        # Without anything to follow, all papers compete on equal terms.
+        group = FOLLOWED if followed or matches or not (settings["authors"] or topics) else RELATED if strong else OTHER
+        if group == OTHER:
+            if not personalized:
+                continue
+            reason = None   # one shared word orders the rest, but explains nothing
         if reason:
             paper["recommendation"] = reason
-        if paper["id"] in earlier:
-            kept.append(paper)
-            continue
-        # Follows always lead. Turning personalization off restores the
-        # original literal title, abstract and newest-first ordering.
-        relevance = affinity + topic_scores.get(paper["id"], 0)
-        ranked.append(_Candidate(paper, relevance, in_title, discovery))
-    matched = len(ranked) + len(kept)
-    return _select(ranked) + kept, matched
+        # Turning personalization off restores the original literal title,
+        # abstract and newest-first ordering, with followed authors on top.
+        relevance = affinity + topic_scores.get(paper["id"], 0) + (
+            FOLLOWING * (0.8 + 0.2 * len(followed)) if personalized and followed else 0)
+        ranked.append(_Candidate(paper, group, 0 if personalized else len(followed), relevance, in_title))
+    return _select(ranked, room)

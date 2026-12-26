@@ -1,23 +1,24 @@
 """Daily arXiv for Gamma. The selected categories leave the server and, once
-the reader asks for it, the library papers to find on arXiv, an author's name
-for Wikidata, and what the reader's own AI model gets to read."""
+the reader asks for it, the library papers to find on arXiv, the followed names
+for arXiv, ORCID and Wikidata, and what the reader's own AI model gets to read."""
 
 import json
 import re
 from datetime import date, datetime, time, timedelta, timezone
 from itertools import chain
+from types import SimpleNamespace
 from urllib.parse import urlencode
 from xml.etree import ElementTree as ET
 from zoneinfo import ZoneInfo
 
 if __package__:  # Gamma loads the entry point as a package.
     from . import pairing, people, writing
-    from .ranking import Follows, cards, follows, history_examples, shortlist
+    from .ranking import LIMIT, Follows, cards, distinct, history_examples, shortlist
 else:  # Standalone tests.
     import pairing
     import people
     import writing
-    from ranking import Follows, cards, follows, history_examples, shortlist
+    from ranking import LIMIT, Follows, cards, distinct, history_examples, shortlist
 
 ATOM = "{http://www.w3.org/2005/Atom}"
 ARXIV = "{http://arxiv.org/schemas/atom}"
@@ -31,12 +32,8 @@ BASE_ID = r"(?:0[7-9]|1[0-4])(?:0[1-9]|1[0-2])\.\d{4}|(?:1[5-9]|[2-9]\d)(?:0[1-9
 PAPER_ID = re.compile(rf"(?:oai:arXiv\.org:|https?://arxiv\.org/abs/)({BASE_ID})(?:v\d+)?", re.I)
 DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
 LANGUAGE = re.compile(r"[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*")
-HISTORY = 60
-# Gamma keeps 1 MiB in one value and 32 MiB in all. A list leaves room for the
-# summary and figure of each paper, and all lists for the liked and saved papers.
-MIB = 1024 * 1024
-LIST, NOTES = MIB - 32 * 1024, 1024
-LISTS, ALL = 24 * MIB, 30 * MIB
+HISTORY = 60      # lists to keep. arXiv has the older ones
+NEWYORK = ZoneInfo("America/New_York")
 ANSWER = 18_000   # characters. Gamma cuts what the chat gets at 20,000
 PAGE = 2000   # what the feed holds at most, and as many from the search
 MARKS = ("liked", "saved")
@@ -69,7 +66,7 @@ def validate(settings):
         raise ValueError("Enter a language code such as en or zh.")
     return {
         "categories": categories,
-        "authors": _terms(settings.get("authors", []), "authors"),
+        "authors": distinct(_terms(settings.get("authors", []), "authors")),
         "topics": _terms(settings.get("topics", []), "keywords"),
         "exclude": _terms(settings.get("exclude", []), "muted phrases"),
         "personalized": _switch(settings, "personalized", True),
@@ -173,8 +170,7 @@ def window(day):
     in New York and lists on the next weekday what came in until then. It
     doesn't list on its holidays, whose papers follow a day later."""
     end = _weekday_before(day)
-    zone = ZoneInfo("America/New_York")
-    return tuple(datetime.combine(at, time(14), zone).astimezone(timezone.utc) for at in (_weekday_before(end), end))
+    return tuple(datetime.combine(at, time(14), NEWYORK).astimezone(timezone.utc) for at in (_weekday_before(end), end))
 
 
 def _listed_on(ctx, day, categories):
@@ -191,8 +187,10 @@ def _listed_on(ctx, day, categories):
 
 # ------------------------------------------------------------------- Lists
 
-def _asked_day(value, today):
-    """An earlier weekday, or None for the newest list."""
+def _asked_day(value, now):
+    """An earlier weekday, or None for the newest list. That one can be of
+    tomorrow for a reader in California, and of yesterday for one in Shanghai."""
+    today = max(now.date(), now.astimezone(NEWYORK).date())
     if value in (None, ""):
         return None
     try:
@@ -212,79 +210,166 @@ def _days(storage):
     return sorted((key for key in storage if DAY.fullmatch(key)), reverse=True)
 
 
-def _titles(ctx):
-    """The library titles the reader imported."""
-    kept = ctx.storage.get("titles", {})
-    return kept["titles"] if kept.get("dataVersion") == 1 else []
+def _versioned(data, **empty):
+    """A stored value, or a new one."""
+    if data and data.get("dataVersion") != 1:
+        raise ValueError("A newer Daily arXiv wrote this list. Update the extension to change it.")
+    return data or {"dataVersion": 1, **empty}
 
 
-def _fitting(papers):
-    """As many of these as one list holds, some 300. They come in the order of their rank."""
-    room = LIST
-    for count, paper in enumerate(papers):
-        room -= len(json.dumps(paper)) + NOTES
-        if room < 0:
-            return papers[:count]
-    return papers
+def _kept(storage, key):
+    """A stored value that this version can read, or nothing."""
+    data = storage.get(key, {})
+    return data.get(key, {}) if data.get("dataVersion") == 1 else {}
 
 
-def _expired(storage, new, edition):
-    """The lists to let go for the one of the day ``new``. An old day someone
-    asked for yesterday is as fresh as yesterday's list."""
-    size = {key: len(json.dumps(storage[key])) for key in storage if key != new}
-    lists = {day: storage[day].get("checked", day) for day in _days(storage) if day != new}
-    room = min(LISTS, ALL - sum(size[key] for key in size if key not in lists)) - len(json.dumps(edition))
-    for count, day in enumerate(sorted(lists, key=lambda day: (lists[day], day), reverse=True), 1):
-        room -= size[day]
-        if count >= HISTORY or room < 0:
-            yield day
+def _preferences(ctx):
+    """The settings, with the other names that the followed people sign with."""
+    settings, known = validate(ctx.settings), _kept(ctx.storage, "people")
+    return {**settings, "names": {name: known[name]["names"] for name in settings["authors"] if known.get(name, {}).get("names")}}
 
 
-def refresh(ctx, args):
-    settings = validate(ctx.settings)
-    settings["libraryTitles"] += _titles(ctx)
-    categories = sorted(settings["categories"])
-    today = ctx.now.date()
-    asked = _asked_day(args.get("date"), today)
-    if asked:
-        papers, capped, day = _listed_on(ctx, asked, categories), False, asked.isoformat()
-    else:
+def _since(storage, days):
+    """These lists, the oldest first. An old day someone asked for yesterday is as fresh as yesterday's list."""
+    since = {day: storage[day].get("since") or storage[day].get("checked", day) for day in days}
+    return sorted(days, key=lambda day: (since[day], day))
+
+
+def _save(ctx, key, change):
+    """Keep one value. Gamma 0.5.7 and older keep 32 MiB in all. There the
+    oldest list makes room, as arXiv still has it. The reader's papers stay."""
+    while True:
+        try:
+            return ctx.save(key, change)
+        except ValueError as exc:
+            lists = [day for day in _days(ctx.storage) if day != key]
+            if "storage is full" not in str(exc) or not lists:
+                raise
+            _drop(ctx, _since(ctx.storage, lists)[0])
+
+
+def _drop(ctx, day):
+    ctx.save(day, lambda _: None)
+    ctx.dismiss(day)
+
+
+def _submissions(ctx, categories, asked=None):
+    """The papers of one day, whether arXiv cut the list off, and the day. The
+    feed holds the newest list. It is empty when arXiv published nothing, as on
+    weekends and holidays. Then the list before is the newest. No day at all
+    means that these categories got nothing for a week."""
+    today = ctx.now.astimezone(NEWYORK).date()
+    if not asked or (today - asked).days < 2:
         papers, capped, day = _announced(ctx, categories)
-        day = day or today.isoformat()   # nothing new, as on weekends
+        if day == asked.isoformat() if asked else day and (papers or day in ctx.storage):
+            return papers, capped, day
+    if asked:
+        return _listed_on(ctx, asked, categories), False, asked.isoformat()
+    day = today
+    for _ in range(5):
+        day = _weekday_before(day)
+        if ctx.scheduled and day.isoformat() in ctx.storage:
+            return [], False, day.isoformat()   # nothing new since the last check
+        if papers := _listed_on(ctx, day, categories):
+            return papers, False, day.isoformat()
+    return [], False, ""
 
+
+def _sought(settings):
+    """What a list was made for. It is good for as long as nothing joins that."""
+    return {"authors": [*settings["authors"], *chain.from_iterable(settings["names"].values())],
+            "topics": settings["topics"], "exclude": settings["exclude"]}
+
+
+def _covers(listed, settings):
+    """Whether a list has all that the reader follows now."""
+    made, sought = listed.get("made"), _sought(settings)
+    return bool(made) and (set(settings["categories"]) == set(listed.get("categories", ()))
+                           and all(set(sought[key]) <= set(made[key]) for key in ("authors", "topics"))
+                           and set(made["exclude"]) <= set(sought["exclude"]))
+
+
+def _pick(ctx, settings, papers, capped, day, more=False):
+    """Choose from the papers of a day and keep them as its list."""
     # Another check of a day picks again. Only older editions count towards
     # deduplication, including editions from the first API.
     past = [paper for other in _days(ctx.storage) if other < day for paper in ctx.storage[other]["papers"]]
     seen = {paper["id"] for paper in past}
-    examples = history_examples(_marked(ctx.storage), settings, past) if settings["personalized"] else ()
+    # A followed author's paper of this very day shows what else could fit, too.
+    examples = history_examples(_marked(ctx.storage), settings, [*past, *papers]) if settings["personalized"] else ()
     # The feed holds one announcement. Keep what a check found in the one before.
     before, listed = ctx.storage.get(day, {}), {paper["id"] for paper in papers}
     # A check that was interrupted has kept its list but sent no notice.
     known = {paper["id"] for paper in before.get("papers", ())} - set(before.get("unsent", ()))
     previous = [paper for paper in before.get("papers", ()) if paper["id"] not in listed
                 and before.get("categories") == settings["categories"]]
-    picked, matched = shortlist(papers, settings, seen, examples, previous, past)
-    picked = _fitting(picked)
-    new = [paper["id"] for paper in picked if paper["id"] in listed and paper["id"] not in known]
-    unsent = {"unsent": new} if ctx.scheduled and new else {}
+    room = before.get("room", LIMIT)
+    if more:   # than there is to see, also in a list from before the feed had an end
+        room = max(room, before.get("picks", len(before.get("papers", ())))) + LIMIT
+    picked, rest, left = shortlist([*papers, *previous], settings, seen, examples, past, room)
+    followed = settings["authors"] or settings["topics"]
+    now = ctx.now.isoformat(timespec="seconds")
+    facts = {"picks": len(picked), "left": left, "room": room, "scanned": len(papers) + len(previous), "capped": capped,
+             "matched": sum(bool(paper["followed"] or paper["matches"]) for paper in [*picked, *rest]),
+             "categories": settings["categories"], "made": _sought(settings), "checked": now,
+             "since": before.get("since") or before.get("checked") or now}
 
-    def edition(old):
-        notes = {paper["id"]: _notes(paper) for paper in (old or {}).get("papers", ())}
-        return {"papers": [{**paper, **notes.get(paper["id"], {})} for paper in picked],
-                "scanned": len(papers) + len(previous), "matched": matched, "capped": capped,
-                "categories": settings["categories"], "checked": ctx.now.isoformat(timespec="seconds"), **unsent}
+    while True:
+        kept = [*picked, *rest]
+        new = [paper["id"] for paper in kept if paper["id"] in listed and paper["id"] not in known
+               and (paper["followed"] or paper["matches"] or not followed)]
 
-    for expired in list(_expired(ctx.storage, day, edition(before))):
-        ctx.save(expired, lambda _: None)
-        ctx.dismiss(expired)
+        def edition(old):
+            notes = {paper["id"]: _notes(paper) for paper in (old or {}).get("papers", ())}
+            return {"papers": [{**paper, **notes.get(paper["id"], {})} for paper in kept], **facts,
+                    **({"unsent": new} if ctx.scheduled and new else {})}
+        try:
+            _save(ctx, day, edition)
+            break
+        except ValueError as exc:
+            # Gamma 0.5.7 and older keep 1 MiB in one value, some 400 papers.
+            if "size limit" not in str(exc) or not rest:
+                raise
+            rest = rest[:len(rest) // 2]
+    return {"date": day, "papers": len(kept), "new": len(new), "scanned": len(papers)}
+
+
+def refresh(ctx, args):
+    """Get the newest list, or the one of ``date``. ``more`` makes the feed of
+    that day longer. ``again`` goes through the lists from before the reader
+    followed something else, the newest first."""
+    settings = _preferences(ctx)
+    settings["libraryTitles"] += _kept(ctx.storage, "titles") or []
+    categories = sorted(settings["categories"])
+    asked = _asked_day(args.get("date"), ctx.now)
+    more, again = _switch(args, "more", False), _switch(args, "again", False)
+    for day in _days(ctx.storage):
+        # Older versions kept an empty list for each day of a weekend.
+        if not ctx.storage[day]["papers"] and not ctx.storage[day].get("scanned"):
+            _drop(ctx, day)
+    if again:
+        old = [day for day in _days(ctx.storage) if not _covers(ctx.storage[day], settings)]
+        # A full Gamma drops the oldest lists on the way.
+        found = [_pick(ctx, settings, *_submissions(ctx, categories, date.fromisoformat(day))) for day in old if day in ctx.storage]
+        return {"lists": len(found), "new": sum(one["new"] for one in found)}
+
+    papers, capped, day = _submissions(ctx, categories, asked)
+    if not day and not ctx.scheduled:
+        raise ValueError("arXiv got no papers in your categories for a week. Add another category, or choose an earlier day.")
+    if ctx.scheduled and not papers and (not day or day in ctx.storage):
+        return {"date": day, "papers": len(ctx.storage.get(day, {}).get("papers", ())), "new": 0, "scanned": 0}
+    others = [other for other in _days(ctx.storage) if other != day]
+    for old in _since(ctx.storage, others)[:max(0, len(others) + 1 - HISTORY)]:
+        _drop(ctx, old)
     # The list is there to read while the summaries are still on their way.
-    ctx.save(day, edition)
+    found = _pick(ctx, settings, papers, capped, day, more)
     if settings["summaries"]:
         _summarize(ctx, day, settings["language"])
-    if unsent:   # Gamma sends the notice when this action ends
-        ctx.notify(f"{len(new)} new paper{'s' if len(new) != 1 else ''}", target=day)
-        ctx.save(day, lambda old: old and {key: value for key, value in old.items() if key != "unsent"})
-    return {"date": day, "papers": len(picked), "new": len(new), "scanned": len(papers)}
+    if ctx.storage[day].get("unsent"):   # Gamma sends the notice when this action ends
+        one = found["new"] == 1
+        ctx.notify(f"{found['new']} new paper{'' if one else 's'}" + (" from what you follow" if settings["authors"] or settings["topics"] else ""), target=day)
+        _save(ctx, day, lambda old: old and {key: value for key, value in old.items() if key != "unsent"})
+    return found
 
 
 def _marked(storage):
@@ -320,7 +405,7 @@ def _notes(paper):
 
 
 def _snapshot(paper):
-    """Keep what a card shows. The page supplies the paper, because the list it came from may have expired."""
+    """Keep what a card shows. The page supplies the paper, because the list it came from may be gone."""
     if (not isinstance(paper, dict) or any(type(paper.get(key)) is not kind for key, kind in SNAPSHOT.items())
             or not re.fullmatch(BASE_ID, paper["id"], re.I)
             or any(not isinstance(value, str) for key, kind in SNAPSHOT.items() if kind is list for value in paper[key])):
@@ -340,16 +425,14 @@ def _on_shelf(ctx, key, change):
 
     def shelf(data):
         nonlocal result
-        data = data or {"dataVersion": 1, "papers": {}}
-        if data.get("dataVersion") != 1:
-            raise ValueError("A newer Daily arXiv wrote this list. Update the extension to change it.")
+        data = _versioned(data, papers={})
         result = change(data["papers"].get(key))
         papers = {other: value for other, value in data["papers"].items() if other != key}
         if result:
             papers[key] = result
         return {**data, "papers": papers} if papers else None
 
-    ctx.save(_shelf(key), shelf)
+    _save(ctx, _shelf(key), shelf)
     return result
 
 
@@ -373,7 +456,7 @@ def _papers_by_id(ctx, ids):
     ids = [re.sub(r"^(?:https?://arxiv\.org/(?:abs|pdf|html)/|arxiv:)|v\d+$", "", key.strip(), flags=re.I) for key in ids]
     if not ids or any(not re.fullmatch(BASE_ID, key, re.I) for key in ids):
         raise ValueError("Give arXiv ids such as 2601.12345.")
-    found = _lookup(ctx, ids, validate(ctx.settings))
+    found = _lookup(ctx, ids, _preferences(ctx))
     unknown = [key for key in ids if key not in found]
     if unknown:
         raise ValueError("arXiv has no paper " + ", ".join(unknown) + ".")
@@ -414,7 +497,7 @@ def pair(ctx, args):
     others = {paper["key"]: paper for paper in asked if not paper["arxiv"]}
     if len(others) > pairing.BATCH or any(not re.fullmatch(BASE_ID, paper["arxiv"], re.I) for paper in named):
         raise ValueError(f"Send arXiv numbers such as 2601.12345, and up to {pairing.BATCH} papers without one.")
-    settings, pairs = validate(ctx.settings), {}
+    settings, pairs = _preferences(ctx), {}
     known = _lookup(ctx, [paper["arxiv"] for paper in named], settings)
     for paper in named:
         if paper["arxiv"] in known:
@@ -439,11 +522,12 @@ def save(ctx, args):
 
 def follow(ctx, args):
     """Follow authors and keywords, or stop. Preferences stay the one place that lists them."""
-    settings = validate(ctx.settings)
+    settings = _preferences(ctx)
     remove = args.get("remove", False)
     if type(remove) is not bool or not (args.get("authors") or args.get("topics")):
         raise ValueError("Name an author or a keyword.")
-    for field, covers in (("authors", follows), ("topics", lambda have, name: have.casefold() == name.casefold())):
+    for field, covers in (("authors", lambda have, name: Follows([have], settings["names"]).among([name])),
+                          ("topics", lambda have, name: have.casefold() == name.casefold())):
         for name in _terms(args.get(field) or [], field):
             if remove:
                 gone = [name] if name in settings[field] else [have for have in settings[field] if covers(have, name)]
@@ -457,46 +541,62 @@ def follow(ctx, args):
 def titles(ctx, args):
     """Keep the titles the reader imported from the library, in place of the ones before."""
     chosen = _terms(args.get("titles"), "library titles")
+    _save(ctx, "titles", lambda data: {**_versioned(data), "titles": chosen} if chosen else None)
 
+
+def _link(ctx, people, known=None, again=False):
+    """Keep who some authors are, and say who they are now. With ``known``,
+    somebody who changed since then stays, and so does what the reader said,
+    unless they asked for that name ``again``."""
     def change(data):
-        if data and data.get("dataVersion") != 1:
-            raise ValueError("A newer Daily arXiv wrote this list. Update the extension to change it.")
-        return {"dataVersion": 1, "titles": chosen} if chosen else None
+        data = _versioned(data, people={})
+        kept = dict(data["people"])
+        for name, person in people.items():
+            if known is not None and (kept.get(name) != known.get(name) or not again and _said(kept.get(name))):
+                continue
+            latest = kept.pop(name, {}).get("latest")
+            if person is not None:
+                kept[name] = {**({"latest": latest} if latest else {}), **person}
+        return {**data, "people": kept} if kept else None
 
-    ctx.save("titles", change)
+    _save(ctx, "people", change)
+    now = _kept(ctx.storage, "people")
+    return {name: now.get(name) for name in people}
+
+
+def _said(person):
+    return (person or {}).get("state") == "reader"
 
 
 def link(ctx, args):
-    """Keep which Google Scholar profile belongs to an author."""
-    links = people.read(args.get("people"))
-
-    def change(data):
-        data = data or {"dataVersion": 1, "people": {}}
-        if data.get("dataVersion") != 1:
-            raise ValueError("A newer Daily arXiv wrote this list. Update the extension to change it.")
-        kept = {name: {"scholar": profile} for name, profile in links.items() if profile}
-        kept = {name: entry for name, entry in data["people"].items() if name not in links} | kept
-        return {**data, "people": kept} if kept else None
-
-    ctx.save("people", change)
+    """Keep who an author is, as the reader says: ``{name: person}``."""
+    return _link(ctx, people.read(args.get("people")))
 
 
-def profiles(ctx, args):
-    """Suggest profiles for one author. Wikidata gets this name, once the reader asks."""
-    name = args.get("name")
-    if not isinstance(name, str) or not name.strip():
-        raise ValueError("Name an author.")
-
-    def ask(**query):
-        url = "https://www.wikidata.org/w/api.php?" + urlencode({"format": "json", **query})
-        try:
-            return json.loads(ctx.fetch_metadata(url, cache_seconds=3600, min_interval=1, rate_group="wikidata.org"))
-        except json.JSONDecodeError:
-            raise
-        except ValueError as exc:   # Wikidata also refuses Gamma 0.5.6 and older
-            raise ValueError(f"{exc} You can search Google Scholar and paste the link instead.") from exc
-
-    return people.candidates(ask, name, _language(ctx, args))
+def identify(ctx, args):
+    """Find out who some followed names are, and keep it. arXiv, ORCID and
+    Wikidata get the names. With a ``profile``, the reader says who one is.
+    Whom the reader settled is left alone, unless they ask ``again``. The
+    ``categories`` can be ones that aren't saved yet."""
+    names, profile = _terms(args.get("names"), "names"), args.get("profile")
+    if not 0 < len(names) <= people.BATCH:
+        raise ValueError(f"Send 1 to {people.BATCH} names.")
+    settings = validate({**ctx.settings, **({"categories": args["categories"]} if args.get("categories") else {})})
+    language, again, known = _language(ctx, args), _switch(args, "again", False), _kept(ctx.storage, "people")
+    # A bad answer that came through would be repeated for as long as it is cached.
+    web = SimpleNamespace(
+        arxiv=lambda **query: _search(ctx, **query),
+        read=lambda url, group, interval: ctx.fetch_metadata(url, cache_seconds=60, min_interval=interval, rate_group=group))
+    if profile is not None:
+        return _link(ctx, {names[0]: people.look_up(names[0], profile, web, language)}, known, True)
+    open_ = [name for name in names if again or not _said(known.get(name))]
+    # Until version 0.7 the reader linked a profile, and nobody looked for other names.
+    linked = {name: known[name]["scholar"] for name in open_ if known.get(name, {}).get("scholar") and not known[name].get("state")}
+    found = {name: people.look_up(name, profile, web, language) for name, profile in linked.items()}
+    if rest := [name for name in open_ if name not in linked]:
+        found |= people.identify(rest, web, settings["categories"], language)
+    now = _link(ctx, found, known, again) if found else {}
+    return {name: now.get(name, known.get(name)) for name in names}
 
 
 def papers(ctx, args):
@@ -514,15 +614,17 @@ def papers(ctx, args):
     if kind == "day":
         found, result["date"] = ctx.storage[day]["papers"], day
     elif kind == "followed":
-        wanted, once = Follows(validate(ctx.settings)["authors"]), {}
+        once = {}
         for listed in [day] if day else days:
             for paper in ctx.storage[listed]["papers"]:
-                once.setdefault(paper["id"], {**paper, "listed": listed, "followed": wanted.among(paper.get("authors", []))})
-        found = [paper for paper in once.values() if paper["followed"]]
+                once.setdefault(paper["id"], {**paper, "listed": listed})
+        found = once.values()
     elif kind in MARKS:
         found = sorted((entry for entry in shelves if entry.get(kind)), key=lambda entry: entry[kind], reverse=True)
     else:
         raise ValueError("Choose day, followed, saved or liked.")
+    # What the reader follows now, not when a list was made.
+    found = [paper for paper in cards(found, _preferences(ctx)) if kind != "followed" or paper["followed"] or paper["matches"]]
     words = (args.get("search") or "").casefold().split()
     if words:
         found = [paper for paper in found if all(word in "\n".join(
@@ -533,7 +635,8 @@ def papers(ctx, args):
         rows.append({
             "id": paper["id"], "title": paper["title"], "authors": writing.byline(paper), "category": (paper["categories"] or [""])[0],
             "summary": (paper.get("summary") or paper["abstract"])[:400], "followed": paper["followed"], "keywords": paper["matches"],
-            **{name: bool(marks.get(paper["id"], {}).get(name)) for name in MARKS}, **({"listed": paper["listed"]} if kind == "followed" else {})})
+            **{name: bool(marks.get(paper["id"], {}).get(name)) for name in MARKS},
+            **{key: paper[key] for key in ("recommendation", "listed") if paper.get(key)}})
         size += len(json.dumps(rows[-1], ensure_ascii=False))
         if size > ANSWER and len(rows) > 1:   # whole papers only. The rest follows with ``skip``
             rows.pop()
@@ -546,7 +649,7 @@ def papers(ctx, args):
 def _add_notes(ctx, day, notes):
     """Keep what the AI wrote with the papers of a day, and with the liked and saved ones."""
     if DAY.fullmatch(day) and day in ctx.storage:
-        ctx.save(day, lambda old: old and {**old, "papers": [
+        _save(ctx, day, lambda old: old and {**old, "papers": [
             {**paper, **notes.get(paper["id"], {})} for paper in old["papers"]]})
     for key, note in notes.items():
         if key in ctx.storage.get(_shelf(key), {}).get("papers", {}):
@@ -560,20 +663,21 @@ def _language(ctx, args):
 
 
 def _summarize(ctx, day, language):
-    """Every paper of a day that has no summary yet, a few in one request.
-    The list is worth having without them, so trouble only leaves a note."""
-    waiting = [paper for paper in ctx.storage[day]["papers"] if not paper.get("summary")]
+    """Every paper in the feed of a day that has no summary yet, a few in one
+    request. The list is worth having without them, so trouble only leaves a note."""
+    listed = ctx.storage[day]
+    waiting = [paper for paper in listed["papers"][:listed.get("picks")] if not paper.get("summary")]
     problem = ""
     for start in range(0, len(waiting), writing.BATCH):
         ctx.progress()
         try:
             texts = writing.summaries(ctx.ai, waiting[start:start + writing.BATCH], language)
             _add_notes(ctx, day, {key: {"summary": text} for key, text in texts.items()})
-        except ValueError as exc:   # the AI gave none, or a very long list has no room for more
+        except ValueError as exc:
             problem = str(exc)
             break
     if problem != ctx.storage[day].get("problem", ""):
-        ctx.save(day, lambda old: old and {**old, "problem": problem})
+        _save(ctx, day, lambda old: old and {**old, "problem": problem})
     return problem
 
 
@@ -661,4 +765,4 @@ def restore(ctx, args):
 
 actions = {"refresh": refresh, "papers": papers, "mark": mark, "follow": follow, "summaries": summaries,
            "summary": summary, "figure": figure, "restore": restore, "pair": pair, "save": save,
-           "titles": titles, "link": link, "profiles": profiles}
+           "titles": titles, "link": link, "identify": identify}

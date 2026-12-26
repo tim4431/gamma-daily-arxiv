@@ -83,7 +83,7 @@
 .dailyArxiv .daSearch input::-webkit-search-cancel-button { filter: grayscale(1); cursor: pointer; }
 .dailyArxiv :is(input, textarea)::placeholder { color: var(--text-hint); opacity: 1; }
 .dailyArxiv .daDayHead { padding: var(--space-6) var(--edge) var(--space-5); }
-.dailyArxiv .daTitles { display: flex; align-items: center; justify-content: space-between; gap: var(--space-5); }
+.dailyArxiv .daTitles { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-3) var(--space-5); }
 .dailyArxiv .daSteps { display: flex; flex: none; gap: var(--space-1); }
 /* The day is its own menu. A native date field covers the words. */
 .dailyArxiv .daTitle { position: relative; display: inline-flex; align-items: center; gap: var(--space-3); border-radius: var(--radius-xs); }
@@ -101,6 +101,8 @@
 .dailyArxiv .daWho p:first-child { display: flex; align-items: baseline; }
 .dailyArxiv [role="img"] svg { margin-inline-start: var(--space-2); vertical-align: -2px; }
 .dailyArxiv .daWho :is(p, strong) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dailyArxiv .daWho p:first-child > :not(strong) { flex: none; }
+.dailyArxiv .daWho small { margin-inline-start: var(--space-3); }
 .dailyArxiv .daWho strong { font-size: var(--fs-md); font-weight: 600; line-height: var(--lh-label); }
 .dailyArxiv :is(.daWho, .daPeople) a { border-radius: var(--radius-xs); }
 /* The name is cut to its line, and so would be a ring around it. */
@@ -124,7 +126,7 @@
 .dailyArxiv .daPeople li > span:not(.daFace) { flex: 1; min-width: 0; }
 .dailyArxiv .daPeople small { margin-inline-start: var(--space-3); white-space: nowrap; }
 .dailyArxiv .daPeople .daFollow { flex: none; font-size: var(--fs-xs); font-weight: 500; }
-.dailyArxiv :is(.daPeople, .daTag) .daFace { --size: 22px; }
+.dailyArxiv .daPeople .daFace { --size: 22px; }
 .dailyArxiv .daPost h3 { margin-top: var(--space-5); font-size: var(--fs-lg); font-weight: 600; line-height: 1.35; text-wrap: pretty; }
 .dailyArxiv h3 a { border-radius: var(--radius-xs); }
 .dailyArxiv h3 a:hover { text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 3px; }
@@ -140,9 +142,11 @@
 .dailyArxiv .daFigure figcaption { margin-top: var(--space-3); color: var(--text-hint); font-size: var(--fs-xs); line-height: var(--lh-caption); }
 .dailyArxiv .daFigure strong { color: var(--text-secondary); font-weight: 600; }
 .dailyArxiv .daFigure .daText { font-size: inherit; }
-.dailyArxiv .daTags { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-5); margin-top: var(--space-4); }
-.dailyArxiv .daWhy { flex-basis: 100%; overflow-wrap: anywhere; }
-.dailyArxiv .daTag { display: inline-flex; align-items: center; gap: var(--space-3); padding: var(--space-1) 0; border: 0; background: none; color: var(--accent-text); font-family: inherit; font-weight: 500; cursor: pointer; }
+/* Why a paper is here, one line below who wrote it. */
+.dailyArxiv .daWhy { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-4); color: var(--text-hint); font-size: var(--fs-xs); line-height: var(--lh-caption); overflow-wrap: anywhere; }
+.dailyArxiv .daPost .daWhy { margin-top: var(--space-4); }
+.dailyArxiv .daPost .daWhy + h3 { margin-top: var(--space-2); }
+.dailyArxiv .daTag { padding: 0; border: 0; border-radius: var(--radius-xs); background: none; color: var(--accent-text); font: inherit; font-weight: 500; text-align: start; cursor: pointer; }
 .dailyArxiv .daTag:hover { text-decoration: underline; }
 
 .dailyArxiv :is(sup, sub) { font-size: 0.75em; line-height: 0; }
@@ -178,8 +182,9 @@
 .dailyArxiv .daFold::after { content: ""; position: absolute; inset: 0; }
 .dailyArxiv .daFold svg { transition: rotate var(--dur-base) var(--ease-out); }
 .dailyArxiv .open .daFold svg { rotate: 180deg; }
-.dailyArxiv .daLine h3 { grid-area: 1 / 1 / auto / -1; padding-inline-end: var(--space-4); font-size: var(--fs-md); font-weight: 600; line-height: var(--lh-label); overflow-wrap: anywhere; }
-.dailyArxiv .daLine :is(h3 a, .daActions) { position: relative; z-index: 1; }
+.dailyArxiv .daTop { grid-area: 1 / 1 / auto / -1; display: grid; gap: var(--space-1); padding-inline-end: var(--space-4); }
+.dailyArxiv .daLine h3 { font-size: var(--fs-md); font-weight: 600; line-height: var(--lh-label); overflow-wrap: anywhere; }
+.dailyArxiv .daLine :is(h3 a, .daTag, .daActions) { position: relative; z-index: 1; }
 .dailyArxiv .daFacts { grid-area: 2 / 1; display: flex; min-width: 0; color: var(--text-hint); font-size: var(--fs-xs); line-height: var(--lh-caption); white-space: nowrap; }
 .dailyArxiv .daFacts p + p::before { content: "·"; margin-inline: var(--space-2); }
 .dailyArxiv .daNames { overflow: hidden; text-overflow: ellipsis; }
@@ -205,6 +210,7 @@
 .dailyArxiv :is(.daEnd p:not(.daHint), .daEmpty h3) { color: var(--text-primary); font-size: var(--fs-md); font-weight: 600; }
 .dailyArxiv .daEmpty p { max-width: 44ch; text-wrap: balance; }
 .dailyArxiv .daEmpty + .daEnd { padding-top: 0; }
+.dailyArxiv .daMoreToday { display: grid; justify-content: center; padding: var(--space-5) var(--edge) 0; }
 .dailyArxiv .daFoot { display: flex; justify-content: space-between; gap: var(--space-5); padding: var(--space-5) var(--edge) var(--space-7); color: var(--text-hint); font-size: var(--fs-xs); }
 .dailyArxiv .daFoot a:hover { text-decoration: underline; }
 
@@ -256,12 +262,11 @@
 .dailyArxiv .daPerson header { display: flex; align-items: center; gap: var(--space-4); min-width: 0; }
 .dailyArxiv .daPerson header strong { overflow-wrap: anywhere; }
 .dailyArxiv .daPerson header .uiClose { margin-inline-start: auto; }
-.dailyArxiv .daPerson .daText { font-size: var(--fs-xs); font-weight: 500; white-space: nowrap; }
-.dailyArxiv .daPerson .daText svg { vertical-align: -2px; }
-.dailyArxiv .daPerson label { font-weight: 600; }
-.dailyArxiv .daFound li { display: flex; align-items: center; gap: var(--space-5); padding-block: var(--space-3); border-top: 1px solid var(--border-subtle); }
-.dailyArxiv .daFound li > span { flex: 1; min-width: 0; }
-.dailyArxiv .daFound small { display: block; }
+.dailyArxiv .daDayHead .daChoice { flex: none; }
+.dailyArxiv .daDayHead .daText { font-size: inherit; font-weight: 500; }
+.dailyArxiv .daAsk { color: var(--warn-text); font-weight: 700; }
+.dailyArxiv .daMatched { display: flex; flex-wrap: wrap; justify-content: space-between; gap: var(--space-2) var(--space-5); margin-top: calc(-1 * var(--space-4)); }
+.dailyArxiv .daMatched .daText { font-size: var(--fs-xs); font-weight: 500; }
 .dailyArxiv .daJoin { display: flex; gap: var(--space-3); }
 .dailyArxiv .daJoin > .uiBtn { flex: none; }
 .dailyArxiv .daPair { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr)); gap: var(--space-6); }
@@ -289,14 +294,14 @@
 .dailyArxiv .daForm > :is(.daPick, .daCheck) { gap: 0; padding-block: 0; }
 .dailyArxiv .daPickHead { position: sticky; top: 0; z-index: 1; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-4) var(--space-6); padding-block: var(--space-5); background: var(--bg-surface); }
 .dailyArxiv .daPickHead .daSearch { flex-basis: 220px; }
-.dailyArxiv .daPickHead .daQuiet { position: absolute; clip-path: inset(50%); }
-.dailyArxiv .daPairs li { border-top: 1px solid var(--border-subtle); padding-block: var(--space-5); }
+.dailyArxiv .daChoice .daQuiet { position: absolute; clip-path: inset(50%); }
+.dailyArxiv .daPairs > li { border-top: 1px solid var(--border-subtle); padding-block: var(--space-5); }
 .dailyArxiv .daPairs strong, .dailyArxiv .daMatch > a { font-size: var(--fs-md); font-weight: 600; line-height: var(--lh-label); overflow-wrap: anywhere; }
 .dailyArxiv .daPairs small { display: block; margin-top: var(--space-1); overflow-wrap: anywhere; }
 .dailyArxiv .daTick { display: flex; align-items: flex-start; gap: var(--space-5); min-width: 0; cursor: pointer; }
 .dailyArxiv .daTick:has(:disabled) { cursor: default; }
 .dailyArxiv .daTick input { flex: none; width: 16px; height: 16px; margin: 2px 0 0; accent-color: var(--accent); cursor: inherit; }
-.dailyArxiv .daTick > span { flex: 1; min-width: 0; }
+.dailyArxiv .daTick > span:not(.daFace) { flex: 1; min-width: 0; }
 .dailyArxiv .daTick > .daKind { flex: none; margin-top: 2px; }
 .dailyArxiv .daKind { color: var(--text-hint); font-size: var(--fs-xs); font-weight: 500; line-height: var(--lh-caption); }
 .dailyArxiv .daKind.sure { color: var(--ok-text); }
@@ -310,9 +315,20 @@
 .dailyArxiv .daArrow svg { display: block; width: 16px; height: 16px; }
 .dailyArxiv .daMatch { min-width: 0; }
 .dailyArxiv .daMatch > a:hover { text-decoration: underline; text-underline-offset: 3px; }
-.dailyArxiv .daMatch p { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-5); margin-top: var(--space-2); }
+.dailyArxiv .daMatch p { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-1) var(--space-5); margin-top: var(--space-2); }
 .dailyArxiv .daMatch p:first-child { margin-top: 0; }
 .dailyArxiv .daMatch .daText { font-size: var(--fs-xs); font-weight: 500; }
+.dailyArxiv .daMatch .daText svg { vertical-align: -2px; }
+/* ---- Who the followed names are ---- */
+.dailyArxiv .daMatch strong { font-weight: 600; overflow-wrap: anywhere; }
+.dailyArxiv .daMatch small { display: block; margin-top: var(--space-1); overflow-wrap: anywhere; }
+.dailyArxiv .daWhoRow .daTick { cursor: default; }
+.dailyArxiv .daWhoRow .daFace { --size: 32px; }
+.dailyArxiv .daWhoRow small a:hover { text-decoration: underline; }
+.dailyArxiv .daOptions li { display: flex; align-items: center; justify-content: space-between; gap: var(--space-5); margin-top: var(--space-3); }
+.dailyArxiv .daOptions li + li { padding-top: var(--space-3); border-top: 1px solid var(--border-subtle); }
+.dailyArxiv .daOptions li > div { min-width: 0; }
+.dailyArxiv .daOptions .uiBtn { flex: none; }
 .dailyArxiv .daTwo.off :is(strong, .daMatch > a) { color: var(--text-secondary); font-weight: 500; }
 .dailyArxiv .daLibraryPage section > .uiBtn { justify-self: center; margin-block: var(--space-5); }
 .dailyArxiv .daLibraryPage .daHint { padding-block: var(--space-5); }
@@ -335,6 +351,10 @@
 }
 @container (max-width: 479px) {
   .dailyArxiv .daRow:not(.open) .daCategory, .dailyArxiv .daPile .more { display: none; }
+  /* The whole name is what tells a paper. The button goes below a long one. */
+  .dailyArxiv .daWho p:first-child { flex-wrap: wrap; column-gap: var(--space-3); }
+  .dailyArxiv .daWho strong { white-space: normal; }
+  .dailyArxiv .daWho p:first-child > :not(strong) { margin-inline-start: 0; }
   /* All four tabs fit, without their counts. */
   .dailyArxiv .daTabs .daCount { display: none; }
   .dailyArxiv .daTabs { margin-inline-start: calc(var(--edge) - var(--space-3)); }
@@ -342,6 +362,7 @@
   .dailyArxiv .daTabs button[aria-current]::after { inset-inline: var(--space-3); }
 }
 @container (max-width: 374px) {
+  .dailyArxiv .daPile .daFace + .daFace { display: none; }
   .dailyArxiv .daTabs { margin-inline-start: calc(var(--edge) - var(--space-2)); }
   .dailyArxiv .daTabs button { padding-inline: var(--space-2); }
   .dailyArxiv .daTabs button[aria-current]::after { inset-inline: var(--space-2); }
@@ -382,7 +403,7 @@
   .dailyArxiv[data-layout="list"] .daItems { overflow: hidden; }
   .dailyArxiv .daLine { grid-template-columns: calc(var(--ctl-btn-sm) * var(--ui-scale, 1)) minmax(0, 1fr) auto; padding: var(--space-3) var(--space-4) var(--space-3) var(--space-2); }
   .dailyArxiv .daFold { grid-area: 1 / 1 / 3; }
-  .dailyArxiv .daLine h3 { grid-area: 1 / 2; padding: 0; }
+  .dailyArxiv .daTop { grid-area: 1 / 2; padding: 0; }
   .dailyArxiv .daFacts { grid-area: 2 / 2; }
   .dailyArxiv .daLine .daActions { grid-area: 1 / 3 / 3; }
   .dailyArxiv .daLine .daAct:not(.da-liked, .da-saved) svg { width: 16px; height: 16px; }
@@ -437,7 +458,7 @@
   .dailyArxiv .daFacts, .dailyArxiv .open .daFacts { display: contents; }
   .dailyArxiv .daFacts p { grid-row: 1; }
   .dailyArxiv .daFacts p + p::before { content: none; }
-  .dailyArxiv .open .daLine h3 { padding-block: var(--space-3); }
+  .dailyArxiv .open .daTop { padding-block: var(--space-3); }
   .dailyArxiv .open .daFacts p { padding-block: var(--space-4); }
   .dailyArxiv .daMore { padding-inline-start: calc(var(--ctl-btn-sm) * var(--ui-scale, 1) + var(--space-6)); }
 

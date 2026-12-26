@@ -4,11 +4,14 @@ import copy
 import json
 import unittest
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 import pairing
+import people
+import ranking
 import server
 
 
@@ -41,7 +44,8 @@ Abstract: {summary}</summary>
     </entry>"""
 
 
-def feed(*items):
+def feed(*items, day="2026-01-02"):
+    items = [item.replace("</id>", f"</id><published>{day}T00:00:00-05:00</published>") for item in items]
     return f"""<feed xmlns="http://www.w3.org/2005/Atom"
       xmlns:arxiv="http://arxiv.org/schemas/atom" xmlns:dc="http://purl.org/dc/elements/1.1/">
       <updated>2026-01-02T06:30:00+00:00</updated>{"".join(items)}</feed>""".encode()
@@ -51,38 +55,40 @@ class TestDailyArxiv(unittest.TestCase):
     def collect(self, raw, settings, seen=()):
         def fetch(url, cache_seconds, min_interval, rate_group):
             self.assertEqual(rate_group, "arxiv.org")
+            if "/query" in url:   # after an empty feed
+                return found()
             self.assertEqual(url, "https://rss.arxiv.org/atom/cs.LG+quant-ph")
             self.assertGreaterEqual(min_interval, 3)
             self.assertGreater(cache_seconds, 0)
             return raw
 
-        storage = {"2026-01-01": {"papers": [{"id": key} for key in seen]}}
+        storage = {"2026-01-01": {"papers": [{"id": key} for key in seen]}} if seen else {}
         notices = []
         ctx = Context(settings={"categories": ["quant-ph", "cs.LG"], **settings},
-                              fetch_metadata=fetch, now=datetime(2026, 1, 2), storage=storage, scheduled=True,
+                              fetch_metadata=fetch, storage=storage, scheduled=True,
                               notify=lambda message, target: notices.append((message, target)))
         server.actions["refresh"](ctx, {})
-        data = storage["2026-01-02"]
+        day = max(storage)
+        data = storage[day]
         if notices:
-            self.assertEqual(notices[0][1], "2026-01-02")
+            self.assertEqual(notices[0][1], day)
         return {"data": data, "keys": [p["id"] for p in data["papers"]],
                 "notification": notices[0][0] if notices else ""}
 
     def test_refresh_retention_and_manual_delivery(self):
         storage = {(date(2025, 12, 2) + timedelta(n)).isoformat(): {"papers": []} for n in range(60)}
-        storage["other"] = {"untouched": True}
         dismissed = []
-        raw = feed(entry("2601.12345", "Matter"))
+        for data in storage.values():
+            data["scanned"] = 5   # the papers of that day, none of which matched
+        storage["other"] = {"untouched": True}
+        raw = feed(entry("2601.12345", "Matter"), day="2026-02-02")
         ctx = Context(settings={}, fetch_metadata=lambda *_args, **_opts: raw,
-                              now=datetime(2026, 1, 31), storage=storage, scheduled=False, dismiss=dismissed.append)
+                              now=datetime(2026, 2, 2, 12), storage=storage, scheduled=False, dismiss=dismissed.append)
         server.refresh(ctx, {})
         server.refresh(ctx, {})
         self.assertEqual(dismissed, ["2025-12-02"])
         self.assertIn("other", storage)
-        self.assertEqual(len(storage["2026-01-31"]["papers"]), 1)
-        ctx.now = datetime(2026, 2, 1)
-        server.refresh(ctx, {})
-        self.assertFalse(storage["2026-02-01"]["papers"])
+        self.assertEqual(len(storage["2026-02-02"]["papers"]), 1)
 
     def test_a_later_announcement_keeps_the_papers_of_the_day(self):
         raw = feed(entry("2601.00001", "Morning"))
@@ -93,17 +99,17 @@ class TestDailyArxiv(unittest.TestCase):
         raw = feed(entry("2601.00002", "Evening"))
         server.refresh(ctx, {})
         self.assertEqual(keys(), ["2601.00002", "2601.00001"])
-        raw = feed()
+        raw = feed(entry("2601.00009", "Revised", kind="replace"))
         server.refresh(ctx, {})
         self.assertEqual(keys(), ["2601.00002", "2601.00001"])
-        self.assertEqual(ctx.storage["2026-01-02"]["matched"], 2)
         ctx.settings["exclude"] = ["evening"]
         server.refresh(ctx, {})
         self.assertEqual(keys(), ["2601.00001"])
         # Other categories start over.
         ctx.settings["categories"] = ["cs.LG"]
+        raw = feed(entry("2601.00003", "Night"))
         server.refresh(ctx, {})
-        self.assertEqual(keys(), [])
+        self.assertEqual(keys(), ["2601.00003"])
 
     def test_cross_listings_versions_and_replacements(self):
         raw = feed(entry("2601.12345v1", "Matter"), entry("2601.12345v2", "Matter", kind="cross", category="cs.LG"),
@@ -129,53 +135,96 @@ class TestDailyArxiv(unittest.TestCase):
                    entry("2601.01002", "Correlations", summary="Quantum optics"),
                    entry("2601.01005", "Paired states", names="Todd Levy"))
         result = self.collect(raw, {"authors": ["Tomás Levy"], "topics": ["AI", "quantum"], "exclude": ["review"]})
-        self.assertEqual(result["keys"], ["2601.01001", "2601.01004", "2601.01002"])
-        author, title, abstract = result["data"]["papers"]
+        self.assertEqual(result["keys"], ["2601.01001", "2601.01004", "2601.01002", "2601.01005"])
+        self.assertEqual((result["data"]["matched"], result["notification"]), (3, "3 new papers from what you follow"))
+        author, title, abstract, _ = result["data"]["papers"]
         self.assertEqual(author["followed"], ["Tomás Levy"])
         self.assertEqual(title["matches"], ["AI", "quantum"])
         self.assertEqual(abstract["matches"], ["quantum"])
         initials = self.collect(raw, {"authors": ["E. Stone"]})
-        self.assertEqual(initials["keys"], ["2601.01001"])
+        self.assertEqual([paper["id"] for paper in initials["data"]["papers"] if paper["followed"]], ["2601.01001"])
 
     def test_limit_only_marks_visible_papers_seen(self):
         raw = feed(*(entry(f"2601.{index:05}", "Light") for index in range(31)))
         first = self.collect(raw, {})
-        self.assertEqual(first["data"]["matched"], 31)
-        self.assertEqual(len(first["keys"]), 25)
+        self.assertEqual((first["data"]["picks"], first["data"]["left"]), (25, 6))
+        self.assertEqual(first["notification"], "25 new papers")
         second = self.collect(raw, {}, first["keys"])
         self.assertEqual(len(second["keys"]), 6)
 
-    def test_every_paper_by_a_followed_author_stays_beside_the_other_picks(self):
+    def test_the_feed_recommends_and_the_list_has_all_that_is_followed(self):
         raw = feed(*(entry(f"2601.{index:05}", "Light", names="Ada Li" if index < 40 else "Bo Xu") for index in range(80)))
         for personalized in (True, False):
-            result = self.collect(raw, {"authors": ["Ada Li"], "topics": ["light"], "personalized": personalized})
-            self.assertEqual([bool(paper["followed"]) for paper in result["data"]["papers"]], [True] * 40 + [False] * 25)
-            self.assertEqual(result["data"]["matched"], 80)
+            data = self.collect(raw, {"authors": ["Ada Li"], "topics": ["light"], "personalized": personalized})["data"]
+            self.assertEqual((data["picks"], data["left"], data["matched"], len(data["papers"])), (25, 55, 80, 80))
+        # Nothing here is followed, but there is still something to read.
+        result = self.collect(raw, {"authors": ["Cy Wu"]})
+        self.assertEqual((len(result["keys"]), result["data"]["matched"], result["notification"]), (25, 0, ""))
+        self.assertEqual(self.collect(raw, {"authors": ["Cy Wu"], "personalized": False})["keys"], [])
 
-    def test_a_list_and_all_lists_stay_within_what_gamma_keeps(self):
-        raw = feed(*(entry(f"2601.{index:05}", "Light", names="Ada Li") for index in range(40)))
-        with patch.object(server, "LIST", 13_000):
-            data = self.collect(raw, {"authors": ["Ada Li"]})["data"]
-        self.assertEqual((len(data["papers"]), data["matched"]), (10, 40))
-        size = len(json.dumps(data))
+    def test_a_feed_can_grow(self):
+        raw = feed(*(entry(f"2601.{index:05}", "Light") for index in range(60)))
+        ctx = Context(fetch_metadata=lambda *_args, **_options: raw)
+        lengths = []
+        for args in ({}, {"date": "2026-01-02", "more": True}, {}, {"more": True}):
+            server.refresh(ctx, args)
+            data = ctx.storage["2026-01-02"]
+            lengths.append((data["picks"], data["left"]))
+        self.assertEqual(lengths, [(25, 35), (50, 10), (50, 10), (60, 0)])
 
-        def left(**limits):
-            """The days that stay after one more check, beside a shelf as large as one list."""
-            storage = {f"2025-12-{day:02}": {**data, "checked": f"2025-12-{day:02}"} for day in (29, 30, 31)}
-            storage["library/2601"] = {"dataVersion": 1, "papers": {}, "more": "x" * size}
-            with patch.multiple(server, LIST=13_000, **limits):
-                server.refresh(Context(settings={"authors": ["Ada Li"]}, fetch_metadata=lambda *_args, **_options: raw, storage=storage), {})
-            self.assertIn("library/2601", storage)
-            return [day[-2:] for day in server._days(storage)]
-        self.assertEqual(left(), ["02", "31", "30", "29"])
-        self.assertEqual(left(LISTS=2.5 * size), ["02", "31"])
-        self.assertEqual(left(ALL=2.5 * size), ["02"], "what the reader liked and saved comes first")
+    def test_a_list_without_a_feed_grows_from_what_it_shows(self):
+        raw = feed(*(entry(f"2601.{index:05}", "Light", names="Ada Li" if index < 40 else "Bo Xu") for index in range(80)))
+        ctx = Context(settings={"authors": ["Ada Li"]}, fetch_metadata=lambda *_args, **_options: raw)
+        server.refresh(ctx, {})
+        ctx.storage["2026-01-02"] = {key: value for key, value in ctx.storage["2026-01-02"].items() if key not in ("picks", "room")}
+        shown = len(ctx.storage["2026-01-02"]["papers"])
+        server.refresh(ctx, {"date": "2026-01-02", "more": True})
+        self.assertEqual((shown, ctx.storage["2026-01-02"]["picks"]), (53, 78))
+
+    def test_an_older_gamma_with_too_little_room(self):
+        # Gamma 0.5.7 and older refuse a large value and a full storage. The oldest list goes, never a liked paper.
+        raw = feed(*(entry(f"2601.{index:05}", "Light", names="Ada Li") for index in range(80)))
+        ctx = Context(settings={"authors": ["Ada Li"]}, fetch_metadata=lambda *_args, **_options: raw)
+        server.refresh(ctx, {})
+        size, paper = len(json.dumps(ctx.storage["2026-01-02"])), ctx.storage["2026-01-02"]["papers"][0]
+        store = ctx.save
+
+        def limited(value, everything):
+            def save(key, change):
+                before = copy.deepcopy(ctx.storage)
+                store(key, change)
+                size = lambda kept: len(json.dumps(kept))
+                for text, refused in (("Extension data exceeds the size limit.", size(ctx.storage.get(key)) > value),
+                                      ("Extension storage is full.", size(ctx.storage) > max(everything, size(before)))):
+                    if refused:
+                        ctx.storage.clear()
+                        ctx.storage.update(before)
+                        raise ValueError(text)
+            ctx.save = save
+        limited(0.7 * size, 9e9)
+        server.refresh(ctx, {})
+        self.assertEqual(len(ctx.storage["2026-01-02"]["papers"]), 25 + 55 // 2)
+        # What didn't fit isn't new, today or at the next check.
+        ctx.notify, ctx.scheduled = lambda *_args, **_options: self.fail("Nothing is new."), True
+        self.assertEqual(server.refresh(ctx, {})["new"], 0)
+        ctx.scheduled = False
+        for day in ("2025-12-29", "2025-12-30", "2025-12-31"):
+            ctx.storage[day] = {**ctx.storage["2026-01-02"], "since": day}
+        limited(9e9, len(json.dumps(ctx.storage)) + 10)
+        server.mark(ctx, {"paper": paper, "saved": True})
+        self.assertEqual(sorted(ctx.storage), ["2025-12-30", "2025-12-31", "2026-01-02", "library/2601"])
+        limited(9e9, 10)
+        with self.assertRaisesRegex(ValueError, "storage is full"):
+            server.mark(ctx, {"paper": paper, "liked": True})
+        self.assertEqual(sorted(ctx.storage), ["library/2601"])
 
     def test_categories_that_fill_the_feed_are_read_in_parts(self):
         asked = []
 
         def fetch(url, **_options):
             asked.append(url.rsplit("/", 1)[-1].split("+"))
+            if "/query" in url:
+                return found()
             shared = entry("2601.00001", "Light", category=asked[-1][0])
             return feed(shared, *(entry(f"2601.{ord(name[-1]):05}", name, category=name) for name in asked[-1]))
 
@@ -193,7 +242,11 @@ class TestDailyArxiv(unittest.TestCase):
         self.assertTrue(ctx.storage["2026-01-02"]["capped"])
 
     def test_empty_feed_and_failure_are_distinct(self):
-        self.assertEqual(self.collect(feed(), {})["data"]["papers"], [])
+        ctx = Context(fetch_metadata=lambda url, **_options: feed() if "rss." in url else found())
+        with self.assertRaisesRegex(ValueError, "no papers in your categories for a week"):
+            server.refresh(ctx, {})
+        ctx.scheduled = True
+        self.assertEqual((server.refresh(ctx, {})["new"], ctx.storage), (0, {}))
         for bad in (b"offline", b"<html/>", feed(entry("invalid", "Error"))):
             with self.assertRaises(ValueError):
                 self.collect(bad, {})
@@ -224,9 +277,9 @@ class TestDailyArxiv(unittest.TestCase):
     def test_marks_survive_expired_lists_and_refuse_bad_input(self):
         paper = {"id": "2601.12345", "title": "Matter", "abstract": "", "authors": [], "authorCount": 0, "categories": [],
                  "followed": [], "matches": []}
-        storage = {(date(2025, 12, 2) + timedelta(n)).isoformat(): {"papers": []} for n in range(60)}
-        ctx = Context(settings={}, fetch_metadata=lambda *_args, **_opts: feed(), storage=storage,
-                              now=datetime(2026, 1, 31), scheduled=False, dismiss=lambda _target: None)
+        storage = {(date(2025, 12, 2) + timedelta(n)).isoformat(): {"papers": [], "scanned": 5} for n in range(60)}
+        ctx = Context(settings={}, fetch_metadata=lambda *_args, **_opts: feed(entry("2601.12346", "Light"), day="2026-02-02"), storage=storage,
+                              now=datetime(2026, 2, 2, 12), scheduled=False, dismiss=lambda _target: None)
         server.mark(ctx, {"paper": paper, "saved": True})
         server.refresh(ctx, {})
         self.assertNotIn("2025-12-02", storage)
@@ -247,11 +300,17 @@ class TestDailyArxiv(unittest.TestCase):
                 server.validate({"categories": invalid})
         self.assertEqual(server.validate({"topics": [" optical tweezers ", "optical tweezers"]})["topics"],
                          ["optical tweezers"])
+        self.assertEqual(server.validate({"authors": ["Vladan Vuletić", "Vladan Vuletic", "Jian-Wei Pan", "Jianwei Pan"]})["authors"], ["Vladan Vuletić", "Jian-Wei Pan"])
         # A list can be as long as the reader likes, and so can an entry.
         for field in ("categories", "authors", "topics", "exclude", "libraryTitles"):
             many = [f"cs.A{n}" for n in range(1500)]
             self.assertEqual(server.validate({field: many})[field], many)
         self.assertEqual(server.validate({"topics": ["x" * 500]})["topics"], ["x" * 500])
+
+
+    def test_the_package_declares_every_action(self):
+        manifest = json.loads((Path(__file__).parent / "gamma.json").read_text(encoding="utf-8"))
+        self.assertEqual([action["id"] for action in manifest["actions"]], list(server.actions))
 
 
 class TestRecommendations(unittest.TestCase):
@@ -268,15 +327,23 @@ class TestRecommendations(unittest.TestCase):
         return self.raw
 
     def refresh(self, *items):
-        self.raw = feed(*items)
+        day = self.ctx.now.date().isoformat()
+        self.raw = feed(*items, day=day)
         server.refresh(self.ctx, {})
-        return self.ctx.storage[self.ctx.now.date().isoformat()]["papers"]
+        return self.ctx.storage[day]["papers"]
+
+    def chosen(self, *items):
+        """The papers that are there for a reason. The others only fill the feed, after them."""
+        papers = self.refresh(*items)
+        found = [paper for paper in papers if paper["followed"] or paper["matches"] or "recommendation" in paper]
+        self.assertEqual(papers[:len(found)], found)
+        return found
 
     def mark(self, paper, **changes):
         return server.mark(self.ctx, {"paper": paper, **changes})
 
     def tomorrow(self):
-        self.ctx.now = self.ctx.now.replace(day=self.ctx.now.day + 1)
+        self.ctx.now += timedelta(3 if self.ctx.now.weekday() == 4 else 1)   # the next weekday
 
     def test_likes_saves_and_removals_change_the_next_refresh(self):
         first, second = self.refresh(entry("2601.00002", "Optical tweezers", summary=""),
@@ -311,16 +378,17 @@ class TestRecommendations(unittest.TestCase):
                  entry("2601.00005", "Optical tweezers survey", "Tomás Levy"),
                  entry("2601.00006", "Optical lenses", "Jun Lee")]
         self.ctx.scheduled = True
-        papers = self.refresh(*items)
+        papers = self.chosen(*items)
         self.assertEqual(papers[0]["id"], "2601.00002")
         self.assertEqual({p["id"] for p in papers}, {"2601.00002", "2601.00003", "2601.00004"})
         discovery, = [p for p in papers if p["id"] == "2601.00003"]
         self.assertEqual(discovery["recommendation"]["source"], "followed")
         self.assertEqual(discovery["matches"], [])
         self.assertEqual(discovery["followed"], [])
-        self.assertEqual(self.notices, [("3 new papers", "2026-01-03")])
+        # The list has two that are followed, and one that only looks like it.
+        self.assertEqual(self.notices, [("2 new papers from what you follow", "2026-01-05")])
         self.ctx.settings["authors"] = []
-        self.assertEqual([p["id"] for p in self.refresh(*items)], ["2601.00004"])
+        self.assertEqual([p["id"] for p in self.chosen(*items)], ["2601.00004"])
 
     def test_a_second_close_paper_breaks_a_tie_without_hiding_other_interests(self):
         seed, other, extra = self.refresh(entry("2601.00003", "Optical tweezers", summary=""),
@@ -369,11 +437,11 @@ class TestRecommendations(unittest.TestCase):
         # A snapshot of a marked paper doesn't retain a personalized explanation.
         self.assertNotIn("recommendation", self.mark(paper, saved=True))
         self.assertEqual(self.refresh(exact)[1], paper)
-        self.assertEqual(self.notices[-1], ("1 new paper", "2026-01-02"))
+        self.assertEqual(self.notices, [("1 new paper from what you follow", "2026-01-02")])
         # What an earlier check of the day already listed is no news.
         self.refresh(exact)
-        self.refresh()
-        self.assertEqual(len(self.notices), 2)
+        self.refresh(entry("2601.00009", "Revised", kind="replace"))
+        self.assertEqual(len(self.notices), 1)
         self.ctx.settings["personalized"] = False
         self.assertEqual([p["id"] for p in self.refresh(related, exact)], ["2601.00002"])
         self.ctx.settings["topics"] = []
@@ -384,7 +452,7 @@ class TestRecommendations(unittest.TestCase):
     def test_library_titles_have_a_place_beside_the_settings(self):
         self.ctx.settings["topics"] = ["lattice"]
         related = entry("2601.00001", "Optical tweezers for imaging")
-        self.assertEqual(self.refresh(related), [])
+        self.assertEqual(self.chosen(related), [])
         server.titles(self.ctx, {"titles": [f"Title {n}" for n in range(2000)] + [" Optical  tweezers "]})
         self.assertEqual(self.refresh(related)[0]["recommendation"]["source"], "library")
         self.assertNotIn("libraryTitles", self.ctx.settings)
@@ -398,7 +466,7 @@ class TestRecommendations(unittest.TestCase):
             server.titles(self.ctx, {"titles": ["A"]})
         self.assertEqual(self.ctx.storage["titles"], newer)
 
-    def test_discoveries_are_limited_even_when_direct_matches_fill_the_feed(self):
+    def test_the_feed_leaves_room_for_discoveries_and_keeps_what_is_followed(self):
         seed, = self.refresh(entry("2601.00001", "Optical tweezers"))
         self.mark(seed, saved=True)
         self.tomorrow()
@@ -406,9 +474,21 @@ class TestRecommendations(unittest.TestCase):
         items = [entry(f"2601.{i:05}", "Optical tweezers for imaging", "Lee Kim") for i in range(2, 12)]
         items += [entry(f"2601.{i:05}", "Lattice review", "Li Yang") for i in range(12, 42)]
         result = self.refresh(*items)
-        self.assertEqual(len(result), 25)
-        self.assertEqual(sum(not p["matches"] for p in result), 5)
-        self.assertEqual(self.ctx.storage["2026-01-03"]["matched"], 40)
+        feed_of_day, rest = result[:25], result[25:]
+        # Half of the places are for others, as long as there are any.
+        self.assertEqual([i for i, p in enumerate(feed_of_day) if not p["matches"]], [4, 9, *range(14, 22)])
+        self.assertTrue(all(p["matches"] for p in rest))
+        self.assertEqual((len(rest), self.ctx.storage["2026-01-05"]["matched"], self.ctx.storage["2026-01-05"]["left"]), (15, 30, 15))
+
+    def test_a_broad_keyword_leaves_half_of_the_feed_and_a_longer_feed_starts_the_same(self):
+        self.ctx.settings["topics"] = ["light"]
+        items = [entry(f"2601.{i:05}", f"Light {i}" if i < 80 else f"Matter {i}") for i in range(200)]
+        first = [paper["id"] for paper in self.refresh(*items)[:25]]
+        self.assertEqual(sum(bool(paper["matches"]) for paper in self.ctx.storage["2026-01-02"]["papers"][:25]), 12)
+        server.refresh(self.ctx, {"more": True})
+        papers = self.ctx.storage["2026-01-02"]["papers"][:50]
+        self.assertEqual([paper["id"] for paper in papers[:25]], first)
+        self.assertEqual(sum(bool(paper["matches"]) for paper in papers), 24)
 
     def test_unrelated_papers_cannot_ride_on_a_single_word_or_name(self):
         seed, = self.refresh(entry("2601.00001", "Optical tweezers", "René Ross", summary=""))
@@ -422,7 +502,7 @@ class TestRecommendations(unittest.TestCase):
         self.assertEqual(papers["2601.00002"]["recommendation"], {"source": "liked", "author": "Rene Ross"})
         self.assertNotIn("recommendation", papers["2601.00004"])
         self.ctx.settings["topics"] = ["gravity"]
-        self.assertEqual([p["id"] for p in self.refresh(*items)], ["2601.00005"])
+        self.assertEqual([p["id"] for p in self.chosen(*items)], ["2601.00005"])
 
     def test_same_day_self_match_and_unknown_shelves_are_ignored(self):
         item = entry("2601.00001", "Optical tweezers")
@@ -432,7 +512,7 @@ class TestRecommendations(unittest.TestCase):
         self.ctx.storage["library/2602"] = {"dataVersion": 2, "entries": []}
         self.assertEqual(self.refresh(item), [paper])
         self.ctx.settings.update(topics=["lattice"], libraryTitles=["OPTICAL TWEEZERS"])
-        self.assertEqual(self.refresh(item), [])
+        self.assertEqual(self.chosen(item), [])
         self.assertEqual(self.ctx.storage["library/2602"]["dataVersion"], 2)
 
     def test_keyword_centrality_rarity_and_abstract_length(self):
@@ -455,7 +535,7 @@ class TestRecommendations(unittest.TestCase):
                  entry("2601.00004", "Pairing and physic models in C"),
                  entry("2601.00005", "AI for chemistry with C++"),
                  entry("2601.00006", "Optical", summary="tweezers")]
-        matched = {p["id"]: p["matches"] for p in self.refresh(*items)}
+        matched = {p["id"]: p["matches"] for p in self.chosen(*items)}
         self.assertEqual(matched, {"2601.00001": ["optical tweezers"], "2601.00002": ["optical tweezers"],
                                    "2601.00003": ["optical tweezers"], "2601.00005": ["AI", "C++"]})
         self.ctx.settings["personalized"] = False
@@ -472,21 +552,21 @@ class TestRecommendations(unittest.TestCase):
                  entry("2601.00005", "A survey of syndrome decoding"),
                  entry("2601.00006", "Optical control of atoms"),
                  entry("2601.00007", "Instruments", summary="We discuss syndrome decoding in passing.")]
-        paper, = self.refresh(*items)
+        paper, = self.chosen(*items)
         self.assertEqual(paper["id"], "2601.00004")
         self.assertEqual(paper["matches"], [])
         self.assertEqual(paper["recommendation"], {"source": "topic", "topic": "quantum error correction",
                                                     "terms": ["syndrome decoding"]})
         self.ctx.settings["topics"] = ["other topic"]
-        self.assertFalse(self.refresh(*items))
+        self.assertFalse(self.chosen(*items))
 
     def test_mutes_cover_keyword_variants_and_block_learning_from_hidden_papers(self):
         self.ctx.settings.update(topics=["quantum error correction"], exclude=["ion traps"])
         items = [entry("2601.00001", "Ion-trap devices", summary="Quantum error correction (QEC)."),
                  entry("2601.00002", "New QEC architectures")]
-        self.assertEqual(self.refresh(*items), [])
+        self.assertEqual(self.chosen(*items), [])
         self.ctx.settings["exclude"] = []
-        self.assertEqual(len(self.refresh(*items)), 2)
+        self.assertEqual(len(self.chosen(*items)), 2)
 
     def test_context_must_be_specific_and_close_to_the_keyword(self):
         self.ctx.settings["topics"] = ["ion traps"]
@@ -495,32 +575,32 @@ class TestRecommendations(unittest.TestCase):
             entry("2601.00002", "Confinement", summary="Ion traps need laser beams. We compare optical clocks."),
             entry("2601.00003", "Laser beams in astrophysics"),
             entry("2601.00004", "Optical clocks", summary="Laser beams are used here too.")]
-        self.assertEqual({p["id"] for p in self.refresh(*items)}, {"2601.00001", "2601.00002"})
+        self.assertEqual({p["id"] for p in self.chosen(*items)}, {"2601.00001", "2601.00002"})
 
     def test_explicit_acronym_evidence_can_work_in_either_direction(self):
         self.ctx.settings["topics"] = ["quantum error correction"]
         definition = entry("2601.00001", "Devices", summary="Quantum error correction (QEC) improves storage.")
         abbreviated = entry("2601.00002", "High fidelity QEC")
-        self.assertFalse(self.refresh(abbreviated))
-        papers = self.refresh(definition, abbreviated, entry("2601.00003", "Unknown qec string"))
+        self.assertFalse(self.chosen(abbreviated))
+        papers = self.chosen(definition, abbreviated, entry("2601.00003", "Unknown qec string"))
         self.assertEqual(len(papers), 2)
         self.assertEqual(next(p for p in papers if not p["matches"])["recommendation"]["terms"], ["QEC"])
         # A second, conflicting expansion disqualifies QEC as an inferred link.
         conflict = entry("2601.00004", "Quantum energy conversion (QEC)")
-        self.assertEqual([p["id"] for p in self.refresh(definition, abbreviated, conflict)], ["2601.00001"])
+        self.assertEqual([p["id"] for p in self.chosen(definition, abbreviated, conflict)], ["2601.00001"])
         self.ctx.settings["topics"] = ["LLM"]
-        papers = self.refresh(entry("2601.00005", "Pilot study", summary="Large language models (LLMs) for text."),
+        papers = self.chosen(entry("2601.00005", "Pilot study", summary="Large language models (LLMs) for text."),
                               entry("2601.00006", "Evaluating a large language model"))
         self.assertEqual(len(papers), 2)
         self.assertEqual(next(p for p in papers if not p["matches"])["recommendation"]["topic"], "LLM")
 
-    def test_keyword_discoveries_share_the_limit_and_leave_direct_matches_intact(self):
+    def test_keyword_discoveries_come_after_the_direct_match_they_learned_from(self):
         self.ctx.settings["topics"] = ["quantum error correction"]
         items = [entry("2601.00001", "Introduction to quantum error correction (QEC)")]
         items += [entry(f"2601.{i:05}", f"QEC detectors {i}") for i in range(2, 12)]
         papers = self.refresh(*items)
         self.assertEqual(papers[0]["matches"], ["quantum error correction"])
-        self.assertEqual(len(papers), 6)
+        self.assertEqual({p["recommendation"]["source"] for p in papers[1:]}, {"topic"})
         self.assertEqual(papers, self.refresh(*reversed(items)))
         self.ctx.settings["personalized"] = False
         self.assertEqual([p["id"] for p in self.refresh(*items)], ["2601.00001"])
@@ -559,7 +639,7 @@ def found(*papers, total=None):
 
 class TestDays(unittest.TestCase):
     def ask(self, raw, day, **given):
-        self.urls = []
+        self.urls = []   # the feed doesn't have that day
         ctx = Context(fetch_metadata=lambda url, **_options: self.urls.append(url) or raw, **given)
         return ctx, server.refresh(ctx, {"date": day})
 
@@ -594,23 +674,123 @@ class TestDays(unittest.TestCase):
         for day in ("2026-01-03", "2025-12-27", "2027-01-01", "yesterday", 5):
             with self.assertRaises(ValueError):
                 self.ask(found(), day)
-        self.assertFalse(getattr(self, "urls", None))
+            self.assertFalse(self.urls)
         # The search sometimes knows of papers it doesn't send.
         with self.assertRaises(ValueError):
             self.ask(found(total=40), "2025-12-30")
 
     def test_the_feed_says_which_day_it_is(self):
-        raw = feed(entry("2601.00001", "Light")).replace(b"<title>", b"<published>2026-01-01T00:00:00-05:00</published><title>")
+        raw = feed(entry("2601.00001", "Light"), day="2026-01-01")
         ctx = Context(fetch_metadata=lambda *_args, **_options: raw)   # already 2 January further east
         self.assertEqual(server.refresh(ctx, {})["date"], "2026-01-01")
         self.assertEqual(list(ctx.storage), ["2026-01-01"])
         self.assertEqual(server.refresh(ctx, {})["new"], 0)
 
     def test_an_old_day_is_kept_as_long_as_a_new_one(self):
-        storage = {(date(2025, 11, 3) + timedelta(n)).isoformat(): {"papers": []} for n in range(60)}
+        storage = {(date(2025, 11, 3) + timedelta(n)).isoformat(): {"papers": [], "scanned": 5} for n in range(60)}
         ctx, _ = self.ask(found(("2501.00001", "Light", ["Ada Li"])), "2025-01-15", storage=storage)
         self.assertIn("2025-01-15", ctx.storage)
         self.assertNotIn("2025-11-03", ctx.storage)
+
+    def test_a_weekend_leads_to_the_list_before(self):
+        """arXiv's feed is empty then. An older version kept an empty list for each of these days."""
+        asked = []
+
+        def fetch(url, **_options):
+            asked.append(url)
+            return feed() if "rss." in url else found(("2601.00001", "Light", ["Ada Li"]))
+        saturday = datetime(2026, 1, 3, 20, tzinfo=timezone.utc)
+        ctx = Context(now=saturday, fetch_metadata=fetch, settings={"authors": ["Bo Xu"]},
+                      storage={"2026-01-03": {"papers": [], "scanned": 0}, "2026-01-02": {"papers": [], "scanned": 133}})
+        self.assertEqual(server.refresh(ctx, {})["date"], "2026-01-02")
+        self.assertEqual(sorted(ctx.storage), ["2026-01-02"])
+        self.assertIn("202512311900 TO 202601011900", parse_qs(urlsplit(asked[1]).query)["search_query"][0])
+        # The daily check has nothing to do as long as nothing new is out.
+        asked.clear()
+        ctx.scheduled = True
+        self.assertEqual(server.refresh(ctx, {})["new"], 0)
+        self.assertEqual(len(asked), 1)
+
+    def test_an_evening_in_california_is_the_next_day_in_new_york(self):
+        monday = datetime(2026, 1, 5, 21, 30, tzinfo=timezone(timedelta(hours=-8)))
+        raw = {"rss": feed(*(entry(f"2601.{i:05}", "Light") for i in range(60)), day="2026-01-06"),
+               "api": found(*((f"2601.{i:05}", "Waves", ["Ada Li"]) for i in range(100, 160)))}
+        ctx = Context(now=monday, fetch_metadata=lambda url, **_options: raw["rss" if "rss." in url else "api"])
+        picks = lambda: {day: ctx.storage[day]["picks"] for day in server._days(ctx.storage)}
+        self.assertEqual(server.refresh(ctx, {})["date"], "2026-01-06")
+        self.assertEqual(server.refresh(ctx, {"date": "2026-01-05"})["date"], "2026-01-05")
+        server.refresh(ctx, {"date": "2026-01-06", "more": True})
+        self.assertEqual(picks(), {"2026-01-06": 50, "2026-01-05": 25})
+        server.refresh(ctx, {"date": "2026-01-05", "more": True})
+        self.assertEqual(picks(), {"2026-01-06": 50, "2026-01-05": 50})
+        with self.assertRaises(ValueError):
+            server.refresh(ctx, {"date": "2026-01-07"})
+
+    def test_a_weekend_after_a_holiday_leads_to_the_last_list_there_was(self):
+        def fetch(url, **_options):
+            if "rss." in url:
+                return feed()
+            thursday = "TO 202512311900" in parse_qs(urlsplit(url).query)["search_query"][0]
+            return found(*[("2512.00001", "Light", ["Ada Li"])] * thursday)
+        for scheduled in (False, True):
+            ctx = Context(now=datetime(2026, 1, 3, 20, tzinfo=timezone.utc), fetch_metadata=fetch, scheduled=scheduled, notify=lambda *_args, **_options: None)
+            self.assertEqual(server.refresh(ctx, {})["date"], "2026-01-01")
+            self.assertEqual(server.refresh(ctx, {})["new"], 0)
+            self.assertEqual(sorted(ctx.storage), ["2026-01-01"])
+
+    def test_a_first_list_without_new_papers_leads_to_the_one_before(self):
+        raw = {"rss": feed(entry("2601.00009", "Revised", kind="replace")), "api": found(("2512.00001", "Light", ["Ada Li"]))}
+        ctx = Context(fetch_metadata=lambda url, **_options: raw["rss" if "rss." in url else "api"])
+        self.assertEqual(server.refresh(ctx, {})["date"], "2026-01-01")
+
+    def test_a_list_dropped_on_the_way_does_not_come_back(self):
+        ctx = Context(settings={"authors": ["Ada Li"]}, fetch_metadata=lambda url, **_options: found(("2512.00001", "Light", ["Ada Li"])))
+        for day in ("2025-12-30", "2025-12-29", "2025-12-26"):
+            server.refresh(ctx, {"date": day})
+        store = ctx.save
+
+        def save(key, change):
+            if key == "2025-12-30" and "2025-12-26" in ctx.storage:
+                raise ValueError("Extension storage is full.")
+            store(key, change)
+        ctx.save, ctx.settings["topics"] = save, ["light"]
+        self.assertEqual(server.refresh(ctx, {"again": True})["lists"], 2)
+        self.assertEqual(sorted(ctx.storage), ["2025-12-29", "2025-12-30"])
+
+    def test_yesterdays_list_comes_from_the_feed_while_it_is_there(self):
+        """The feed has a few papers more than the search, which only knows when they were sent."""
+        raw = {"rss": feed(entry("2601.00001", "Light"), entry("2601.00002", "Waves"), day="2026-01-01"), "api": found(("2601.00001", "Light", ["Ada Li"]))}
+        ctx = Context(fetch_metadata=lambda url, **_options: raw["rss" if "rss." in url else "api"])
+        self.assertEqual(server.refresh(ctx, {"date": "2026-01-01"})["scanned"], 2)
+        self.assertEqual(server.refresh(ctx, {"date": "2025-12-31"})["scanned"], 1)
+
+    def test_older_lists_are_picked_again_for_what_is_followed_now(self):
+        days = {"202512301900": "2512.00031", "202512291900": "2512.00030"}
+        asked = []
+
+        def fetch(url, **_options):
+            if "rss." in url:
+                return feed(entry("2601.00001", "Light", "Bo Xu"))
+            asked.append(url)
+            return found(*((key, "Light", ["Bo Xu"]) for end, key in days.items() if end + "]" in parse_qs(urlsplit(url).query)["search_query"][0]))
+        ctx = Context(fetch_metadata=fetch, settings={"authors": ["Ada Li"], "exclude": ["survey"], "personalized": False})
+        for day in ("2026-01-02", "2025-12-31", "2025-12-30"):
+            server.refresh(ctx, {"date": day})
+        kept = lambda: {day: [paper["id"] for paper in ctx.storage[day]["papers"]] for day in server._days(ctx.storage)}
+        self.assertEqual(kept(), {"2026-01-02": [], "2025-12-31": [], "2025-12-30": []})
+        self.assertEqual(server.refresh(ctx, {"again": True}), {"lists": 0, "new": 0})
+        since = {day: ctx.storage[day]["since"] for day in kept()}
+        ctx.settings["authors"], ctx.now = ["Ada Li", "Bo Xu"], ctx.now + timedelta(hours=1)
+        self.assertEqual(server.refresh(ctx, {"again": True}), {"lists": 3, "new": 3})
+        self.assertEqual(kept(), {"2026-01-02": ["2601.00001"], "2025-12-31": ["2512.00031"], "2025-12-30": ["2512.00030"]})
+        self.assertEqual(since, {day: ctx.storage[day]["since"] for day in kept()})
+        # Fewer names, or more muted, leave the lists as good as they are.
+        asked.clear()
+        ctx.settings.update(authors=["Bo Xu"], exclude=["survey", "review"])
+        self.assertEqual(server.refresh(ctx, {"again": True})["lists"], 0)
+        server.link(ctx, {"people": {"Bo Xu": {"names": ["Robert Xu"]}}})
+        ctx.settings["exclude"] = ["survey"]
+        self.assertEqual((server.refresh(ctx, {"again": True})["lists"], len(asked)), (3, 2))
 
 
 class TestPeople(unittest.TestCase):
@@ -632,7 +812,7 @@ class TestPeople(unittest.TestCase):
         ctx = Context(settings={"authors": ["J. Pan"]})
         self.refresh(ctx, entry("2601.00001", "Light", ", ".join(names)))
         # The feed moved on. The stored byline still shows why the paper is here.
-        self.assertEqual([p["followed"] for p in self.refresh(ctx, entry("2601.00002", "Matter"))], [["J. Pan"]])
+        self.assertEqual([p["followed"] for p in self.refresh(ctx, entry("2601.00002", "Matter"))], [["J. Pan"], []])
 
     def test_names_as_authors_sign_them(self):
         for followed, name, same in (("Jian-Wei Pan", "Jianwei Pan", True), ("Eric Y. Ma", "Eric Ma", True), ("J. W. Pan", "Jian-Wei Pan", True),
@@ -640,7 +820,7 @@ class TestPeople(unittest.TestCase):
                                      ("Pan", "Jian-Wei Pan", True), ("Tomaž Prosen", r"Toma\v{z} Prosen", True), ("Piotr Sołtan", r"P. So{\l}tan", True),
                                      ("Søren Aas", r"S{\o}ren Aas", True), ("Mustafa Gündoğan", r"Mustafa G\"{u}ndo\u gan", True),
                                      ("Ada Li (Some Lab)", "Ada Li", True), ("(Some Lab)", "Ada Lab", False)):
-            self.assertEqual(server.follows(followed, name), same, (followed, name))
+            self.assertEqual(ranking.follows(followed, name), same, (followed, name))
 
     def test_follow_and_unfollow(self):
         ctx = Context(settings={"authors": ["J. Pan"], "exclude": ["survey"]})
@@ -655,6 +835,12 @@ class TestPeople(unittest.TestCase):
             self.assertEqual(server.follow(ctx, {"authors": [name], "remove": True})["authors"], left)
         with self.assertRaises(ValueError):
             server.follow(ctx, {})
+        # Someone who also signs with another given name.
+        ctx.settings["authors"] = ["Chris Monroe"]
+        server.link(ctx, {"people": {"Chris Monroe": {"names": ["Christopher Monroe"]}}})
+        self.assertEqual(server.follow(ctx, {"authors": ["Christopher R. Monroe"]})["authors"], ["Chris Monroe"])
+        self.assertNotIn("names", ctx.settings)
+        self.assertEqual(server.follow(ctx, {"authors": ["Christopher Monroe"], "remove": True})["authors"], [])
 
     def test_the_chat_marks_any_paper_by_id(self):
         asked = []
@@ -696,17 +882,17 @@ class TestPeople(unittest.TestCase):
         def paper(key, *authors):
             return {"id": key, "title": "Light", "abstract": "", "authors": list(authors), "authorCount": len(authors),
                     "categories": [], "followed": ["Someone Else"], "matches": []}
-        ctx = Context(settings={"authors": ["B. Xu", "Ada Li"]}, storage={
+        ctx = Context(settings={"authors": ["B. Xu", "Ada Li"], "topics": ["wave"]}, storage={
             "2026-01-01": {"papers": [paper("2512.00001", "Ada Li", "Bo Xu"), paper("2512.00002", "Cy Wu")]},
-            "2025-12-31": {"papers": [paper("2512.00001", "Ada Li", "Bo Xu"), paper("2512.00003", "Bo Xu")]}})
+            "2025-12-31": {"papers": [paper("2512.00001", "Ada Li", "Bo Xu"), paper("2512.00003", "Bo Xu"), {**paper("2512.00004", "Cy Wu"), "title": "Waves"}]}})
         rows = server.papers(ctx, {"list": "followed"})["papers"]
-        self.assertEqual([(row["id"], row["followed"], row["listed"]) for row in rows],
-                         [("2512.00001", ["B. Xu", "Ada Li"], "2026-01-01"), ("2512.00003", ["B. Xu"], "2025-12-31")])
+        self.assertEqual([(row["id"], row["followed"], row["keywords"], row["listed"]) for row in rows],
+                         [("2512.00001", ["B. Xu", "Ada Li"], [], "2026-01-01"), ("2512.00003", ["B. Xu"], [], "2025-12-31"), ("2512.00004", [], ["wave"], "2025-12-31")])
         rows = server.papers(ctx, {"list": "followed", "date": "2026-01-01"})["papers"]
         self.assertEqual([row["id"] for row in rows], ["2512.00001"])
         with self.assertRaisesRegex(ValueError, "no list for 2025-01-01"):
             server.papers(ctx, {"list": "followed", "date": "2025-01-01"})
-        ctx.settings["authors"] = []
+        ctx.settings.update(authors=[], topics=[])
         self.assertEqual(server.papers(ctx, {"list": "followed"})["found"], 0)
 
 
@@ -867,6 +1053,10 @@ def result(key, title, names, doi=""):
             f"<arxiv:doi>{doi}</arxiv:doi></entry>")
 
 
+def answered(rows):
+    return found(total=len(rows)).replace(b"<feed ", b'<feed xmlns:arxiv="http://arxiv.org/schemas/atom" ').replace(b"</feed>", "".join(rows).encode() + b"</feed>")
+
+
 class TestLibraryPapers(unittest.TestCase):
     """From a paper of the library to one on the saved list."""
 
@@ -974,9 +1164,14 @@ class TestProfiles(unittest.TestCase):
         ctx = Context()
         server.link(ctx, {"people": {" Ada  Li ": self.ADA, "Bo Yu": self.BO}})
         self.assertEqual(ctx.storage["people"], {"dataVersion": 1, "people": {"Ada Li": {"scholar": self.ADA}, "Bo Yu": {"scholar": self.BO}}})
-        server.link(ctx, {"people": {"Ada Li": self.BO, "Bo Yu": ""}})
-        self.assertEqual(ctx.storage["people"]["people"], {"Ada Li": {"scholar": self.BO}})
-        for wrong in (None, {}, [], {"": self.ADA}, {"Ada Li": "https://x"}, {"Ada Li": None}):
+        server.link(ctx, {"people": {"Ada Li": {"scholar": self.BO}, "Bo Yu": ""}})
+        self.assertEqual(ctx.storage["people"]["people"], {"Ada Li": {"scholar": self.BO, "state": "reader"}})
+        person = {"orcid": "0000-0002-1825-0097", "name": "Bo M. Yu", "about": "Lab", "names": ["Robert Yu"], "papers": 5, "state": "sure"}
+        server.link(ctx, {"people": {"Bo Yu": person, "Cy Wu": {}}})
+        self.assertEqual({name: ctx.storage["people"]["people"][name] for name in ("Bo Yu", "Cy Wu")},
+                         {"Bo Yu": {**{key: person[key] for key in ("orcid", "name", "about", "names")}, "state": "reader"}, "Cy Wu": {"state": "reader"}})
+        server.link(ctx, {"people": {"Bo Yu": "", "Cy Wu": ""}})
+        for wrong in (None, {}, [], {"": self.ADA}, {"Ada Li": "https://x"}, {"Ada Li": None}, {"Ada Li": {"orcid": "1"}}, {"Ada Li": {"names": "Ada"}}):
             with self.assertRaises(ValueError):
                 server.link(ctx, {"people": wrong})
         server.link(ctx, {"people": {f"Name {i}": self.ADA for i in range(500)}})
@@ -988,37 +1183,222 @@ class TestProfiles(unittest.TestCase):
             server.link(ctx, {"people": {"Ada Li": self.ADA}})
         self.assertEqual(ctx.storage["people"], newer)
 
-    def test_suggestions_have_the_name_and_a_profile(self):
-        def person(label, *profiles, aliases=(), about="physicist"):
-            return {"labels": {"en": {"value": label}}, "aliases": {"en": [{"value": name} for name in aliases]},
-                    "descriptions": {"en": {"value": about}} if about else [],
-                    "claims": {"P1960": [{"mainsnak": {"datavalue": {"value": value}} if value else {}} for value in profiles]}}
-        people = {"Q1": person("Ada Li", self.ADA), "Q2": person("A. M. L.", "", self.BO, aliases=["Ada M. Li"], about=""),
-                  "Q3": person("Adam Lind", self.ADA), "Q4": person("Ada Li", "not a profile")}
-        asked = []
 
-        def fetch(url, **_options):
-            query = {name: values[0] for name, values in parse_qs(urlsplit(url).query).items()}
-            asked.append(query)
-            return json.dumps({"entities": people} if query["action"] == "wbgetentities"
-                              else {"query": {"search": [{"title": key} for key in people]}}).encode()
-        ctx = Context(fetch_metadata=fetch)
-        self.assertEqual(server.profiles(ctx, {"name": "Ada Li", "language": "zh-CN"}), [
-            {"profile": self.ADA, "name": "Ada Li", "about": "physicist"}, {"profile": self.BO, "name": "A. M. L.", "about": ""}])
-        self.assertEqual((asked[0]["srsearch"], asked[1]["languages"]), ("Ada Li haswbstatement:P1960", "zh|en|mul"))
-        self.assertEqual(ctx.storage, {})   # only the reader links one
-        for name in (None, " "):
+
+class Web:
+    """arXiv, ORCID and Wikidata, over a few papers, records and people."""
+
+    def __init__(self, papers=(), records=(), entities=(), down=""):
+        self.papers, self.records, self.entities, self.asked = list(papers), {row[0]: row for row in records}, list(entities), []
+        self.down = down
+
+    def fetch(self, url, cache_seconds, **_options):
+        assert cache_seconds <= 60, "a bad answer would stay"
+        address = urlsplit(url)
+        if address.hostname == self.down:
+            raise ValueError(f"Could not read {address.hostname}. Check your connection and try again.")
+        query = {name: values[0] for name, values in parse_qs(address.query).items()}
+        self.asked.append((address.hostname, query.get("srsearch") or query.get("search_query") or query.get("q") or address.path))
+        if address.hostname == "export.arxiv.org":
+            forms = [form.split('"')[1] for form in query["search_query"].split("au:")[1:]]
+            fits = lambda names: any(ranking.follows(form, name) if " " in form else form == ranking._name(name)[-1] for form in forms for name in names)
+            rows = [(names, result(key, "Light", names, doi)) for key, names, doi, *elsewhere in self.papers
+                    if fits(names) and not (elsewhere and "cat:" in query["search_query"])][:int(query["max_results"])]
+            if sum(len(names) for names, _ in rows) > 5000:
+                raise ValueError("The metadata response is too large.")
+            return answered([row for _, row in rows])
+        if address.hostname == "pub.orcid.org":
+            if "/expanded-search" not in address.path:
+                orcid, part = address.path.split("/")[-2:]
+                _, _, works, employer = self.records[orcid]
+                return " ".join(works).encode() if part == "works" else f"""<a:activities-summary xmlns:a="http://www.orcid.org/ns/activities"
+                    xmlns:e="http://www.orcid.org/ns/employment" xmlns:common="http://www.orcid.org/ns/common"><e:employment-summary>
+                    <common:organization><common:name>{employer}</common:name></common:organization></e:employment-summary></a:activities-summary>""".encode()
+            if "family-name:" in query["q"]:
+                hits = [row for row in self.records.values() if row[1].split()[-1] == query["q"].split('"')[1]]
+            else:
+                hits = [row for row in self.records.values() if row[0] in query["q"] or any(f'"{work}"' in query["q"] for work in row[2])]
+            rows = "".join(f"<s:expanded-result><s:orcid-id>{row[0]}</s:orcid-id><s:given-names>{row[1].rsplit(' ', 1)[0]}</s:given-names>"
+                           f"<s:family-names>{row[1].split()[-1]}</s:family-names><s:institution-name>{row[3]}</s:institution-name></s:expanded-result>" for row in hits)
+            return f'<s:expanded-search xmlns:s="http://www.orcid.org/ns/expanded-search" num-found="{len(hits)}">{rows}</s:expanded-search>'.encode()
+        if query["action"] == "query":
+            hits = [i for i, person in enumerate(self.entities) if any(word in query["srsearch"] for word in (
+                *(name for name in person["names"]), *(f"P496={key}" for key in person["orcids"]), "P1960=" + (person["scholar"] or "-")))]
+            return json.dumps({"query": {"search": [{"title": f"Q{i}"} for i in hits]}}).encode()
+        claims = lambda values: [{"mainsnak": {"datavalue": {"value": value}} if value else {}} for value in values]
+        return json.dumps({"entities": {key: {
+            "labels": {"en": {"value": person["names"][0]}}, "aliases": {"en": [{"value": name} for name in person["names"][1:]]} if person["names"][1:] else [],
+            "descriptions": {"en": {"value": person["about"]}} if person["about"] else [], "claims": {"P496": claims(person["orcids"]), "P1960": claims([person["scholar"]])}}
+            for key in query["ids"].split("|") for person in [self.entities[int(key[1:])]]}}).encode()
+
+
+def entity(*names, orcids=(), scholar="", about="physicist"):
+    return {"names": names, "orcids": list(orcids), "scholar": scholar, "about": about}
+
+
+class TestIdentify(unittest.TestCase):
+    ONE, TWO, THREE = (f"0000-0000-0000-000{n}" for n in (1, 2, 3))
+    SCHOLAR = "AbCdEfGhIjKl"
+
+    def ask(self, web, *names, **given):
+        self.ctx = Context(fetch_metadata=web.fetch, **given)
+        return server.identify(self.ctx, {"names": list(names)})
+
+    @staticmethod
+    def works(name, count, start=1, published=True):
+        return [(f"2601.{n:05}", [name, "Zoe Yu"], f"10.1/{n}" if published else "") for n in range(start, start + count)]
+
+    def test_papers_lead_to_the_person_and_to_the_scholar_profile(self):
+        web = Web(self.works("Ada Li", 8), [(self.ONE, "Ada Li", ["10.1/1", "10.1/2"], "North Lab")],
+                  [entity("Ada Li", "Ada Maria Li", "Adaline Li", orcids=[self.ONE], scholar=self.SCHOLAR)])
+        found = self.ask(web, "Ada Li")["Ada Li"]
+        self.assertEqual({key: found[key] for key in ("state", "name", "about", "orcid", "scholar", "names")}, {
+            "state": "sure", "name": "Ada Li", "about": "North Lab · physicist", "orcid": self.ONE, "scholar": self.SCHOLAR, "names": ["Adaline Li"]})
+        self.assertEqual(self.ctx.storage["people"], {"dataVersion": 1, "people": {"Ada Li": found}})
+        self.assertFalse([host for host, _ in web.asked if "google" in host])
+
+    def test_a_common_name_needs_most_papers_or_the_affiliation(self):
+        def records(papers):
+            return [(self.ONE, "Ada Li", [f"10.1/{n}" for n in range(1, papers + 1)], "North Lab"), (self.TWO, "Ada Li", ["10.1/9"], "South College"),
+                    *((f"0000-0000-0000-10{n:02}", "Ada Li", [], "Elsewhere") for n in range(4))]
+        options = self.ask(Web(self.works("Ada Li", 20), records(6)), "Ada Li")["Ada Li"]
+        self.assertEqual((options["state"], [(row["about"], row["claims"]) for row in options["options"]]),
+                         ("check", [("North Lab", [6, 20]), ("South College", [1, 20])]))
+        self.assertEqual(options["latest"]["id"], "2601.00001")
+        self.assertEqual(self.ask(Web(self.works("Ada Li", 20), records(12)), "Ada Li")["Ada Li"]["orcid"], self.ONE)
+        found = self.ask(Web(self.works("Ada Li", 20), records(6)), "Ada Li (South College)")["Ada Li (South College)"]
+        self.assertEqual((found["state"], found["orcid"]), ("sure", self.TWO))
+
+    def test_another_spelling_is_a_question_for_the_reader(self):
+        web = Web(self.works("Christopher Monroe", 9) + self.works("Chris Monroe", 1, 50), [(self.ONE, "Christopher Monroe", ["10.1/3"], "North Lab")],
+                  [entity("Chris Monroe", scholar=self.SCHOLAR, about="singer")])
+        found = self.ask(web, "Chris Monroe")["Chris Monroe"]
+        self.assertEqual(found["state"], "check")
+        self.assertEqual([(row["signed"], row["papers"], row["names"], row.get("orcid")) for row in found["options"] if "signed" in row],
+                         [("Christopher Monroe", 9, ["Christopher Monroe"], self.ONE)])
+        # Someone on Wikidata who signs like this is only a suggestion.
+        self.assertIn((self.SCHOLAR, "singer"), [(row.get("scholar"), row["about"]) for row in found["options"]])
+
+    def test_a_common_name_without_journals_needs_a_clear_lead(self):
+        others = [(f"0000-0000-0000-10{n:02}", "Ada Li", [], "Elsewhere") for n in range(4)]
+        def ask(*claimed):
+            records = [(orcid, "Ada Li", [f"2601.{n:05}" for n in papers], lab) for orcid, papers, lab in zip((self.ONE, self.TWO), claimed, ("North Lab", "South College"))]
+            return self.ask(Web(self.works("Ada Li", 25, published=False), records + others), "Ada Li")["Ada Li"]
+        self.assertEqual([row["claims"] for row in ask(range(1, 4), range(4, 7))["options"]], [[3, 25], [3, 25]])
+        self.assertEqual(ask(range(1, 9), range(9, 14))["state"], "check")
+        self.assertEqual(ask(range(1, 13), range(13, 15))["orcid"], self.ONE)
+
+    def test_a_namesake_with_the_same_initial_is_somebody_else(self):
+        self.assertFalse(people._same("Yuxiang Zhong", ["Yan Zhong", "Y. Zhong"]))
+        for name, names in (("Yan Zhong", ["Yan Zhong", "Y. Zhong"]), ("Y. Zhong", ["Yan Zhong"]), ("Yan Zhong", ["Y. Zhong"]), ("Bill Smith", ["William Smith", "Bill Smith"])):
+            self.assertTrue(people._same(name, names), name)
+
+    def test_a_place_is_a_name_or_its_initials(self):
+        for place, text in (("nist", "National Institute of Standards and Technology"), ("mit", "Massachusetts Institute of Technology"), ("eth", "ETH Z\u00fcrich"),
+                            ("google", "Google (United States)"), ("harvard", "Harvard University")):
+            self.assertTrue(people._at(place, [text]), place)
+        for place, text in (("nist", "Ministry of Education"), ("eth", "Netherlands"), ("mit", "Smithsonian"), ("ucl", "Nuclear Institute")):
+            self.assertFalse(people._at(place, [text]), place)
+        # Most papers say one, the place another.
+        records = [(self.ONE, "Ada Li", [f"10.1/{n}" for n in range(1, 20)], "North Lab"), (self.TWO, "Ada Li", ["10.1/20"], "South College")]
+        web = Web(self.works("Ada Li", 20), records)
+        self.assertEqual(self.ask(web, "Ada Li (South College)")["Ada Li (South College)"]["state"], "check")
+        for name in ("Ada Li", "Ada Li (North Lab)", "Ada Li (Elsewhere)"):
+            self.assertEqual(self.ask(web, name)[name]["orcid"], self.ONE)
+
+    def test_a_namesake_in_another_field_is_a_question(self):
+        mine = self.works("Ada Li", 3)
+        web = Web(mine + [(*row, "q-bio") for row in self.works("Ada Li", 30, 50)], [(self.ONE, "Ada Li", ["10.1/60"], "School of Nursing")])
+        found = self.ask(web, "Ada Li")["Ada Li"]
+        self.assertEqual((found["state"], found["latest"]["id"], found["options"][0]["about"]), ("check", "2601.00001", "School of Nursing"))
+        web.records = {self.ONE: (self.ONE, "Ada Li", ["10.1/2", "10.1/60"], "North Lab")}
+        self.assertEqual(self.ask(web, "Ada Li")["Ada Li"]["state"], "sure")
+        web.papers = web.papers[3:]   # nothing in these categories, so no sign of anybody else
+        self.assertEqual(self.ask(web, "Ada Li")["Ada Li"]["state"], "sure")
+
+    def test_one_of_a_huge_collaboration_does_not_spoil_the_others(self):
+        crowd = [(f"2602.{n:05}", ["Roel Aaij", *["Cy Wu"] * 999], "") for n in range(30)]
+        web = Web(crowd + self.works("Ada Li", 8), [(self.ONE, "Ada Li", ["10.1/1"], "North Lab")])
+        found = self.ask(web, "Ada Li", "Roel Aaij", "Bo Xu")
+        self.assertEqual({name: person["state"] for name, person in found.items()}, {"Ada Li": "sure", "Roel Aaij": "papers", "Bo Xu": "none"})
+
+    def test_without_wikidata_orcid_still_tells(self):
+        web = Web(self.works("Ada Li", 8) + self.works("Bo Xu", 8, 20), [(self.ONE, "Ada Li", ["10.1/1"], "North Lab")], down="www.wikidata.org")
+        found = self.ask(web, "Ada Li", "Bo Xu", "Cy Wu")
+        self.assertEqual({name: (person["state"], person.get("partial")) for name, person in found.items()},
+                         {"Ada Li": ("sure", True), "Bo Xu": ("papers", True), "Cy Wu": ("none", None)})
+        self.assertEqual(found["Ada Li"]["orcid"], self.ONE)
+
+    def test_unknown_people(self):
+        found = self.ask(Web(self.works("Ada Li", 6, published=False)), "Ada Li", "Nobody Here", "\u674e\u96f7")
+        self.assertEqual({name: person["state"] for name, person in found.items()}, {"Ada Li": "papers", "Nobody Here": "none", "\u674e\u96f7": "none"})
+
+    def test_what_the_reader_says_stays(self):
+        web = Web(self.works("Ada Li", 8), [(self.ONE, "Ada Li", ["10.1/1"], "North Lab")])
+        ctx = Context(fetch_metadata=web.fetch)
+        mine = {"scholar": self.SCHOLAR, "state": "reader"}
+        search = server._search
+
+        def meanwhile(*args, **query):
+            server.link(ctx, {"people": {"Ada Li": {"scholar": self.SCHOLAR}}})
+            return search(*args, **query)
+        with patch.object(server, "_search", meanwhile):
+            self.assertEqual(server.identify(ctx, {"names": ["Ada Li"]}), {"Ada Li": mine})
+        self.assertEqual(ctx.storage["people"]["people"]["Ada Li"], mine)
+        # A later search for many leaves it alone too, also when they said that it is nobody.
+        for said in (mine, {"state": "reader"}):
+            server.link(ctx, {"people": {"Ada Li": said}})
+            self.assertEqual(server.identify(ctx, {"names": ["Bo Xu", "Ada Li"]}), {"Bo Xu": {"state": "none"}, "Ada Li": said})
+            self.assertEqual(ctx.storage["people"]["people"]["Ada Li"], said)
+        # Only when they ask again for this name, the search may answer.
+        self.assertEqual(server.identify(ctx, {"names": ["Ada Li"], "again": True})["Ada Li"], ctx.storage["people"]["people"]["Ada Li"])
+        found = ctx.storage["people"]["people"]["Ada Li"]
+        self.assertEqual((found["state"], found["latest"]["id"]), ("sure", "2601.00001"))
+        # The paper stays beside what the reader says next, to tell who this is.
+        self.assertEqual(server.link(ctx, {"people": {"Ada Li": {"scholar": self.SCHOLAR}, "Bo Xu": ""}}), {"Ada Li": {**mine, "latest": found["latest"]}, "Bo Xu": None})
+
+    def test_a_profile_from_before_version_07_leads_to_the_other_names(self):
+        web = Web(self.works("Ada Li", 8), [(self.ONE, "Adaline Li", [], "North Lab"), (self.TWO, "Ada Li", ["10.1/1"], "South College")],
+                  [entity("Ada Li", orcids=[self.ONE], scholar=self.SCHOLAR)])
+        ctx = Context(fetch_metadata=web.fetch, storage={"people": {"dataVersion": 1, "people": {"Ada Li": {"scholar": self.SCHOLAR}}}})
+        found = server.identify(ctx, {"names": ["Ada Li", "Bo Xu"]})
+        self.assertEqual((found["Ada Li"]["scholar"], found["Ada Li"]["names"], found["Ada Li"]["state"]), (self.SCHOLAR, ["Adaline Li"], "reader"))
+        self.assertEqual(found["Bo Xu"]["state"], "none")
+
+    def test_categories_that_are_not_saved_yet(self):
+        web = Web(self.works("Ada Li", 8))
+        server.identify(Context(fetch_metadata=web.fetch), {"names": ["Ada Li"], "categories": ["cs.LG"]})
+        self.assertIn("(cat:cs.LG)", web.asked[0][1])
+        with self.assertRaises(ValueError):
+            server.identify(Context(fetch_metadata=web.fetch), {"names": ["Ada Li"], "categories": ["?"]})
+
+    def test_a_profile_the_reader_names(self):
+        web = Web(records=[(self.ONE, "Adaline Li", [], "North Lab")], entities=[entity("Ada Li", orcids=[self.ONE], scholar=self.SCHOLAR)])
+        ctx = Context(fetch_metadata=web.fetch)
+        for profile in (self.ONE, self.SCHOLAR):
+            person = server.identify(ctx, {"names": ["Ada Li"], "profile": profile})["Ada Li"]
+            self.assertEqual((person["state"], person["orcid"], person["scholar"], person["names"]), ("reader", self.ONE, self.SCHOLAR, ["Adaline Li"]))
+        # Without Wikidata the link alone counts.
+        ctx.fetch_metadata = lambda url, **_options: b"offline"
+        self.assertEqual(server.identify(ctx, {"names": ["Bo Xu"], "profile": self.SCHOLAR})["Bo Xu"],
+                         {"name": "Bo Xu", "scholar": self.SCHOLAR, "state": "reader"})
+        ctx.fetch_metadata = web.fetch
+        for wrong in (self.THREE, "https://example.org", 5):
             with self.assertRaises(ValueError):
-                server.profiles(ctx, {"name": name})
-        ctx.fetch_metadata = lambda url, **_options: b'{"error": {}}'
-        with self.assertRaisesRegex(ValueError, "Wikidata gave no usable"):
-            server.profiles(ctx, {"name": "Ada Li"})
+                server.identify(ctx, {"names": ["Ada Li"], "profile": wrong})
 
-        def refused(url, **_options):
-            raise ValueError("Could not read www.wikidata.org.")
-        ctx.fetch_metadata = refused
-        with self.assertRaisesRegex(ValueError, "Could not read .* paste the link"):
-            server.profiles(ctx, {"name": "Ada Li"})
+    def test_nothing_is_kept_after_a_failure_or_a_bad_request(self):
+        ctx = Context(fetch_metadata=lambda url, **_options: answered([result("2601.00001", "Light", ["Ada Li"])]) if "export.arxiv.org" in url else b"offline")
+        for names in (["Ada Li"], [], ["A"] * 0, [f"Name {n}" for n in range(11)], "Ada Li"):
+            with self.assertRaises(ValueError):
+                server.identify(ctx, {"names": names})
+        self.assertEqual(ctx.storage, {})
+
+    def test_forms_for_arxiv(self):
+        self.assertEqual(people._forms("Jian-Wei Pan (Some Lab)"), ["jian-wei pan", "jianwei pan"])
+        self.assertEqual(people._forms("Eric Y. Ma"), ["eric y ma", "eric ma"])
+        self.assertEqual(people._forms("Vladan Vuleti\u0107"), ["vladan vuletic"])
+        self.assertEqual(people._forms("\u674e\u96f7"), [])
 
 
 if __name__ == "__main__":

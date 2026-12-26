@@ -1,7 +1,7 @@
 // node --test : how texts from arXiv are drawn, and what an export holds.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { addWords, arxivNumber, collectData, cslPapers, excerpt, explanation, follower, holdsFigure, libraryTitles, loadExport, lookUp, nextWeekday, plain, profileIn, profiles, quoted, readExport, same, typeset } from "./ui.js";
+import DailyArxiv, { addWords, arxivNumber, collectData, comesOut, corresponding, covers, cslPapers, distinct, excerpt, explanation, follower, holdsFigure, keywords, libraryTitles, loadExport, lookUp, nextWeekday, orcidIn, plain, profileIn, profiles, quoted, readExport, same, signers, standing, typeset } from "./ui.js";
 
 const h = (type, props, ...children) => ({ type, props: { children: children.length > 1 ? children : children[0] } });
 // Marks superscripts, subscripts and letters in a formula, e.g. ^{2} and /x/.
@@ -95,8 +95,11 @@ test("the export holds the choices of the reader and nothing arXiv has", async (
     preferences: { categories: ["quant-ph"], authors: ["Ada Li"], zone: "UTC", schedules: { refresh: "0 8 * * *" } },
     papers: [{ id: "2612.00001", title: "Kept", liked: "2026-12-24T08:00:00+00:00" }],
   });
-  values.people = { dataVersion: 1, people: { "Ada Li": { scholar: "AbCdEfGhIjKl" } } };
-  assert.deepEqual((await collectData(gamma)).profiles, { "Ada Li": "AbCdEfGhIjKl" });
+  const ada = { scholar: "AbCdEfGhIjKl", orcid: "0000-0002-1825-0097", name: "Ada M. Li", about: "Lab", names: ["Adaline Li"] };
+  values.people = { dataVersion: 1, people: { "Ada Li": { ...ada, state: "sure", latest: { id: "2612.00001", title: "Kept" } }, "Bo Yu": { scholar: "AbCdEfGhIjKl" },
+    "Cy Wu": { state: "check", options: [ada] }, "Di Xu": { state: "none" }, "Ed Ma": { state: "reader" } } };
+  // Only who somebody is, not what is still open.
+  assert.deepEqual(JSON.parse(JSON.stringify((await collectData(gamma)).people)), { "Ada Li": ada, "Bo Yu": { scholar: "AbCdEfGhIjKl" } });
   values.people.dataVersion = 2;
   await assert.rejects(collectData(gamma), /newer Daily arXiv/);
   values.people.dataVersion = 1;
@@ -127,7 +130,16 @@ test("a file loads in parts, the first format too, and replaces the preferences 
   const people = { "Ada Li": "https://scholar.google.com/citations?user=AbCdEfGhIjKl", "Bo Yu": null, "Mei Yu": "none" };
   await loadExport(gamma, readExport(JSON.stringify({ ...data, papers: papers.slice(0, 1), profiles: people })), true, "zh");
   assert.deepEqual(calls.map(([name]) => name), ["link", "restore", "configure"], "what can be refused comes before the papers");
-  assert.deepEqual(calls[0][1], { people: { "Ada Li": "AbCdEfGhIjKl" } });
+  const person = (more) => ({ scholar: "", orcid: "", name: "", about: "", names: [], ...more });
+  assert.deepEqual(calls[0][1], { people: { "Ada Li": "AbCdEfGhIjKl" } }, "nobody looked for other names yet");
+  // The profile joins what is known here. It takes the place of another one, and changes nothing that is the same.
+  const kept = { orcid: "0000-0002-1825-0097", names: ["Adaline Li"], state: "sure" };
+  gamma.storage.get = async (key) => key === "people" ? { dataVersion: 1, people: { "Ada Li": kept, "Bo Yu": { ...kept, scholar: "BBBBBBBBBBBJ" }, "Cy Wu": { ...kept, scholar: "CCCCCCCCCCCJ" } } } : { dataVersion: 1, titles: ["Kept"] };
+  calls.length = 0;
+  await loadExport(gamma, readExport(JSON.stringify({ ...data, profiles: { "Ada Li": "AbCdEfGhIjKl", "Bo Yu": "AbCdEfGhIjKl", "Cy Wu": "CCCCCCCCCCCJ" } })), false, "zh");
+  assert.deepEqual(calls[0], ["link", { people: { "Ada Li": { ...kept, scholar: "AbCdEfGhIjKl" }, "Bo Yu": "AbCdEfGhIjKl" } }]);
+  const file = readExport(JSON.stringify({ ...current, people: { "Ada Li": { orcid: "0000-0002-1825-0097", names: ["Adaline Li", 5], about: "Lab" }, "Bo Yu": { orcid: "1" }, "Cy Wu": null, " ": { names: ["Cy"] } } }));
+  assert.deepEqual(file.people, { "Ada Li": person({ orcid: "0000-0002-1825-0097", names: ["Adaline Li"], about: "Lab" }) });
   // Titles that version 0.6 kept among the settings make room there.
   calls.length = 0;
   gamma.getState = async () => ({ settings: { libraryTitles: ["Mine"] } });
@@ -172,6 +184,7 @@ test("reading a page stops after its first whole figure", () => {
 test("a list of names splits at any comma, line or tab and keeps each once", () => {
   assert.deepEqual(addWords(["Jun Ye"], " Ada  Li,jun ye，Mei Yu;Leo Diaz\n\tAna Chen、, "), ["Jun Ye", "Ada Li", "Mei Yu", "Leo Diaz", "Ana Chen"]);
   assert.deepEqual(addWords(["Jun Ye"], " , "), ["Jun Ye"]);
+  assert.deepEqual(addWords(["Vladan Vuletić"], "vladan vuletic, Vladan Vuletic\u0301"), ["Vladan Vuletić"], "with or without the accent");
 });
 
 test("an arXiv number is read from ids, links, DOIs and file names, without its version", () => {
@@ -215,7 +228,172 @@ test("a profile is read from its link, and its photo never goes to a mere namesa
   assert.equal(profileIn("https://scholar.google.com/citations?hl=en&user=AbCd-fGh_jKl&view_op=list_works"), "AbCd-fGh_jKl");
   assert.equal(profileIn(" AbCd-fGh_jKl "), "AbCd-fGh_jKl");
   for (const value of ["", "https://scholar.google.com/citations?user=short", "https://scholar.google.com/citations?user=AbCdEfGhIjKlM", "Ada Lovelace"]) assert.equal(profileIn(value), "", value);
-  const { linked, linkedAs } = profiles({ "Ada M. Li": { scholar: "ada" }, "J. Ye": { scholar: "ye" } });
-  assert.deepEqual(["Ada Li", "J. Ye", "Bo Li"].map(linkedAs), ["Ada M. Li", "J. Ye", ""], "a link is removed under the name it has");
-  assert.deepEqual(["Ada M. Li", "Ada Li", "J. Ye", "Jun Ye", "A. Li", "Bo Li", "constructor"].map(linked), ["ada", "ada", "ye", "", "", "", ""]);
+  const { linked } = profiles({ "Ada M. Li": { scholar: "ada", names: ["Adaline Li"] }, "J. Ye": { scholar: "ye" }, "Cy Wu": { state: "check", options: [{ scholar: "wu" }] } });
+  assert.deepEqual(["Ada M. Li", "Ada Li", "Adaline Li", "J. Ye", "Jun Ye", "A. Li", "Bo Li", "Cy Wu", "constructor"].map(linked), ["ada", "ada", "ada", "ye", "", "", "", "", ""]);
+  for (const value of ["0000-0002-1825-009X", " https://orcid.org/0000-0002-1825-009x ", "orcid.org/0000-0002-1825-009X/"]) assert.equal(orcidIn(value), "0000-0002-1825-009X", value);
+  for (const value of ["", "0000-0002-1825", "https://example.org/0000-0002-1825-0097", "Ada Li"]) assert.equal(orcidIn(value), "", value);
+});
+
+test("a name is new, to check, known, missing or left alone", () => {
+  assert.deepEqual([undefined, { state: "check", options: [{}] }, { state: "sure", orcid: "1" }, { scholar: "2" }, { scholar: "2", state: "reader" }, { state: "papers" }, { state: "none" }, { state: "reader" }].map(standing),
+    ["new", "check", "known", "new", "known", "missing", "missing", "alone"]);
+});
+
+test("an author in two spellings is one, as on the server", () => {
+  assert.deepEqual(distinct(["Jian-Wei Pan", "Jianwei Pan", "Sergio Boixo (Google)", "Sergio Boixo", "Vladan Vuletić", "Vladan Vuletic", "A. Li", "Ada Li", "李雷", "?"]),
+    ["Jian-Wei Pan", "Sergio Boixo (Google)", "Vladan Vuletić", "A. Li", "Ada Li", "李雷", "?"]);
+  const find = follower(["Eva Weiss", "Karl Strauß"]);
+  assert.deepEqual([String.raw`Eva Wei{\ss}`, "Eva Weiß", "K. Strauss", "Eva Weis"].map(find), ["Eva Weiss", "Eva Weiss", "Karl Strauß", undefined]);
+});
+
+test("a followed person counts under every name they sign with", () => {
+  const find = follower(["Chris Monroe", "Ada Li"], { "Chris Monroe": { names: ["Christopher Monroe"] } });
+  assert.deepEqual(["Christopher R. Monroe", "Chris Monroe", "Ada Li", "Cy Monroe"].map(find), ["Chris Monroe", "Chris Monroe", "Ada Li", undefined]);
+});
+
+test("keywords match as on the server", () => {
+  const found = (topics, title, abstract = "", variants = true) => keywords(topics, variants)({ title, abstract });
+  for (const [topic, text, expected] of [["optical tweezers", "An Optical-tweezer array", true], ["optical tweezers", "Optical–tweezers", true], ["AI", "Pairing", false], ["AI", "AI for all", true], ["AI", "AIs", false],
+    ["LLMs", "An LLM", true], ["C++", "in C++.", true], ["C++", "in C", false], ["physics", "a physic model", false], ["U(1)", "with u(1) symmetry", true], ["Schrödinger cat", "Schrodinger cats", true], ["gas", "gases", false],
+    ["qubit", "qubits", true], ["cavity_qed", "cavity_qed", true], ["Rydberg atom", "rydberg  atoms", false]]) {
+    assert.deepEqual(found([topic], text), expected ? [topic] : [], topic + " / " + text);
+    assert.deepEqual(found([topic], "Light", text), expected ? [topic] : [], topic + " / " + text);
+  }
+  assert.deepEqual(found(["optical tweezers"], "Optical-tweezer array", "", false), []);
+  assert.deepEqual(found(["optical tweezers"], "Optical", "tweezers"), [], "not across the title and the abstract");
+});
+
+test("a list is out of date once more is followed, not less", () => {
+  const settings = { categories: ["quant-ph", "cs.LG"], authors: ["Ada Li"], topics: ["light"], exclude: ["survey"] };
+  const list = { categories: ["cs.LG", "quant-ph"], made: { authors: ["Ada Li", "Bo Xu"], topics: ["light", "waves"], exclude: [] } };
+  assert.equal(covers(list, settings, {}), true);
+  assert.equal(covers({ categories: list.categories }, settings, {}), false, "from before version 0.7");
+  for (const change of [{ authors: ["Ada Li", "Cy Wu"] }, { topics: ["ions"] }, { categories: ["quant-ph"] }]) assert.equal(covers(list, { ...settings, ...change }, {}), false, JSON.stringify(change));
+  assert.equal(covers({ ...list, made: { ...list.made, exclude: ["ions"] } }, settings, {}), false, "what was muted is missing");
+  assert.equal(covers(list, settings, { "Ada Li": { names: ["Adaline Li"] } }), false);
+  assert.equal(covers({ ...list, made: { ...list.made, authors: ["Ada Li", "Adaline Li"] } }, settings, { "Ada Li": { names: ["Adaline Li"] } }), true);
+});
+
+test("the head of the group signs a paper", () => {
+  const authors = ["Ada Li", "Bo Xu", "Cy Wu", "Di Ma"], sign = (followed, mail) => { const { lead, second } = signers({ authors }, follower(followed), mail); return [lead, second]; };
+  assert.deepEqual(sign([]), ["Di Ma", "Ada Li"]);
+  assert.deepEqual(sign([], ["Cy Wu"]), ["Cy Wu", "Ada Li"]);
+  assert.deepEqual(sign([], ["Ada Li"]), ["Di Ma", "Ada Li"], "the first author often answers the letters");
+  assert.deepEqual(sign(["B. Xu"], ["Cy Wu"]), ["Bo Xu", "Cy Wu"]);
+  assert.deepEqual(sign(["B. Xu", "Di Ma"]), ["Di Ma", "Ada Li"]);
+  assert.deepEqual(signers({ authors: ["Ada Li"] }, follower([])), { lead: "Ada Li", second: undefined });
+  assert.deepEqual(signers({ authors: [] }, follower(["Ada Li"])), { lead: undefined, second: undefined });
+});
+
+test("the corresponding author is named, or one of few with an address", () => {
+  const authors = ["Ada Li", "Bo Xu", "Cy Wu"], creator = (name, more) => ({ name, said: false, mail: false, ...more });
+  const all = (more) => authors.map((name, i) => creator(name, more[i]));
+  assert.deepEqual(corresponding(authors, all([{ mail: true }, {}, { said: true }]), []), { names: ["Cy Wu"], said: true });
+  assert.deepEqual(corresponding(authors, all([{}, {}, { mail: true }]), []), { names: ["Cy Wu"], said: false });
+  assert.deepEqual(corresponding(authors, all([{ mail: true }, { mail: true }, { mail: true }]), []).names, []);
+  assert.deepEqual(corresponding(authors, all([]), ["Equal contribution of Ada Li", "Corresponding author: Bo Xu"]), { names: ["Bo Xu"], said: true });
+});
+
+test("arXiv's list comes out at midnight in New York, in winter and in summer", () => {
+  assert.equal(comesOut("2026-01-05").toISOString(), "2026-01-05T05:00:00.000Z");
+  assert.equal(comesOut("2026-07-06").toISOString(), "2026-07-06T04:00:00.000Z");
+});
+
+// Enough of React to open a screen: state, effects, and the buttons on it.
+function screen(props) {
+  const anything = () => new Proxy(function () {}, { set: () => true, apply: anything, construct: anything,
+    get: (_, key) => key === Symbol.toPrimitive ? () => 0 : key === Symbol.iterator ? function* () {} : key === "isConnected" ? true : anything() });
+  globalThis.ResizeObserver = globalThis.IntersectionObserver = class { observe() {} unobserve() {} disconnect() {} };
+  globalThis.document = globalThis.requestAnimationFrame = anything();
+  const kept = new Map();
+  let at, turn, effects, stale, ids = 0;
+  const hook = (first) => { const hooks = at, i = turn++; if (!(i in hooks)) hooks[i] = first(); return [hooks, i]; };
+  const same = (a, b) => !!a && !!b && a.every((one, i) => Object.is(one, b[i]));
+  const useMemo = (make, deps) => { const [hooks, i] = hook(() => ({})); if (!same(hooks[i].deps, deps)) hooks[i] = { deps, value: make() }; return hooks[i].value; };
+  const useEffect = (run, deps) => { const [hooks, i] = hook(() => ({})); if (!same(hooks[i].deps, deps)) { hooks[i] = { deps }; effects.push(run); } };
+  const useReducer = (reduce, first) => { const [hooks, i] = hook(() => first); return [hooks[i], (act) => { const next = reduce(hooks[i], act); stale ||= !Object.is(next, hooks[i]); hooks[i] = next; }]; };
+  const React = { Fragment: "fragment", createElement: (type, props, ...children) => ({ type, props: { ...props, children } }), useMemo, useEffect, useLayoutEffect: useEffect, useReducer,
+    useState: (first) => useReducer((old, next) => typeof next === "function" ? next(old) : next, typeof first === "function" ? first() : first),
+    useRef: (value) => { const [hooks, i] = hook(() => ({ current: value })); return hooks[i]; }, useId: () => useMemo(() => "id" + ++ids, []) };
+  const draw = (node, path) => {
+    if (node == null || typeof node === "boolean") return [];
+    if (Array.isArray(node)) return node.flatMap((child, i) => draw(child, path + "/" + (child?.props?.key ?? i)));
+    if (typeof node !== "object") return [String(node)];
+    if (typeof node.type !== "function") {
+      assert.ok(node.type, "an element without a type at " + path);
+      if (node.props.ref) node.props.ref.current = anything();
+      return [{ ...node, children: draw(node.props.children, path) }];
+    }
+    path += "<" + node.type.name;
+    if (!kept.has(path)) kept.set(path, []);
+    [at, turn] = [kept.get(path), 0];
+    return draw(node.type(node.props), path);
+  };
+  let page;
+  const open = async () => {
+    for (let i = 0; i < 30; i++) {
+      [effects, stale] = [[], false];
+      page = draw(React.createElement(DailyArxiv, { React, icons: new Proxy({}, { get: () => "svg" }), visible: true, ...props }), "");
+      effects.forEach((run) => run());
+      await new Promise((resolve) => setImmediate(resolve));
+      if (!stale) return;
+    }
+    assert.fail("The screen never comes to rest.");
+  };
+  const all = (nodes) => nodes.flatMap((node) => typeof node === "object" ? [node, ...all(node.children)] : []);
+  const words = (node) => typeof node === "string" ? node : [node.props["aria-label"] || "", ...node.children.map(words)].join("");
+  return { open, text: () => page.map(words).join(" "), press: async (label) => {
+    const button = all(page).find((node) => node.type === "button" && words(node).includes(label));
+    assert.ok(button, "no button " + label);
+    button.props.onClick({ currentTarget: anything(), target: anything() });
+    await open();
+  } };
+}
+
+test("every screen opens in both languages", async () => {
+  const paper = (id, more) => ({ id, title: "Paper " + id, abstract: "On cold atoms.", authors: ["Bo Xu", "Ada Li"], authorCount: 2, categories: ["quant-ph"], followed: [], matches: [], ...more });
+  const list = { papers: [paper("2601.00001", { recommendation: { source: "liked", terms: ["atoms"] } }), paper("2601.00002", { authors: ["Bo Xu", "Cy Wu"] })],
+    picks: 1, left: 1, room: 25, scanned: 3, matched: 1, categories: ["quant-ph"], checked: "2026-01-02T08:00:00+08:00", made: { authors: ["Ada Li"], topics: [], exclude: [] } };
+  const stored = { "2026-01-02": list, "library/2601": { dataVersion: 1, papers: { "2601.00001": { ...list.papers[0], saved: "2026-01-02T09:00:00Z", liked: "2026-01-02T09:00:00Z" } } },
+    people: { dataVersion: 1, people: { "Ada Li": { state: "sure", scholar: "AAAAAAAAAAAJ", names: ["A. Li"] }, "Bo Xu": { state: "check", options: [{ name: "Bo Xu", orcid: "0000-0002-1825-0097", names: [] }] }, "Cy Wu": { state: "none" } } } };
+  for (const locale of ["en-US", "zh-CN"]) {
+    const [followed, saved, liked, match, done, preferences, exporting] = locale === "en-US" ? ["Followed", "Saved", "Liked", "Match people…", "Done", "Preferences", "Export"] : ["关注", "收藏", "喜欢", "匹配作者…", "完成", "偏好设置", "导出"];
+    const page = screen({ locale, state: { settings: { categories: ["quant-ph"], authors: ["Ada Li", "Bo Xu", "Cy Wu", "Di Ma"], topics: ["cold atoms"], exclude: [], personalized: true, libraryTitles: [] }, schedules: { refresh: "0 8 * * *" }, zone: "Asia/Shanghai", permissions: {}, storageVersion: 1 },
+      gamma: { chat: {}, workspace: {}, backend: {}, storage: { list: async () => Object.keys(stored).map((key) => ({ key, updated: "2026-01-02T09:00:00Z" })), get: async (key) => stored[key] } } });
+    await page.open();
+    assert.match(page.text(), /Paper 2601.00001/);
+    for (const tab of [followed, saved, liked]) { await page.press(tab); assert.match(page.text(), /Paper 2601.0000\d/); }
+    await page.press(followed);
+    await page.press(match);
+    assert.match(page.text(), /0000-0002-1825-0097|Bo Xu/);
+    await page.press(done);
+    await page.press(preferences);
+    assert.match(page.text(), /Di Ma/);
+    assert.match(page.text(), new RegExp(exporting));
+  }
+});
+
+test("matching goes on without a name that fails, and stops when nobody answers", async () => {
+  const names = Array.from({ length: 12 }, (_, i) => "Ada Li" + String.fromCharCode(97 + i)), asked = [];
+  let down = false;
+  const list = { papers: [], picks: 0, left: 0, scanned: 3, categories: ["quant-ph"], checked: "2026-01-02T08:00:00+08:00" };
+  const page = screen({ locale: "en-US", state: { settings: { categories: ["quant-ph"], authors: names, topics: [], exclude: [] }, schedules: {}, zone: "UTC", permissions: {}, storageVersion: 1 },
+    gamma: { chat: {}, workspace: {}, storage: { list: async () => [{ key: "2026-01-02", updated: "2026-01-02T09:00:00Z" }], get: async () => list },
+      backend: { call: async (_, args) => {
+        asked.push(args.names.length);
+        if (down || args.names.includes("Ada Lib")) throw new Error("Too large.");
+        return Object.fromEntries(args.names.map((name) => [name, { state: "sure", orcid: "1" }]));
+      } } } });
+  const press = async (label) => { await page.press(label); for (let i = 0; i < 40; i++) await new Promise((resolve) => setImmediate(resolve)); await page.open(); };
+  await page.open();
+  await page.press("Followed");
+  await page.press("Match people…");
+  await press("Match 12 names");
+  assert.deepEqual(asked, [5, 1, 1, 1, 1, 1, 5, 2]);
+  assert.match(page.text(), /11 of 12 matched to a person.*Couldn’t look up Ada Lib\. Too large\./s);
+  down = true;
+  asked.length = 0;
+  await press("Match 1 name");
+  assert.deepEqual(asked, [1]);
+  assert.match(page.text(), /11 of 12/);
 });

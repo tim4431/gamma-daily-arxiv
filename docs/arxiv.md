@@ -1,7 +1,7 @@
 # What arXiv offers, and how this extension uses it
 
-Checked on 2026-12-25 with the `quant-ph` list of that day (108 new papers and
-cross-listings) and 15 paper pages, picked by hand.
+Checked on 2026-12-25 and 2026-12-26 with the lists of those days and some 15 paper pages,
+picked by hand.
 
 ## Lists
 
@@ -21,6 +21,10 @@ arXiv lists nothing on its holidays, and the papers then follow a day later.
 The feed takes any number of categories (78 on 2026-12-26) but holds 2000 entries, replaced
 papers included. When it is full, `_announced` asks for each half of the categories. The
 search gives 2000 papers per page, and `_listed_on` reads all pages.
+
+On weekends and holidays the feed has no entries. `_submissions` then searches for the
+last weekday that had a list. A new list comes out at midnight in New York on weekdays, which is `comesOut` in
+`ui.js`.
 
 The search answers with an empty page now and then. `parse_search` treats that as an
 error, not as a day without papers.
@@ -43,13 +47,40 @@ papers showed why:
 - One short, common title fills the answer with other papers. So a request takes up to 100
   results, and a title of fewer than four words needs its first author too.
 
-## Google Scholar
+## Who an author is
 
-Scholar has no interface for programs, and its `robots.txt` keeps them off the profile
+arXiv has names and no persons. `people.py` goes from the papers to a person:
+
+1. **arXiv** gives the newest papers signed with a name, first within the reader's categories. A
+   namesake mostly works in another field, and would otherwise be the one with the newest
+   paper. `au:"First Last"` ignores accents but takes a hyphen at its word, so a name with one
+   is asked for with and without. A middle initial in the query can miss papers, so it is left out too.
+2. **ORCID** has a public search without a key (`pub.orcid.org/v3.0/expanded-search`). It finds the
+   records that claim given papers (`doi-self`, `arxiv-self`). A name is compared here and not
+   there, by the full name on the record, as an initial fits too many people. For a rare name one claimed
+   paper is proof. For a common one (more than three records) the record needs at least three of the 25 papers,
+   half of the published ones, a quarter of all, and twice as many as anybody else. Many records are empty or
+   list only what a journal deposited.
+3. **Wikidata** holds the Google Scholar id of many researchers (`P1960`) beside their ORCID number
+   (`P496`), other spellings and a short description, under a free license. It refuses (429) after about
+   ten quick requests, so there are two seconds between two and one request covers a batch.
+   It answers 403 to a program that doesn't say its name. Gamma does so since extension API 2.2.
+   Without an answer from Wikidata, ORCID alone decides, and the entry is marked `partial`.
+
+What is not proven is a suggestion for the reader. The institutions in ORCID's search mix employers
+with funders, so the employer comes from the record's `/employments`.
+
+A name with fewer than five papers may be misspelled or a short form. `_spellings` then looks for the same
+surname with a similar given name (Chris and Christopher, Misha and Mikhail). It also asks arXiv outside the
+reader's categories. Someone found there who claims none of the papers within them is only a suggestion, as that
+is mostly a namesake.
+
+An answer for a member of a huge collaboration can be too large for Gamma (12 MiB), as each paper lists
+thousands of authors. `_works` then asks for fewer names and papers at a time.
+
+**Google Scholar** has no interface for programs, and its `robots.txt` keeps them off its search and the profile
 photos. So the server never asks Scholar. The reader's browser shows the photo from
-Google's address like any picture on a page. Suggestions come from
-Wikidata, which holds the Scholar id of many researchers (property `P1960`) under a free license.
-It answers 403 to a program that doesn't say its name. Gamma does so since extension API 2.2.
+Google's address like any picture on a page.
 
 ## Figures
 
@@ -67,7 +98,15 @@ It answers 403 to a program that doesn't say its name. Gamma does so since exten
 
 ## Corresponding authors
 
-The feed and the search name no corresponding author. The paper's page labels one in
-about a third of the papers, in the note of an author or in a footnote (`pageContacts` in `ui.js`).
-The last author was among them in every labelled paper, but often not alone. So the last author is shown as
-“last author”, never as the corresponding one.
+The feed and the search name no corresponding author. Only the paper's page can tell, and
+`corresponding` in `ui.js` reads it there. Of 13 pages picked by hand, 2 had no web version, and the other 11 said:
+
+| On the page | Papers | What the card shows |
+|---|---|---|
+| “Corresponding author”, “correspondence to” or the like, in a note or a footnote | 2 | These authors, with an envelope |
+| An email address for at most half of the authors | 4 | These authors, with an envelope and a note that only few give an address |
+| Nothing, or an address for most authors | 5 | The last author, marked “last author” |
+
+First authors often give their address as well, so the card starts with the last one of the marked authors
+who isn't the first, or else with the last author. The last author isn't called corresponding without a sign of it. A language model would read the
+same page and could only guess where it says nothing.
