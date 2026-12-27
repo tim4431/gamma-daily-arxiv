@@ -29,6 +29,20 @@ last weekday that had a list. A new list comes out at midnight in New York on we
 The search answers with an empty page now and then. `parse_search` treats that as an
 error, not as a day without papers.
 
+The search also fails now and then: it gives no answer within Gamma's 20 seconds, or answers 429
+or 503, more so after the hundreds of requests of a big match, which Gamma keeps three seconds apart
+(`min_interval=3` in `rate_group="arxiv.org"`). Gamma gives every failure of the network as *Could
+not read export.arxiv.org. Check your connection and try again.*, with what happened as its cause.
+`_search` reads the cause. A time-out, a refused connection or a missing address, a broken-off
+answer, and 429, 500, 502, 503 and 504 get a second try: after the seconds of `Retry-After` if the
+action can wait that long (20 while the reader's browser waits, 120 in the background), else after
+ten. Any other 4xx isn't asked again, as the request itself is wrong. A second failure is
+`Unanswered`, a `ValueError` that says what happened (*arXiv didn't answer in time.*, *arXiv refused
+the request (503).*, *arXiv can't be reached.*) and has the seconds to wait (`wait`: `Retry-After`
+or 60). An empty page is one too, without a second try, as Gamma keeps that answer for a minute. The
+Google Scholar search (`scholar.search`) then leaves the names it asked about to do, without marking
+anybody as sought, and answers with that `wait` and `"why": "arxiv"`. The page goes on after the wait.
+
 ## Papers of the library
 
 `pairing.py` puts ten papers into one search. Each is asked for by its DOI, by the words of
@@ -102,7 +116,10 @@ From the profiles Wikidata knows, a walk leads to the others (`Walk`):
 With 60 physicists from the reader's fields (December 2026), Wikidata knew 26 profiles and the walk found 52, after 98 pages.
 When Wikidata's are known, 34 are there after 5 pages, 40 after 25 and 48 after 50. The two proofs never disagreed.
 That test took six minutes, and then Google refused every page of that network with 429 for hours. Hence at most
-40 pages an hour with five seconds between two, and an hour's break when two in a row fail (`PAGES`, `PACE`, `rest`).
+40 pages an hour with five seconds between two, and an hour's break when Google refuses two in a row (`PAGES`, `PACE`,
+`rest`). A refusal is an HTTP status other than 404 or 410, or a page without a profile, such as Google's test for robots
+(`refused`). A time-out, a missing address, a broken-off answer or paper lookups that are off in Gamma aren't Google's:
+the walk stops at that page, which stays to read, and raises the error when nothing else came of the step.
 The count and the break are kept in each account's `scholar` value (`pace`, `recall`). After a restart, an account
 knows only its own pages until the others search again.
 

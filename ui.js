@@ -491,6 +491,8 @@ const faceless = (person) => (known(person) || person?.state === "papers") && !p
 
 // What the job after the daily check does, which isn't a check of arXiv.
 const inBackground = ({ text }) => text("Gamma is matching the authors you follow in the background.", "Gamma 正在后台匹配你关注的作者。");
+// Why the search for Google Scholar profiles waits: Google's break, or arXiv, which didn't answer.
+const pause = ({ text }, why) => why === "arxiv" ? text("arXiv didn’t answer.", "arXiv 没有响应。") : text("Google Scholar allows only a few pages at a time.", "Google 学术每次只允许读取少量页面。");
 
 // What a search is at, in one line.
 function progress({ text }, { stage, names, done, total }) {
@@ -640,7 +642,7 @@ function People({ ui, names, people, matching, background, later, problem, act, 
           h("small", { role: "status" }, matching ? progress(ui, matching)
             : text(count(known) + " of " + names.length + " matched to a person, " + count((one) => one?.scholar) + " on Google Scholar, " + count(photoOf) + " with a photo.", names.length + " 个姓名中，" + count(known) + " 个已确认身份，" + count((one) => one?.scholar) + " 个有 Google 学术主页，" + count(photoOf) + " 个有照片。"),
             background && !matching && " " + inBackground(ui),
-            later?.names.length > 0 && matching?.stage !== "scholar" && " " + text("Google Scholar allows only a few pages at a time. The search for " + later.names.length + " more goes on at " + ui.clock(later.at) + ", while this tab is open.", "Google 学术每次只允许读取少量页面。保持此标签页打开，将于 " + ui.clock(later.at) + " 继续查找其余 " + later.names.length + " 人。")),
+            later?.names.length > 0 && matching?.stage !== "scholar" && " " + pause(ui, later.why) + text(" The search for " + later.names.length + " more goes on at " + ui.clock(later.at) + ", while this tab is open.", "保持此标签页打开，将于 " + ui.clock(later.at) + " 继续查找其余 " + later.names.length + " 人。")),
           (Object.values(groups).some((group) => group.length) || show !== "all") && h("fieldset", { className: "daChoice" }, h("legend", { className: "daQuiet" }, text("Show", "显示")), choice("all", text("All ", "全部 ") + names.length),
             ...Object.keys(groups).filter((group) => show === group || groups[group].length && (group !== "new" || groups.new.length < names.length)).map((group) => choice(group, labels[group] + groups[group].length)))),
         show === "check" && single.length > 1 && h("p", null, h("button", { type: "button", className: "daText", disabled: busy, onClick: all }, text("Confirm all " + single.length + " with a single suggestion after you looked at them", "核对后全部确认（" + single.length + " 个仅有一条建议）"))),
@@ -1775,7 +1777,7 @@ export default function DailyArxiv({ React, gamma, state: given, navigation, loc
   const [over, setOver] = React.useState(null);   // the screen that covers this one: the library, or people by their names and categories
   const [matching, setMatching] = React.useState(null);
   const [unmatched, setUnmatched] = React.useState("");   // why the matching stopped
-  const [later, setLater] = React.useState(null);   // whom to look for once Google Scholar gives pages again, and when
+  const [later, setLater] = React.useState(null);   // whom to look for once Google Scholar gives pages again or arXiv answers, when, and why
   const [selected, select] = React.useState(navigation?.target || "");
   const [depth, setDepth] = React.useState(1);
   const [tab, setTab] = React.useState("feed");
@@ -1917,16 +1919,16 @@ export default function DailyArxiv({ React, gamma, state: given, navigation, loc
     keepPeople(found);
     return found;
   }
-  // Goes on until nobody is ``left``, or until Google wants a break of ``wait`` seconds.
+  // Goes on until nobody is ``left``, or until it is to wait ``wait`` seconds, for Google's break or for arXiv (``why``).
   async function scholars(names, { again, ...more }, going = () => true, tell = () => {}) {
-    let left = names, wait = 0;
+    let left = names, wait = 0, why = "";
     for (let first = true; left.length && !wait && going(); first = false) {
       tell(left, names.length - left.length);
       const found = await ask("scholars", { names: left, ...more, ...(first && again && { again }) }, going);
       keepPeople(found.people);
-      ({ left, wait } = found);
+      ({ left, wait, why = "" } = found);
     }
-    return { left, wait };
+    return { left, wait, why };
   }
   // Runs a search. The next one, or Stop, ends it. Gives back why it failed, "" if it got through, or null once it was ended.
   // ``said`` stays on show: why the search before left names out, or what ``work`` gives back. ``own`` leaves the failure to the caller.
@@ -1943,17 +1945,17 @@ export default function DailyArxiv({ React, gamma, state: given, navigation, loc
   // The followed names as they are now, also in a timer set before.
   const followedNow = React.useRef(state.settings.authors);
   followedNow.current = state.settings.authors;
-  // Who waits for Google's break, unless the reader stopped following them meanwhile, here or elsewhere. Names not saved yet stay.
+  // Who waits for Google's break or for arXiv, unless the reader stopped following them meanwhile, here or elsewhere. Names not saved yet stay.
   const waiting = (plan) => plan ? plan.names.filter((name) => followedNow.current.includes(name) || !plan.followed.includes(name)) : [];
-  // Gives back why it failed, and the plan for after Google's break. ``own``: the walk for one person, which those waiting already join after it.
+  // Gives back why it failed, and the plan for after the wait. ``own``: the walk for one person, which those waiting already join after it.
   async function searchScholar(names, more = {}, said = "", own = false) {
     if (!own) setLater(null);
     let rest = null;
     const reason = await search("scholar", names.length, async (going, tell) => {
-      const { left, wait } = await scholars(names, more, going, tell);
+      const { left, wait, why } = await scholars(names, more, going, tell);
       if (!wait || !left.length || !going()) return;
-      rest = { names: left, more: { ...more, again: false }, at: Date.now() + wait * 1000, followed: state.settings.authors };
-      setLater((before) => own && before ? { ...before, names: [...new Set([...before.names, ...left])], at: rest.at, followed: [...new Set([...before.followed, ...rest.followed])] } : rest);
+      rest = { names: left, more: { ...more, again: false }, at: Date.now() + wait * 1000, why, followed: state.settings.authors };
+      setLater((before) => own && before ? { ...before, names: [...new Set([...before.names, ...left])], at: rest.at, why, followed: [...new Set([...before.followed, ...rest.followed])] } : rest);
     }, said, own);
     return { reason, rest };
   }
@@ -2030,7 +2032,7 @@ export default function DailyArxiv({ React, gamma, state: given, navigation, loc
     const scholar = async (name) => {
       const { reason, rest } = await searchScholar([name], { ...more, again: true }, "", true);
       if (reason) throw new Error(reason);
-      if (rest) throw new Error(text("Google Scholar allows only a few pages at a time. The search goes on at " + ui.clock(rest.at) + ", while this tab is open.", "Google 学术每次只允许读取少量页面。保持此标签页打开，将于 " + ui.clock(rest.at) + " 继续查找。"));
+      if (rest) throw new Error(pause(ui, rest.why) + text(" The search goes on at " + ui.clock(rest.at) + ", while this tab is open.", "保持此标签页打开，将于 " + ui.clock(rest.at) + " 继续查找。"));
     };
     return { ...act, scholar, look: (names, profile) => look(names, { ...more, ...profile }), match: (names) => match(names, more),
       scholars: (names) => searchScholar(names, { ...more, again: names.every((name) => people?.[name]?.sought?.scholar) }),

@@ -233,10 +233,16 @@ page has to show the papers. The other names someone signs with count here too.
   seconds apart, for all accounts of your Gamma together. The page says when it goes on, which it does by itself
   while the tab is open. Later it goes on where it stopped. The count and Google's break are kept with
   each account's data, so restarting Gamma doesn't reset them. Right after a restart, though, an account
-  knows only its own pages, until the others search again.
+  knows only its own pages, until the others search again. Only Google's refusals start a break. When
+  the network is down, or **Paper lookups** are off in Gamma, the search stops and says so.
 - When Wikidata doesn't answer, a name with nothing else to go on stays to do, with a note that says so.
   **Look again** tries later. Gamma 0.5.6 gets no answer from Wikidata, so there the search starts
   only from profiles you paste. Update Gamma, or paste the links.
+- arXiv doesn't always answer, more so after the many requests of a long match. Daily arXiv then
+  asks once more, about ten seconds later or when arXiv says. If it still gets no answer, the names
+  it asked about stay to do, nobody counts as searched, and the page says **arXiv didn't answer** and
+  when the search goes on. It does so by itself a minute later, or when arXiv says, while the tab is
+  open. A lookup under **Match** stops with what happened, such as *arXiv refused the request (503)*.
 - In a test with 60 physicists, Wikidata knew 26 profiles, and 26 more were found this way: 8 of
   them after 5 pages, 22 after 50. For the rest, **Search Google Scholar** opens Google's own search.
   Paste the link you find there.
@@ -458,6 +464,9 @@ it looks for the Google Scholar profiles of those who have none and weren't sear
   next day's run goes on with the rest.
 - A name whose lookup fails doesn't hold up the others: it stays to do for the next run, and the
   Google Scholar search goes on. When two names in a row fail, the lookups stop for this run.
+  When arXiv doesn't answer twice, they stop at once, and so does the Google Scholar search when
+  it needs arXiv. In the background, Daily arXiv waits up to two minutes before the second try if
+  arXiv asks for that. If nothing got through, Gamma tries the run again a quarter of an hour later.
 - It sends no Inbox message. Open **Match people…** to see what it found.
 - While it runs, the page says **Matching followed authors in the background…**. Gamma runs one
   background action of Daily arXiv at a time, so **Refresh** and **Save and refresh** can't
@@ -630,6 +639,8 @@ An admin opens **Extensions…** and selects **Daily arXiv**.
   the photos and profile links, but don't count the other names someone signs with.
   Versions before 0.8.0 show no photos from websites and don't rank or match with your AI
   model. Saving their preferences turns those switches and the matching after the daily check off.
+  Versions before 0.8.1 ask arXiv only once, and stop the Google Scholar search when it doesn't answer.
+  They also take a network that is down for Google refusing, and wait an hour.
 
 ## Install by hand
 
@@ -711,10 +722,13 @@ Nothing here sets a hard limit on what a reader enters, keeps or does, unless a 
 requires one. Work too large for one request is split into several where it can be. The limits
 that stay, and why:
 
-- Google Scholar: 40 pages an hour, five seconds apart, and an hour's break when two pages in a row
-  fail (`PAGES`, `PACE` and `rest` in `scholar.py`). Google shuts out a server that asks more.
+- Google Scholar: 40 pages an hour, five seconds apart, and an hour's break when Google refuses two
+  pages in a row (`PAGES`, `PACE` and `rest` in `scholar.py`). Google shuts out a server that asks more.
 - arXiv: three seconds between two requests, as arXiv asks. Its feed holds 2000 entries
-  (`PAGE`), so categories that fill one are read in parts.
+  (`PAGE`), so categories that fill one are read in parts. A search that fails in a way that may pass
+  is asked once more, after ten seconds (`PAUSE`) or the `Retry-After` arXiv sends, if that is at
+  most 20 seconds while the browser waits (`PATIENCE`) or 120 in the background (`LATER`). Gamma's
+  proxy may cut an action after about 100 seconds, and a background one holds up the next.
 - The decision API: 200,000 characters a request, 400 questions, 255 values a choice and 1,024
   characters a value. Requests are cut or split to fit (`ASKING`, `RATE_ROOM` and `RATE_BATCH` in
   `writing.py`). Before extension API 2.5.0, Gamma also allows 200 AI requests a day.

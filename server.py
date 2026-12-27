@@ -8,8 +8,9 @@ import re
 from datetime import date, datetime, time, timedelta, timezone
 from http.client import HTTPException
 from itertools import chain
-from time import monotonic
+from time import monotonic, sleep
 from types import SimpleNamespace
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from xml.etree import ElementTree as ET
 from zoneinfo import ZoneInfo
@@ -42,6 +43,10 @@ NEWYORK = ZoneInfo("America/New_York")
 ANSWER = 18_000   # characters. Gamma cuts what the chat gets at 20,000
 PAGE = 2000   # what the feed holds at most, and as many from the search
 WORK = 8 * 60   # seconds of one background match. Gamma runs one background action at a time, so a refresh waits. The next run takes up the rest
+PAUSE = 10      # seconds before arXiv's search is asked once more, unless it says how long
+# The longest wait it may ask for that is kept to. Gamma's proxy may cut an action the reader's browser waits for at about
+# 100 seconds, and each try can take 20. In the background the next action waits meanwhile, as Gamma runs one at a time.
+PATIENCE, LATER = 20, 120
 MARKS = ("liked", "saved")
 SNAPSHOT = {"id": str, "title": str, "abstract": str, "authors": list, "authorCount": int, "categories": list,
             "followed": list, "matches": list}
@@ -148,6 +153,14 @@ def _announced(ctx, categories):
     return list(together.values()), any(capped for _, capped, _ in parts), max(day for *_, day in parts)
 
 
+class Unanswered(ValueError):
+    """arXiv didn't answer, which it may do again in ``wait`` seconds."""
+
+    def __init__(self, message, wait=60):
+        super().__init__(message)
+        self.wait = wait
+
+
 def parse_search(raw):
     """One page of an answer, how many papers there are in all, and their DOIs."""
     root = _feed(raw)
@@ -155,7 +168,7 @@ def parse_search(raw):
     total = int(root.findtext(SEARCH + "totalResults") or 0)
     # The search answers with nothing now and then although it knows better.
     if total and not entries:
-        raise ValueError("arXiv's search gave no answer. Try again in a minute.")
+        raise Unanswered("arXiv's search gave no answer. Try again in a minute.")
     papers = [_paper(entry, entry.findtext(ATOM + "summary", ""),
                      [" ".join(name.text.split()) for name in entry.iterfind(f"{ATOM}author/{ATOM}name") if name.text])
               for entry in entries]
@@ -163,10 +176,46 @@ def parse_search(raw):
                            for paper, entry in zip(papers, entries)}
 
 
-def _search(ctx, **query):
+def _trouble(exc):
+    """What kept arXiv's answer back, in words, whether it may pass, and the seconds arXiv asks to wait, if it says.
+    Gamma gives every failure of the network in the same sentence, with what happened as its cause."""
+    cause, later = exc if isinstance(exc, HTTPException) else exc.__cause__, " Try again in a few minutes."
+    if isinstance(cause, HTTPError):
+        after, passes = str((cause.headers or {}).get("Retry-After") or "").strip(), cause.code in (429, 500, 502, 503, 504)
+        return f"arXiv refused the request ({cause.code})." + (later if passes else ""), passes, int(after) if after.isdigit() else None
+    if isinstance(getattr(cause, "reason", cause), TimeoutError):
+        return "arXiv didn't answer in time." + later, True, None
+    if isinstance(cause, URLError):   # no address or no connection
+        return "arXiv can't be reached. Check your connection and try again in a few minutes.", True, None
+    if isinstance(cause, (ConnectionError, HTTPException)):
+        return "arXiv broke off its answer." + later, True, None
+    return None
+
+
+def _search(ctx, patience=PATIENCE, **query):
+    """A page of arXiv's search. It fails now and then, more so after the many
+    requests of a match. A failure that may pass gets a second try, after the
+    seconds arXiv asks for if the action can wait as long (``patience``)."""
     url = "https://export.arxiv.org/api/query?" + urlencode({"start": 0, "max_results": PAGE, **query})
-    # A day is kept as a list. A longer cache would only keep a bad answer.
-    return parse_search(ctx.fetch_metadata(url, cache_seconds=60, min_interval=3, rate_group="arxiv.org"))
+    for last in (False, True):
+        try:
+            # A day is kept as a list. A longer cache would only keep a bad answer.
+            raw = ctx.fetch_metadata(url, cache_seconds=60, min_interval=3, rate_group="arxiv.org")
+            break
+        except (ValueError, HTTPException) as exc:
+            if not (trouble := _trouble(exc)):
+                raise
+            said, passes, asked = trouble
+            cause = exc if isinstance(exc, HTTPException) else exc.__cause__
+            if not passes:
+                raise ValueError(said) from cause
+            if last:
+                raise Unanswered(said, asked or 60) from cause
+            for _ in range(asked if asked is not None and asked <= patience else PAUSE):   # a second at a time, so that Stop ends it
+                ctx.progress()
+                sleep(1)
+            ctx.progress()
+    return parse_search(raw)
 
 
 def _weekday_before(day):
@@ -186,8 +235,8 @@ def _listed_on(ctx, day, categories):
     start, end = (f"{at:%Y%m%d%H%M}" for at in window(day))
     anywhere = " OR ".join("cat:" + category for category in categories)
     papers, read, total = {}, 0, 1
-    while read < total:
-        page, total, _ = _search(ctx, search_query=f"({anywhere}) AND submittedDate:[{start} TO {end}]",
+    while read < total:   # for refresh, which runs in the background
+        page, total, _ = _search(ctx, LATER, search_query=f"({anywhere}) AND submittedDate:[{start} TO {end}]",
                                  sortBy="submittedDate", sortOrder="descending", start=read)
         read += len(page)
         papers |= {paper["id"]: paper for paper in page}
@@ -689,7 +738,7 @@ def link(ctx, args):
     return _link(ctx, people.read(args.get("people")))
 
 
-def _web(ctx):
+def _web(ctx, patience=PATIENCE):
     def read(url, group, interval):
         # A bad answer that came through would be repeated for as long as it is cached.
         try:
@@ -697,7 +746,7 @@ def _web(ctx):
         except HTTPException as exc:   # a site that breaks off or answers wrongly spoils only its own page
             raise ValueError(f"Could not read {group}. Check your connection and try again.") from exc
 
-    return SimpleNamespace(arxiv=lambda **query: _search(ctx, **query), read=read)
+    return SimpleNamespace(arxiv=lambda **query: _search(ctx, patience, **query), read=read)
 
 
 def identify(ctx, args):
@@ -715,10 +764,10 @@ def identify(ctx, args):
     return _identify(ctx, names, settings, language, again)
 
 
-def _identify(ctx, names, settings, language, again=False):
+def _identify(ctx, names, settings, language, again=False, patience=PATIENCE):
     """Look up who these names are and keep it, for the page and the background match.
     With ``aiMatching``, the reader's AI model chooses where the papers alone don't tell."""
-    known, web = _kept(ctx.storage, "people"), _web(ctx)
+    known, web = _kept(ctx.storage, "people"), _web(ctx, patience)
     open_ = [name for name in names if again or not _said(known.get(name))]
     # Until version 0.7 the reader linked a profile, and nobody looked for other names.
     linked = {name: known[name]["scholar"] for name in open_ if known.get(name, {}).get("scholar") and not known[name].get("state")}
@@ -790,15 +839,16 @@ def _keep_graph(ctx, graph, names=()):
 def scholars(ctx, args):
     """Go on looking for the Google Scholar profiles of these names: ask arXiv
     and Wikidata about ten of them, or read a few profile pages. The page calls
-    it again for those who are ``left``, unless Google wants a break of some
-    seconds (``wait``). ``again`` starts over with these names, and reads
-    again the pages read more than a month ago."""
+    it again for those who are ``left``, unless it is to wait some seconds
+    (``wait``), as ``why`` says: Google wants a break (``google``), or arXiv
+    didn't answer (``arxiv``). ``again`` starts over with these names, and
+    reads again the pages read more than a month ago."""
     names = _terms(args.get("names"), "names")
     settings = validate({**ctx.settings, **({"categories": args["categories"]} if args.get("categories") else {})})
     return _scholars(ctx, names, settings["categories"], _language(ctx, args), _switch(args, "again", False))
 
 
-def _scholars(ctx, names, categories, language, again=False):
+def _scholars(ctx, names, categories, language, again=False, patience=PATIENCE):
     """One step of the search for Google Scholar profiles, for the page and the background match."""
     known, graph = _kept(ctx.storage, "people"), _graph(ctx)
     if again:
@@ -807,18 +857,19 @@ def _scholars(ctx, names, categories, language, again=False):
         month = f"{ctx.now - timedelta(days=30):%Y-%m-%d}"
         graph["read"] = {uid: day for uid, day in graph["read"].items() if day >= month}
     # A few hundred at a time keep the trails small. The page asks again for the others.
-    changed, left, wait = scholar.search(names[:200], known, graph, _web(ctx), categories, language, f"{ctx.now:%Y-%m-%d}")
+    changed, left, wait, why = scholar.search(names[:200], known, graph, _web(ctx, patience), categories, language, f"{ctx.now:%Y-%m-%d}")
     found = _link(ctx, changed, known, True) if changed else {}   # first, as the graph may not fit
     _keep_graph(ctx, graph, names)
-    return {"people": found, "left": left + names[200:], "wait": wait}
+    return {"people": found, "left": left + names[200:], "wait": wait, **({"why": why} if why else {})}
 
 
 def match(ctx, args):
     """Find out who the followed authors are whom nobody looked up yet, and go
     on to the Google Scholar profiles of those without one, in the background.
     A schedule runs it after the daily check, if the reader wants that. It
-    stops after some minutes or when Google wants a break, and the next run
-    goes on. While it works, ``matching`` says since when and for whom."""
+    stops after some minutes, when Google wants a break or when arXiv doesn't
+    answer, and the next run goes on. While it works, ``matching`` says since
+    when and for whom."""
     _unmatched(ctx)
     settings = validate(ctx.settings)
     if ctx.scheduled and not settings.get("matchDaily", False):
@@ -842,10 +893,13 @@ def match(ctx, args):
             ctx.progress()
             batch = batches.pop(0)
             try:
-                _identify(ctx, batch, settings, language)
+                _identify(ctx, batch, settings, language, patience=LATER)
                 looked, missed = looked + len(batch), 0
             except ValueError as exc:
                 problem = problem or exc
+                if isinstance(exc, Unanswered):   # arXiv didn't answer, which is no name's fault
+                    left += batch
+                    break
                 if len(batch) > 1:
                     batches[:0] = [[name] for name in batch]
                 else:
@@ -856,19 +910,22 @@ def match(ctx, args):
         while todo and monotonic() - start <= WORK:
             ctx.progress()
             try:
-                step = _scholars(ctx, todo, settings["categories"], language)
-            except ValueError as exc:   # arXiv or Wikidata, which may answer next time. What the steps before found is kept
+                step = _scholars(ctx, todo, settings["categories"], language, patience=LATER)
+            except ValueError as exc:   # arXiv refused the request, which may change by the next time. What the steps before found is kept
                 problem = problem or exc
                 break
-            stepped = True
             found += sum(bool((step["people"].get(name) or {}).get("scholar")) for name in todo)
             todo = step["left"]
+            if step.get("why") == "arxiv":   # as such an error, but the step kept what it found
+                problem = problem or Unanswered("arXiv didn't answer. Try again in a few minutes.", step["wait"])
+                break
+            stepped = True
             if step["wait"]:   # Google wants a break
                 break
         left += todo
     finally:
         _save(ctx, "matching", lambda _: None)
-    if problem and not looked and not stepped:   # nothing got through, which Gamma's next try may change
+    if problem and not (looked or stepped or found):   # nothing got through, which Gamma's next try may change
         raise problem
     return {"looked": looked, "scholar": found, "left": list(dict.fromkeys(left))}
 

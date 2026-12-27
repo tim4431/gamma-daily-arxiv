@@ -3,14 +3,15 @@
 import copy
 import json
 import re
+import socket
 import time
 import unittest
 from datetime import date, datetime, timedelta, timezone
-from http.client import IncompleteRead
+from http.client import HTTPException, IncompleteRead
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
 
 import pairing
@@ -1530,9 +1531,9 @@ def profile(name, titles=(), colleagues=(), photo=True, about="Professor of Phys
         <ul class="gsc_rsb_a">{others}</ul>""".encode()
 
 
-def status(url, code):
-    """What a site answered, as Gamma's fetch gives it with its error."""
-    error = HTTPError(url, code, "", {}, None)
+def status(url, code, after=""):
+    """What a site answered, as Gamma's fetch gives it with its error. ``after``: the seconds of Retry-After."""
+    error = HTTPError(url, code, "", {"Retry-After": after} if after else {}, None)
     error.close()   # an empty body
     return error
 
@@ -2018,6 +2019,39 @@ class TestScholar(unittest.TestCase):
         known = {"Ada Li": {"state": "sure", "orcid": "0000-0000-0000-0001", "partial": True, "sought": {"photo": "2026-01-01"}}}
         self.assertEqual(self.ask(self.web(down="query.wikidata.org"), "Ada Li", known=known)[0], known)
 
+    def test_without_arxiv_the_names_wait_for_it_and_the_others_go_on(self):
+        # Ada Li's trail is laid and the page of Hugo Hub, which lists her, is read. Then arXiv stops answering, and Cy Wu is followed.
+        web, graph = self.web(), {"seen": {}, "read": {}, "trails": {}}
+        fetch, reader = web.fetch, server._web(Context(fetch_metadata=web.fetch))
+        scholar._set_out(["Ada Li"], {}, graph, reader, ["quant-ph"], "en")
+        scholar.visit(self.HUB, graph, reader, "2026-01-02")
+        asked = []
+
+        def busy(url, **options):
+            if "export.arxiv.org" not in url:
+                return fetch(url, **options)
+            asked.append(url)
+            raise ValueError("Could not read export.arxiv.org. Check your connection and try again.") from status(url, 503)
+        self.ctx = Context(fetch_metadata=busy, storage={"people": {"dataVersion": 1, "people": {}}, "scholar": {"dataVersion": 1, **graph}})
+        with patch.object(server, "sleep") as slept:
+            answer = server.scholars(self.ctx, {"names": ["Ada Li", "Cy Wu"]})
+        self.assertEqual((answer["left"], answer["wait"], answer["why"], answer["people"]["Ada Li"]["scholar"]), (["Cy Wu"], 60, "arxiv", self.ADA))
+        self.assertEqual((len(asked), slept.call_count), (2, server.PAUSE))   # once more, ten seconds later
+        # Nobody is sought, and Cy Wu has no trail yet. Once arXiv answers, the page goes on.
+        self.assertEqual((list(self.ctx.storage["people"]["people"]), list(self.ctx.storage["scholar"]["trails"])), (["Ada Li"], []))
+        self.ctx.fetch_metadata = fetch
+        self.assertEqual(server.scholars(self.ctx, {"names": ["Cy Wu"]}), {"people": {}, "left": ["Cy Wu"], "wait": 0})
+        self.assertIn("Cy Wu", self.ctx.storage["scholar"]["trails"])
+
+        # A request that arXiv takes for a wrong one fails, as no wait helps.
+        def wrong(url, **options):
+            if "export.arxiv.org" in url:
+                raise ValueError("Could not read export.arxiv.org. Check your connection and try again.") from status(url, 400)
+            return fetch(url, **options)
+        self.ctx.fetch_metadata = wrong
+        with self.assertRaisesRegex(ValueError, r"^arXiv refused the request \(400\)\.$"):
+            server.scholars(self.ctx, {"names": ["Di Ma"]})
+
     def test_the_choice_of_the_reader_is_made_for_them(self):
         options = [{"name": "Ada Li", "orcid": "0000-0000-0000-0001", "claims": [4, 10]}, {"name": "Ada Li", "orcid": "0000-0000-0000-0002", "claims": [0, 10]}]
         found, _ = self.ask(self.web(), "Ada Li", known={"Ada Li": {"state": "check", "options": options}})
@@ -2052,7 +2086,7 @@ class TestScholar(unittest.TestCase):
         known = {"Cy Wu": {"state": "check", "options": [{"name": "Cy Wu", "about": "physicist", "scholar": self.CY}]}}
         steps = [scholar.search(["Cy Wu"], known, graph, server._web(Context(fetch_metadata=web.fetch)), ["quant-ph"], "en", "2026-01-02") for _ in range(3)]
         self.assertEqual([step[:2] for step in steps[:2]], [({}, ["Cy Wu"])] * 2)
-        changed, left, _ = steps[2]
+        changed, left, *_ = steps[2]
         self.assertEqual((left, changed["Cy Wu"]["state"], changed["Cy Wu"]["options"], len(scholar._asked)),
                          ([], "check", [{"name": "Cy Wu", "about": "physicist", "scholar": self.CY, "claims": [2, 20]}], 9))
 
@@ -2106,7 +2140,7 @@ class TestScholar(unittest.TestCase):
         def refuse(url, **options):
             if "scholar.google" in url and self.HUB not in url:
                 web.asked.append(("scholar.google.com", "refused"))
-                raise ValueError("Could not read scholar.google.com.")
+                raise ValueError("Could not read scholar.google.com.") from status(url, 429)
             return fetch(url, **options)
         web.fetch = refuse
         found, steps = self.ask(web, "Ada Li")
@@ -2148,6 +2182,32 @@ class TestScholar(unittest.TestCase):
             with self.assertRaises(ValueError):
                 scholar.read(uid, reader)
             self.assertEqual(scholar.room()[0] == 0, closed, uid)
+
+    def test_a_network_that_is_down_is_no_refusal(self):
+        # Without a network, or with paper lookups off in Gamma, Google refused nothing. The reader learns why, and no break starts.
+        said = "Could not read scholar.google.com. Check your connection and try again."
+        for cause in (None, URLError("Name or service not known"), URLError(TimeoutError()), TimeoutError(), IncompleteRead(b"")):
+            self.setUp()
+            web = self.web()
+            fetch = web.fetch
+
+            def down(url, **options):
+                if url.startswith(scholar.PROFILE):
+                    web.asked.append(("scholar.google.com", "down"))
+                    if isinstance(cause, HTTPException):
+                        raise cause
+                    raise ValueError(said) from cause
+                return fetch(url, **options)
+            web.fetch = down
+            self.ctx = Context(fetch_metadata=web.fetch, storage={"people": {"dataVersion": 1, "people": {}}})
+            self.assertEqual(server.scholars(self.ctx, {"names": ["Ada Li"]})["left"], ["Ada Li"])   # where the walk begins
+            for _ in range(2):   # a page at a time, and two in a row are no refusal either
+                with self.assertRaisesRegex(ValueError, "^" + re.escape(said) + "$"):
+                    server.scholars(self.ctx, {"names": ["Ada Li"]})
+            self.assertEqual((self.pages(web), scholar.room()[1], scholar._failed[0]), (["down", "down"], 0, 0), cause)
+            self.assertEqual((self.ctx.storage["people"]["people"], self.ctx.storage["scholar"]["read"]), ({}, {}))   # nobody sought, the page waits
+            self.ctx.fetch_metadata = fetch
+            self.assertEqual(server.scholars(self.ctx, {"names": ["Ada Li"]})["people"]["Ada Li"]["scholar"], self.ADA)
 
     def test_pages_are_counted_for_the_whole_server(self):
         now = time.time()
@@ -2553,10 +2613,10 @@ class TestMatch(unittest.TestCase):
         identify, names = server._identify, [f"Name{chr(65 + n)} Li" for n in range(11)]
 
         def spoilt(*bad):
-            def look(ctx, batch, *args):
+            def look(ctx, batch, *args, **options):
                 if set(bad) & set(batch):
                     raise ValueError("ORCID gave no usable answer. Try again later.")
-                return identify(ctx, batch, *args)
+                return identify(ctx, batch, *args, **options)
             return patch.object(server, "_identify", look)
         # A name that spoils its batch goes on alone, and the others get through.
         with spoilt(names[0]):
@@ -2579,6 +2639,35 @@ class TestMatch(unittest.TestCase):
         with trouble, self.assertRaises(ValueError):
             server.match(ctx, {})
         self.assertNotIn("matching", ctx.storage)
+
+    def test_without_arxiv_the_match_goes_on_and_leaves_the_rest(self):
+        web = self.web()
+        fetch, asked = web.fetch, []
+
+        def busy(*names):
+            def fetch_metadata(url, **options):
+                query = parse_qs(urlsplit(url).query).get("search_query", [""])[0]
+                if "export.arxiv.org" in url and any(f'"{name}"' in query for name in names):
+                    asked.append(query)
+                    raise ValueError("Could not read export.arxiv.org. Check your connection and try again.") from status(url, 503, "60")
+                return fetch(url, **options)
+            return fetch_metadata
+        # arXiv refuses the lookup of Bo Xu and Cy Wu. It is arXiv, not a name, so they don't go on one at a time.
+        # Ada Li was looked up before, and her Google Scholar search follows.
+        ctx = self.context(web, {"Ada Li": {"state": "papers"}}, authors=["Ada Li", "Bo Xu", "Cy Wu"])
+        ctx.fetch_metadata = busy("bo xu")
+        with patch.object(server, "sleep") as slept:
+            self.assertEqual(server.match(ctx, {}), {"looked": 0, "scholar": 1, "left": ["Bo Xu", "Cy Wu"]})
+        # In the background it waits as long as arXiv asks.
+        self.assertEqual((len(asked), slept.call_count, "matching" in ctx.storage), (2, 60, False))
+        self.assertEqual(sorted(ctx.storage["people"]["people"]), ["Ada Li"])
+        # When nothing gets through, the job fails with what happened, so that Gamma tries again. Nobody is marked as sought.
+        for authors, said in ((["Ada Li", "Bo Xu"], r"arXiv refused the request \(503\)\. Try again in a few minutes\."), (["Ada Li"], "arXiv didn't answer")):
+            ctx = self.context(web, {"Ada Li": {"state": "papers"}}, authors=authors)
+            ctx.fetch_metadata = busy("bo xu", "ada li")
+            with patch.object(server, "sleep"), self.assertRaisesRegex(server.Unanswered, said):
+                server.match(ctx, {})
+            self.assertEqual((ctx.storage["people"]["people"], "matching" in ctx.storage), ({"Ada Li": {"state": "papers"}}, False))
 
     def test_a_stopped_match_leaves_matching_to_the_next_background_action(self):
         class Stopped(BaseException):   # Gamma's jobs.Cancelled
@@ -2628,6 +2717,84 @@ class TestMatch(unittest.TestCase):
         # A Google Scholar profile found later keeps the options beside the model's choice.
         self.assertEqual(scholar._known("Ada Li", {**found, "partial": True}, self.ADA, {"name": "Ada Li"}),
                          {**{key: value for key, value in found.items() if key != "sought"}, "scholar": self.ADA})
+
+
+class TestArxivTrouble(unittest.TestCase):
+    """arXiv's search fails now and then, more so after the many requests of a match. Gamma
+    gives every failure of the network as one sentence, with what happened as its cause."""
+
+    def setUp(self):
+        self.slept, self.progressed = [], [0]
+        sleeping = patch.object(server, "sleep", self.slept.append)
+        sleeping.start()
+        self.addCleanup(sleeping.stop)
+
+    def arxiv(self, *failures):
+        """A context whose fetch fails with these, one after another, and then answers."""
+        asked = []
+
+        def fetch(url, **options):
+            asked.append(url)
+            if len(asked) > len(failures):
+                return found(("2601.00001", "Light", ["Ada Li"]))
+            failure = failures[len(asked) - 1]
+            if isinstance(failure, HTTPException) or not isinstance(failure, OSError):
+                raise failure
+            raise ValueError("Could not read export.arxiv.org. Check your connection and try again.") from failure
+        return Context(fetch_metadata=fetch, progress=lambda: self.progressed.__setitem__(0, self.progressed[0] + 1)), asked
+
+    def test_a_search_that_timed_out_is_asked_once_more(self):
+        ctx, asked = self.arxiv(TimeoutError("timed out"))
+        papers, total, _ = server._search(ctx, search_query='au:"ada li"')
+        self.assertEqual(([paper["id"] for paper in papers], total, len(asked)), (["2601.00001"], 1, 2))
+        # Ten seconds, one at a time, so that Stop ends the wait.
+        self.assertEqual((self.slept, self.progressed[0]), ([1] * server.PAUSE, server.PAUSE + 1))
+
+    def test_what_happened_and_how_long_to_wait(self):
+        url, later = "https://export.arxiv.org/api/query", " Try again in a few minutes."
+        for cause, patience, waited, said, wait in (
+                (status(url, 503, "5"), server.PATIENCE, 5, "arXiv refused the request (503)." + later, 5),
+                # Longer than the reader's browser can wait. In the background it can.
+                (status(url, 429, "90"), server.PATIENCE, server.PAUSE, "arXiv refused the request (429)." + later, 90),
+                (status(url, 429, "90"), server.LATER, 90, "arXiv refused the request (429)." + later, 90),
+                (status(url, 502, "Wed, 21 Oct 2026 07:28:00 GMT"), server.PATIENCE, server.PAUSE, "arXiv refused the request (502)." + later, 60),
+                (TimeoutError("timed out"), server.PATIENCE, server.PAUSE, "arXiv didn't answer in time." + later, 60),
+                (URLError(TimeoutError("timed out")), server.PATIENCE, server.PAUSE, "arXiv didn't answer in time." + later, 60),
+                (URLError(socket.gaierror(-2, "Name or service not known")), server.PATIENCE, server.PAUSE,
+                 "arXiv can't be reached. Check your connection and try again in a few minutes.", 60),
+                (ConnectionResetError(104, "Connection reset by peer"), server.PATIENCE, server.PAUSE, "arXiv broke off its answer." + later, 60),
+                (IncompleteRead(b""), server.PATIENCE, server.PAUSE, "arXiv broke off its answer." + later, 60)):
+            self.slept.clear()
+            ctx, asked = self.arxiv(cause, cause)
+            with self.assertRaises(server.Unanswered) as caught:
+                server._search(ctx, patience, id_list="2601.00001")
+            self.assertEqual((str(caught.exception), caught.exception.wait, caught.exception.__cause__, len(asked), len(self.slept)),
+                             (said, wait, cause, 2, waited), cause)
+        # The page gets it as the reason a lookup failed.
+        ctx, asked = self.arxiv(*[status(url, 503)] * 2)
+        with self.assertRaisesRegex(server.Unanswered, r"^arXiv refused the request \(503\)\. Try again in a few minutes\.$"):
+            server.identify(ctx, {"names": ["Ada Li"]})
+        self.assertEqual((len(asked), ctx.storage), (2, {}))
+
+    def test_a_wrong_request_or_another_trouble_is_not_asked_again(self):
+        url = "https://export.arxiv.org/api/query"
+        ctx, asked = self.arxiv(status(url, 400))
+        with self.assertRaises(ValueError) as caught:
+            server._search(ctx, id_list="2601.00001")
+        self.assertEqual((str(caught.exception), type(caught.exception), caught.exception.__cause__.code, len(asked), self.slept),
+                         ("arXiv refused the request (400).", ValueError, 400, 1, []))
+        # What isn't the network stays as Gamma said it. ``_works`` asks for fewer names when an answer is too large.
+        for problem in ("The metadata response is too large.", "Paper lookups are off in Settings → Server → Online services."):
+            ctx, asked = self.arxiv(ValueError(problem))
+            with self.assertRaisesRegex(ValueError, "^" + re.escape(problem) + "$"):
+                server._search(ctx, id_list="2601.00001")
+            self.assertEqual((len(asked), self.slept), (1, []))
+        # An empty answer is a failure that passes, but Gamma keeps it for a minute, so asking at once would get it again.
+        ctx = Context(fetch_metadata=lambda url, **options: asked.append(url) or found(total=3))
+        asked.clear()
+        with self.assertRaises(server.Unanswered) as caught:
+            server._search(ctx, id_list="2601.00001")
+        self.assertEqual((caught.exception.wait, len(asked), self.slept), (60, 1, []))
 
 
 if __name__ == "__main__":

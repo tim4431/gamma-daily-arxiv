@@ -129,22 +129,35 @@ def pace():
 
 
 def gone(exc):
-    """Whether Google said that there is no such profile. Anything else can be a refusal."""
+    """Whether Google said that there is no such profile."""
     return getattr(exc.__cause__, "code", None) in (404, 410)
+
+
+class Unusable(ValueError):
+    """A page that isn't a profile, as Google's test for robots is."""
+
+
+def refused(exc):
+    """Whether Google turned the page down, by its answer or with a page that isn't a profile. A network that is
+    down, an answer that broke off or paper lookups that are off in Gamma are no refusal, and start no break."""
+    return isinstance(exc, Unusable) or getattr(exc.__cause__, "code", None) not in (None, 404, 410)
 
 
 def read(uid, web):
     """The page of one profile, the latest papers first. An address with ``user=`` first is open to programs.
-    Two failures in a row, also of different callers, mean that Google refuses."""
+    Two refusals in a row, also of different callers, mean that Google refuses."""
     _asked.append(time.time())
     try:
         page = _Profile(web.read(f"{PROFILE}{uid}&hl=en&oe=utf8&sortby=pubdate&pagesize=100", "scholar.google.com", PACE))
         if not page.name:
-            raise ValueError("Google Scholar gave no usable page.")
+            raise Unusable("Google Scholar gave no usable page.")
     except ValueError as exc:
-        _failed[0] = 0 if gone(exc) else _failed[0] + 1
-        if _failed[0] >= 2:
-            rest()
+        if refused(exc):
+            _failed[0] += 1
+            if _failed[0] >= 2:
+                rest()
+        elif gone(exc):
+            _failed[0] = 0
         raise
     _failed[0] = 0
     return page
@@ -217,6 +230,7 @@ class Walk:
         self.names = {name: [name, *graph["trails"][name].get("names", ())] for name in names}
         self.mates, self.called = defaultdict(list), defaultdict(list)
         self.lists, self.refused = defaultdict(set), set()   # profiles that a colleague's list proves, and pages Google didn't give now
+        self.trouble, self.answered = None, False   # what kept the network from Google, and whether a page came
         for name in names:
             for surname in dict.fromkeys(_name(own)[-1:] for own in self.names[name]):
                 self.called[surname].append(name)
@@ -298,7 +312,6 @@ class Walk:
     def go(self, web, day, pages=STEP):
         """Look at what is known, then read some pages. A page that Google didn't give waits for the next step."""
         self.listed(list(self.graph["seen"]))
-        answered = False
         for _ in range(pages):
             uid = (self.next() if self.open else None) or self.unsure()
             if not uid or not room()[0]:
@@ -308,13 +321,16 @@ class Walk:
             except ValueError as exc:
                 if gone(exc):   # the profile was deleted
                     self.graph["read"][uid] = day
-                else:
+                elif refused(exc):
                     self.refused.add(uid)
+                else:   # not Google's doing, and the next page would fare no better. This one waits
+                    self.trouble = exc
+                    break
                 continue
-            answered = True
+            self.answered = True
             self.compare(uid, page.titles)
             self.listed([other for other in page.others if other in self.graph["seen"]])
-        if self.refused and not answered:
+        if self.refused and not self.answered:
             rest()
 
 
@@ -386,15 +402,21 @@ def _set_out(names, known, graph, web, categories, language):
 
 
 def search(names, known, graph, web, categories, language, day):
-    """One step for these names: ``({name: person}, names left, seconds to wait)``."""
+    """One step for these names: ``({name: person}, names left, seconds to wait, why)``.
+    ``why`` is ``google`` for Google's break, and ``arxiv`` when arXiv didn't answer."""
     names = [name for name in names if wanted(name, known.get(name, {}))]
     if not names:
-        return {}, [], 0
+        return {}, [], 0, ""
     for name, person in known.items():
         if person.get("scholar"):
             learn(graph, person["scholar"], person.get("name") or name)
-    fresh = [name for name in names if name not in graph["trails"]][:people.BATCH]
-    found = _set_out(fresh, known, graph, web, categories, language) if fresh else {}
+    fresh, stalled = [name for name in names if name not in graph["trails"]][:people.BATCH], 0
+    try:
+        found = _set_out(fresh, known, graph, web, categories, language) if fresh else {}
+    except ValueError as exc:   # arXiv didn't answer. These names wait for it without a trail, so nobody counts as sought
+        if not getattr(exc, "wait", 0):
+            raise
+        found, stalled = {}, exc.wait
     own = [person["scholar"] for person in known.values() if person.get("scholar") and "photo" not in person]
     walk = Walk([name for name in names if name in graph["trails"] and name not in found], graph, own,
                 {name: set(known.get(name, {}).get("not", ())) for name in names})
@@ -402,8 +424,10 @@ def search(names, known, graph, web, categories, language, day):
     found |= walk.found
     ahead = any(name not in graph["trails"] for name in names)
     # A page that Google didn't give may be the one.
-    lost = [] if ahead or walk.refused or walk.next() else walk.open
+    lost = [] if ahead or walk.refused or walk.trouble or walk.next() else walk.open
     changed = {name: _known(name, known.get(name, {}), uid, graph["seen"][uid]) for name, uid in found.items()}
+    if walk.trouble and not (walk.answered or changed):   # nothing came of this step, and the reader is to know why
+        raise walk.trouble
     for name in lost:
         person = known.get(name, {})
         if graph["trails"][name].get("silent"):   # Wikidata may know the profile, so this isn't the end
@@ -426,4 +450,7 @@ def search(names, known, graph, web, categories, language, day):
     for name in [*found, *lost]:
         graph["trails"].pop(name, None)
     left = [name for name in names if name not in found and name not in lost]
-    return changed, left, room()[1] if left and not ahead else 0
+    if stalled:
+        return changed, left, stalled, "arxiv"
+    wait = room()[1] if left and not ahead else 0
+    return changed, left, wait, "google" if wait else ""

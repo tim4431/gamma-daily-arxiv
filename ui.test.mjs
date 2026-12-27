@@ -707,3 +707,50 @@ test("a Google Scholar search for one person can be stopped, and after Google's 
     assert.deepEqual(calls, [], "Stop ends the wait for the break too");
   } finally { Object.assign(globalThis, { setTimeout: wait, clearTimeout: stop }); }
 });
+
+test("when arXiv doesn't answer, the Google Scholar search says so in both languages and goes on by itself", async () => {
+  const names = ["Bo Xu", "Di Ma"], person = { state: "sure", orcid: "0000-0002-1825-0097" }, timers = new Map();
+  let ids = 0;
+  const { setTimeout: wait, clearTimeout: stop } = globalThis;
+  globalThis.setTimeout = (run, time, ...more) => { if (time < 30000) return wait(run, time, ...more); const id = "t" + ++ids; timers.set(id, run); return id; };
+  globalThis.clearTimeout = (id) => typeof id === "string" ? timers.delete(id) : stop(id);
+  try {
+    for (const [locale, [preferences, people, all, one], said] of [
+      ["en-US", ["Preferences", "See who they are…", "Find 2 on Google Scholar", "Find Google Scholar: Di Ma"], [
+        /arXiv didn’t answer\. The search for 2 more goes on at \d\d:\d\d[^,]*, while this tab is open\./,
+        /Google Scholar allows only a few pages at a time\. The search for 1 more goes on at \d\d:\d\d[^,]*, while this tab is open\./,
+        /arXiv didn’t answer\. The search goes on at \d\d:\d\d[^,]*, while this tab is open\./]],
+      ["zh-CN", ["偏好设置", "查看身份…", "在 Google 学术中查找 2 人", "查找 Google 学术主页: Di Ma"], [
+        /arXiv 没有响应。保持此标签页打开，将于 \d\d:\d\d 继续查找其余 2 人。/,
+        /Google 学术每次只允许读取少量页面。保持此标签页打开，将于 \d\d:\d\d 继续查找其余 1 人。/,
+        /arXiv 没有响应。保持此标签页打开，将于 \d\d:\d\d 继续查找。/]]]) {
+      const calls = [], answers = [{ people: {}, left: names, wait: 60, why: "arxiv" },
+        { people: { "Bo Xu": { ...person, scholar: "BBBBBBBBBBBJ" } }, left: ["Di Ma"], wait: 1800, why: "google" },
+        { people: {}, left: ["Di Ma"], wait: 60, why: "arxiv" }, { people: { "Di Ma": { ...person, scholar: "DDDDDDDDDDDJ" } }, left: [], wait: 0 }];
+      const page = screen({ locale, state: reader({ authors: names }),
+        gamma: kept({ "2026-01-02": day([]), people: { dataVersion: 1, people: Object.fromEntries(names.map((name) => [name, person])) } }, { backend: { call: async (name, args) => {
+          calls.push([name, args.names.join(), ...(args.again ? ["again"] : [])]);
+          return answers.shift();
+        } } }) });
+      const ring = async () => { const runs = [...timers.values()]; timers.clear(); runs.forEach((run) => run()); await settle(page); };
+      await page.open();
+      await page.press(preferences);
+      await page.press(people);
+      await page.press(all);
+      await settle(page);
+      assert.match(page.text(), said[0]);
+      assert.doesNotMatch(page.text(), /Google Scholar allows|Google 学术每次/);
+      // It goes on by itself, and then Google's break is the reason to wait.
+      await ring();
+      assert.match(page.text(), said[1]);
+      assert.doesNotMatch(page.text(), /arXiv didn’t answer|arXiv 没有响应/);
+      // The row of one person says it too, and the search goes on for them.
+      await page.press(one);
+      await settle(page);
+      assert.match(page.text(), said[2]);
+      await ring();
+      assert.deepEqual(calls, [["scholars", "Bo Xu,Di Ma"], ["scholars", "Bo Xu,Di Ma"], ["scholars", "Di Ma", "again"], ["scholars", "Di Ma"]], locale);
+      assert.doesNotMatch(page.text(), /The search for \d+ more goes on at|继续查找其余/);
+    }
+  } finally { Object.assign(globalThis, { setTimeout: wait, clearTimeout: stop }); }
+});
