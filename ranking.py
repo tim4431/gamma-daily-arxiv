@@ -15,6 +15,12 @@ FOLLOWING = 0.5    # what a followed author adds to the rank in the feed
 AUTHOR_BOOST = 0.15
 CLOSE = 0.12       # the least similarity of a discovery
 BYLINE = 20
+# What a score of the reader's AI model adds, from unrelated (0) to central (3).
+# Central counts nearly as much as a followed author, related as a keyword in
+# the title or a close paper, and nearby less than a shared author: it only
+# orders the rest. From related on, the model recommends a paper.
+RATED = (0, 0.1, 0.25, 0.45)
+RECOMMENDS = 2
 
 
 def _fold(value):
@@ -572,32 +578,56 @@ def _card(paper, title, abstract, authors, topics):
             "matches": list(fields), "abstract": paper["abstract"][:5000]}, fields
 
 
+def _keywords(settings):
+    """The followed keywords by how the reader's AI model may spell them."""
+    return {topic.casefold(): topic for topic in settings["topics"]}
+
+
 def cards(papers, settings):
-    """Papers with what the reader follows now. Nothing ranks or hides them."""
-    wanted = _wanted(settings)
-    return [_card(paper, _fold(paper["title"]), _fold(paper["abstract"]), *wanted)[0] for paper in papers]
+    """Papers with what the reader follows now. Nothing ranks or hides them.
+    The keywords the AI model sorted a paper under count while they are
+    followed and the model ranks. They stay stored, for when it ranks again."""
+    ranks = settings.get("personalized", True) and settings.get("aiRanking")
+    wanted, named = _wanted(settings), _keywords(settings) if ranks else {}
+    found = []
+    for paper in papers:
+        card = _card(paper, _fold(paper["title"]), _fold(paper["abstract"]), *wanted)[0]
+        given = card.pop("sorted", None)
+        terms = [named.get(term.casefold()) for term in given if isinstance(term, str)] if isinstance(given, list) else []
+        if terms := [term for term in dict.fromkeys(terms) if term and term not in card["matches"]]:
+            card["matches"], card["sorted"] = [*card["matches"], *terms], terms
+        found.append(card)
+    return found
 
 
-def shortlist(papers, settings, seen, examples=(), past=(), room=LIMIT):
-    """The feed of a day, what else the reader follows in it, and how many
-    papers are left for a longer feed. The feed recommends: at most half of it
-    is what the reader follows, as long as there is something else. Without personalization it
-    holds direct matches alone."""
-    personalized = settings.get("personalized", True)
-    authors, topics = _wanted(settings)
-    exclude = _phrases(settings["exclude"], variants=personalized)
-    candidates, hits = [], {}
+def unseen(papers, settings, seen):
+    """The papers a feed chooses from, with their folded title and abstract:
+    none that an earlier list had, and none with a muted phrase."""
+    exclude = _phrases(settings["exclude"], variants=settings.get("personalized", True))
     for paper in papers:
         if paper["id"] in seen:
             continue
         title = _fold(paper["title"])
         abstract = _fold(paper["abstract"])
         text = title + "\n" + abstract
-        if any(muted.matches(text) for muted in exclude):
-            continue
+        if not any(muted.matches(text) for muted in exclude):
+            yield paper, title, abstract
+
+
+def shortlist(papers, settings, seen, examples=(), past=(), room=LIMIT, ratings=None):
+    """The feed of a day, what else the reader follows in it, and how many
+    papers are left for a longer feed. The feed recommends: at most half of it
+    is what the reader follows, as long as there is something else. Without personalization it
+    holds direct matches alone. ``ratings`` are what the reader's AI model
+    said of some papers: ``{id: (score, keyword or "")}``."""
+    personalized = settings.get("personalized", True)
+    authors, topics = _wanted(settings)
+    exclude = _phrases(settings["exclude"], variants=personalized)
+    candidates, hits = [], {}
+    for paper, title, abstract in unseen(papers, settings, seen):
         result, hits[paper["id"]] = _card(paper, title, abstract, authors, topics)
-        result.pop("recommendation", None)
-        result.pop("abstractFocus", None)
+        for key in ("recommendation", "abstractFocus", "sorted"):
+            result.pop(key, None)
         candidates.append(result)
 
     related = _recommendations(candidates, examples) if personalized else {}
@@ -606,11 +636,24 @@ def shortlist(papers, settings, seen, examples=(), past=(), room=LIMIT):
         for key, link in _topic_links(candidates, hits, past, topics, exclude).items():
             if key not in related or not related[key][1] or related[key][0] < link[0]:
                 related[key] = link
+    rated, named = (ratings or {}) if personalized else {}, _keywords(settings)
     ranked = []
     for paper in candidates:
         in_title = sum(title for title, _, _ in hits[paper["id"]].values())
         followed, matches = paper["followed"], paper["matches"]
         affinity, strong, reason = related.get(paper["id"], (0, False, None))
+        score, keyword = rated.get(paper["id"], (0, ""))
+        if score >= RECOMMENDS:
+            # The model can tell a keyword's subject where the paper words it otherwise.
+            keyword = named.get(keyword.casefold())
+            keyword = keyword if keyword not in matches else None
+            if not (followed or matches) and (keyword or not strong):
+                # Version 0.7 shows the terms of any reason, and goes back to it without them.
+                reason = {"source": "ai", "terms": [], **({"topic": keyword} if keyword else {})}
+            if keyword:
+                matches.append(keyword)
+                paper["sorted"] = [keyword]
+            strong = True
         # Without anything to follow, all papers compete on equal terms.
         group = FOLLOWED if followed or matches or not (settings["authors"] or topics) else RELATED if strong else OTHER
         if group == OTHER:
@@ -621,7 +664,7 @@ def shortlist(papers, settings, seen, examples=(), past=(), room=LIMIT):
             paper["recommendation"] = reason
         # Turning personalization off restores the original literal title,
         # abstract and newest-first ordering, with followed authors on top.
-        relevance = affinity + topic_scores.get(paper["id"], 0) + (
+        relevance = affinity + topic_scores.get(paper["id"], 0) + RATED[score] + (
             FOLLOWING * (0.8 + 0.2 * len(followed)) if personalized and followed else 0)
         ranked.append(_Candidate(paper, group, 0 if personalized else len(followed), relevance, in_title))
     return _select(ranked, room)

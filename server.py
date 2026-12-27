@@ -1,24 +1,29 @@
 """Daily arXiv for Gamma. The selected categories leave the server and, once
 the reader asks for it, the library papers to find on arXiv, the followed names
-for arXiv, ORCID and Wikidata, and what the reader's own AI model gets to read."""
+for arXiv, ORCID and Wikidata, single profile ids for Google Scholar, and what
+the reader's own AI model gets to read."""
 
 import json
 import re
 from datetime import date, datetime, time, timedelta, timezone
+from http.client import HTTPException
 from itertools import chain
+from time import monotonic
 from types import SimpleNamespace
 from urllib.parse import urlencode
 from xml.etree import ElementTree as ET
 from zoneinfo import ZoneInfo
 
 if __package__:  # Gamma loads the entry point as a package.
-    from . import pairing, people, writing
-    from .ranking import LIMIT, Follows, cards, distinct, history_examples, shortlist
+    from . import pairing, people, portraits, scholar, writing
+    from .ranking import LIMIT, RATED, Follows, cards, distinct, history_examples, shortlist, unseen
 else:  # Standalone tests.
     import pairing
     import people
+    import portraits
+    import scholar
     import writing
-    from ranking import LIMIT, Follows, cards, distinct, history_examples, shortlist
+    from ranking import LIMIT, RATED, Follows, cards, distinct, history_examples, shortlist, unseen
 
 ATOM = "{http://www.w3.org/2005/Atom}"
 ARXIV = "{http://arxiv.org/schemas/atom}"
@@ -36,6 +41,7 @@ HISTORY = 60      # lists to keep. arXiv has the older ones
 NEWYORK = ZoneInfo("America/New_York")
 ANSWER = 18_000   # characters. Gamma cuts what the chat gets at 20,000
 PAGE = 2000   # what the feed holds at most, and as many from the search
+WORK = 8 * 60   # seconds of one background match. Gamma runs one background action at a time, so a refresh waits. The next run takes up the rest
 MARKS = ("liked", "saved")
 SNAPSHOT = {"id": str, "title": str, "abstract": str, "authors": list, "authorCount": int, "categories": list,
             "followed": list, "matches": list}
@@ -70,6 +76,9 @@ def validate(settings):
         "topics": _terms(settings.get("topics", []), "keywords"),
         "exclude": _terms(settings.get("exclude", []), "muted phrases"),
         "personalized": _switch(settings, "personalized", True),
+        "aiRanking": _switch(settings, "aiRanking", False),
+        "aiMatching": _switch(settings, "aiMatching", False),
+        "matchDaily": _switch(settings, "matchDaily", False),
         "libraryTitles": _terms(settings.get("libraryTitles", []), "library titles"),   # from before version 0.7
         "figures": figures,
         "summaries": _switch(settings, "summaries", False),
@@ -289,8 +298,10 @@ def _covers(listed, settings):
                            and set(made["exclude"]) <= set(sought["exclude"]))
 
 
-def _pick(ctx, settings, papers, capped, day, more=False):
-    """Choose from the papers of a day and keep them as its list."""
+def _pick(ctx, settings, papers, capped, day, more=False, ask=False):
+    """Choose from the papers of a day and keep them as its list. With ``ask``,
+    the reader's AI model then rates the papers it hasn't rated yet, if it
+    ranks, and they are chosen again. Other picks use the ratings there are."""
     # Another check of a day picks again. Only older editions count towards
     # deduplication, including editions from the first API.
     past = [paper for other in _days(ctx.storage) if other < day for paper in ctx.storage[other]["papers"]]
@@ -306,38 +317,109 @@ def _pick(ctx, settings, papers, capped, day, more=False):
     room = before.get("room", LIMIT)
     if more:   # than there is to see, also in a list from before the feed had an end
         room = max(room, before.get("picks", len(before.get("papers", ())))) + LIMIT
-    picked, rest, left = shortlist([*papers, *previous], settings, seen, examples, past, room)
     followed = settings["authors"] or settings["topics"]
     now = ctx.now.isoformat(timespec="seconds")
-    facts = {"picks": len(picked), "left": left, "room": room, "scanned": len(papers) + len(previous), "capped": capped,
-             "matched": sum(bool(paper["followed"] or paper["matches"]) for paper in [*picked, *rest]),
-             "categories": settings["categories"], "made": _sought(settings), "checked": now,
-             "since": before.get("since") or before.get("checked") or now}
+    pool, rating = [*papers, *previous], settings["personalized"] and settings["aiRanking"]
 
-    while True:
-        kept = [*picked, *rest]
-        new = [paper["id"] for paper in kept if paper["id"] in listed and paper["id"] not in known
-               and (paper["followed"] or paper["matches"] or not followed)]
+    def choose(problem):
+        """Pick and keep the list. A second pick counts as new what the first one did."""
+        picked, rest, left = shortlist(pool, settings, seen, examples, past, room, _ratings(ctx.storage.get(day)) if rating else None)
+        facts = {"picks": len(picked), "left": left, "room": room, "scanned": len(papers) + len(previous), "capped": capped,
+                 "matched": sum(bool(paper["followed"] or paper["matches"]) for paper in [*picked, *rest]),
+                 "categories": settings["categories"], "made": _sought(settings), "checked": now,
+                 "since": before.get("since") or before.get("checked") or now, **({"rankProblem": problem} if problem else {})}
+        while True:
+            kept = [*picked, *rest]
+            new = [paper["id"] for paper in kept if paper["id"] in listed and paper["id"] not in known
+                   and (paper["followed"] or paper["matches"] or not followed)]
 
-        def edition(old):
-            notes = {paper["id"]: _notes(paper) for paper in (old or {}).get("papers", ())}
-            return {"papers": [{**paper, **notes.get(paper["id"], {})} for paper in kept], **facts,
-                    **({"unsent": new} if ctx.scheduled and new else {})}
-        try:
-            _save(ctx, day, edition)
-            break
-        except ValueError as exc:
-            # Gamma 0.5.7 and older keep 1 MiB in one value, some 400 papers.
-            if "size limit" not in str(exc) or not rest:
-                raise
-            rest = rest[:len(rest) // 2]
+            def edition(old):
+                old = old or {}
+                notes = {paper["id"]: _notes(paper) for paper in old.get("papers", ())}
+                return {"papers": [{**paper, **notes.get(paper["id"], {})} for paper in kept], **facts,
+                        **({"ratings": old["ratings"]} if old.get("ratings") else {}),   # also while the model doesn't rank
+                        **({"unsent": new} if ctx.scheduled and new else {})}
+            try:
+                _save(ctx, day, edition)
+                return kept, new
+            except ValueError as exc:
+                # Gamma 0.5.7 and older keep 1 MiB in one value, some 400 papers.
+                if "size limit" not in str(exc) or not rest:
+                    raise
+                rest = rest[:len(rest) // 2]
+
+    kept, new = choose(before.get("rankProblem", "") if rating else "")
+    if ask and rating:
+        # The best of the list first, in case the model stops on the way.
+        order = {paper["id"]: place for place, paper in enumerate(kept)}
+        rated, problem = _rate(ctx, settings, day, sorted((paper for paper, *_ in unseen(pool, settings, seen)),
+                                                          key=lambda paper: order.get(paper["id"], len(order))))
+        if rated:
+            kept, new = choose(problem)
+        elif problem != ctx.storage[day].get("rankProblem", ""):
+            _save(ctx, day, lambda old: old and {**{key: value for key, value in old.items() if key != "rankProblem"},
+                                                 **({"rankProblem": problem} if problem else {})})
     return {"date": day, "papers": len(kept), "new": len(new), "scanned": len(papers)}
+
+
+def _ratings(listed):
+    """What the reader's AI model said of the papers of a day: ``{id: (score, keyword or "")}``."""
+    stored = (listed or {}).get("ratings")
+    return {key: tuple(value) for key, value in stored.items() if isinstance(value, list) and len(value) == 2
+            and type(value[0]) is int and 0 <= value[0] < len(RATED) and isinstance(value[1], str)} if isinstance(stored, dict) else {}
+
+
+def _reader(ctx, settings):
+    """What the model learns of the reader to rate papers: what they follow and mute,
+    the titles of the papers they marked last, and a few from their library."""
+    # Samples: every request repeats them, so each more title leaves room for
+    # fewer papers. The latest marks tell most, and all count in the local ranking.
+    marked = sorted(_marked(ctx.storage), key=lambda row: row[0], reverse=True)[:30]
+    return {"topics": settings["topics"], "authors": settings["authors"], "exclude": settings["exclude"],
+            "read": [paper["title"] for _, _, paper, _, _ in marked], "library": settings["libraryTitles"][:10]}
+
+
+def _rate(ctx, settings, day, papers):
+    """Let the reader's AI model rate the papers of a day it hasn't rated yet,
+    all of them, in as many requests as they take. Each answer is kept as it
+    comes. Trouble leaves the list as it is, with a sentence for the reader, and
+    the next check goes on. Gives how many papers it rated, and that sentence."""
+    known = _ratings(ctx.storage.get(day))
+    waiting = [paper for paper in papers if paper["id"] not in known]
+    if not waiting:
+        return 0, ""
+    reader = _reader(ctx, settings)
+    # Muted phrases alone are nothing to compare a paper with. A rating would say nothing.
+    if not any(reader[key] for key in ("topics", "authors", "read", "library")):
+        return 0, ""
+    available = getattr(ctx.ai, "decisions_available", None)
+    if available is None:   # before extension API 2.4.0
+        return 0, "Update Gamma to rank papers with your AI model."
+    if not available:
+        return 0, ("Your AI model can't rank papers now. Check that Daily arXiv may use it in Settings → Extensions "
+                   "and that a model is set up in Settings → AI, or try again tomorrow.")
+    rated = 0
+    _save(ctx, day, lambda old: old and {**old, "ranking": True})   # for the page, while the model rates
+    try:
+        for request in writing.rating_requests(waiting, reader):
+            ctx.progress()
+            try:
+                found = writing.ratings(ctx.ai, request)
+            except ValueError as exc:   # also Gamma's limit of 200 requests a day before API 2.5.0
+                return rated, str(exc)
+            _save(ctx, day, lambda old: old and {**old, "ratings": {**(old.get("ratings") or {}), **found}})
+            rated += len(found)
+    finally:
+        # A stopped job can leave it behind. The next check of the day writes the list anew.
+        _save(ctx, day, lambda old: old and {key: value for key, value in old.items() if key != "ranking"})
+    return rated, ""
 
 
 def refresh(ctx, args):
     """Get the newest list, or the one of ``date``. ``more`` makes the feed of
     that day longer. ``again`` goes through the lists from before the reader
     followed something else, the newest first."""
+    _unmatched(ctx)
     settings = _preferences(ctx)
     settings["libraryTitles"] += _kept(ctx.storage, "titles") or []
     categories = sorted(settings["categories"])
@@ -361,8 +443,8 @@ def refresh(ctx, args):
     others = [other for other in _days(ctx.storage) if other != day]
     for old in _since(ctx.storage, others)[:max(0, len(others) + 1 - HISTORY)]:
         _drop(ctx, old)
-    # The list is there to read while the summaries are still on their way.
-    found = _pick(ctx, settings, papers, capped, day, more)
+    # The list is there to read while the AI model still rates it and sums it up.
+    found = _pick(ctx, settings, papers, capped, day, more, ask=not more)
     if settings["summaries"]:
         _summarize(ctx, day, settings["language"])
     if ctx.storage[day].get("unsent"):   # Gamma sends the notice when this action ends
@@ -544,24 +626,58 @@ def titles(ctx, args):
     _save(ctx, "titles", lambda data: {**_versioned(data), "titles": chosen} if chosen else None)
 
 
+WHO = ("state", "orcid", "scholar", "names", "options")   # what says who somebody is
+
+
 def _link(ctx, people, known=None, again=False):
     """Keep who some authors are, and say who they are now. With ``known``,
-    somebody who changed since then stays, and so does what the reader said,
-    unless they asked for that name ``again``."""
+    what a search found from there: somebody who is another person since then
+    stays, and so does what the reader said, unless they asked for that name
+    ``again``. What another search added meanwhile, such as a photo, stays too."""
     def change(data):
         data = _versioned(data, people={})
         kept = dict(data["people"])
         for name, person in people.items():
-            if known is not None and (kept.get(name) != known.get(name) or not again and _said(kept.get(name))):
-                continue
-            latest = kept.pop(name, {}).get("latest")
+            if known is not None:
+                then, now = known.get(name) or {}, kept.get(name) or {}
+                if any(then.get(key) != now.get(key) for key in WHO) or not again and _said(now):
+                    continue
+                if person is not None:
+                    person = _onto(now, then, person)
+            before = kept.pop(name, {})
             if person is not None:
-                kept[name] = {**({"latest": latest} if latest else {}), **person}
+                # A photo stays as long as it can be the same person. It goes when the reader says it is nobody, or corrects a guess.
+                said = person.get("state") == "reader" and (before.get("state") == "papers" or not set(person) - {"state"})
+                one = any(before.get(key) and before[key] == person.get(key) for key in ("orcid", "scholar"))
+                same = not said and (not (before.get("orcid") or before.get("scholar")) or one)
+                # Whom the reader keeps, as with Keep, needs no search again. A name they add can lead to another profile.
+                sought = dict(before.get("sought") or {}) if known is None and one else {}
+                if set(person.get("names", ())) - set(before.get("names", ())):
+                    sought.pop("scholar", None)
+                # A Google Scholar profile the reader replaced is somebody else's, which the next search must know.
+                wrong = [*person.get("not", ()), *before.get("not", ()), *([before["scholar"]] if _said(person) and before.get("scholar") else [])]
+                wrong = [uid for uid in dict.fromkeys(wrong) if uid != person.get("scholar")]
+                kept[name] = {**{key: before[key] for key in ("latest", *(("photo", "site") if same else ())) if key in before},
+                              **({"sought": sought} if sought else {}),
+                              **{key: value for key, value in person.items() if key != "not"}, **({"not": wrong} if wrong else {})}
         return {**data, "people": kept} if kept else None
 
     _save(ctx, "people", change)
     now = _kept(ctx.storage, "people")
     return {name: now.get(name) for name in people}
+
+
+def _onto(now, then, found):
+    """What a search ``found`` for somebody as they were ``then``, onto how they
+    are ``now``. What changed meanwhile stays, and searches each keep the day they looked."""
+    person = {}
+    for key in dict.fromkeys([*now, *found]):
+        source = now if now.get(key) != then.get(key) else found
+        if key in source:
+            person[key] = source[key]
+    if isinstance(now.get("sought"), dict) and isinstance(found.get("sought"), dict):
+        person["sought"] = _onto(now["sought"], then.get("sought", {}), found["sought"])
+    return person
 
 
 def _said(person):
@@ -573,30 +689,225 @@ def link(ctx, args):
     return _link(ctx, people.read(args.get("people")))
 
 
+def _web(ctx):
+    def read(url, group, interval):
+        # A bad answer that came through would be repeated for as long as it is cached.
+        try:
+            return ctx.fetch_metadata(url, cache_seconds=60, min_interval=interval, rate_group=group)
+        except HTTPException as exc:   # a site that breaks off or answers wrongly spoils only its own page
+            raise ValueError(f"Could not read {group}. Check your connection and try again.") from exc
+
+    return SimpleNamespace(arxiv=lambda **query: _search(ctx, **query), read=read)
+
+
 def identify(ctx, args):
     """Find out who some followed names are, and keep it. arXiv, ORCID and
     Wikidata get the names. With a ``profile``, the reader says who one is.
     Whom the reader settled is left alone, unless they ask ``again``. The
     ``categories`` can be ones that aren't saved yet."""
     names, profile = _terms(args.get("names"), "names"), args.get("profile")
-    if not 0 < len(names) <= people.BATCH:
+    if not 0 < len(names) <= people.BATCH:   # one look, about a minute while the page waits. It sends the others next
         raise ValueError(f"Send 1 to {people.BATCH} names.")
     settings = validate({**ctx.settings, **({"categories": args["categories"]} if args.get("categories") else {})})
-    language, again, known = _language(ctx, args), _switch(args, "again", False), _kept(ctx.storage, "people")
-    # A bad answer that came through would be repeated for as long as it is cached.
-    web = SimpleNamespace(
-        arxiv=lambda **query: _search(ctx, **query),
-        read=lambda url, group, interval: ctx.fetch_metadata(url, cache_seconds=60, min_interval=interval, rate_group=group))
-    if profile is not None:
-        return _link(ctx, {names[0]: people.look_up(names[0], profile, web, language)}, known, True)
+    language, again = _language(ctx, args), _switch(args, "again", False)
+    if profile is not None:   # what the reader says counts, whatever changed meanwhile
+        return _link(ctx, {names[0]: people.look_up(names[0], profile, _web(ctx), language)})
+    return _identify(ctx, names, settings, language, again)
+
+
+def _identify(ctx, names, settings, language, again=False):
+    """Look up who these names are and keep it, for the page and the background match.
+    With ``aiMatching``, the reader's AI model chooses where the papers alone don't tell."""
+    known, web = _kept(ctx.storage, "people"), _web(ctx)
     open_ = [name for name in names if again or not _said(known.get(name))]
     # Until version 0.7 the reader linked a profile, and nobody looked for other names.
     linked = {name: known[name]["scholar"] for name in open_ if known.get(name, {}).get("scholar") and not known[name].get("state")}
     found = {name: people.look_up(name, profile, web, language) for name, profile in linked.items()}
     if rest := [name for name in open_ if name not in linked]:
-        found |= people.identify(rest, web, settings["categories"], language)
+        # ``decide`` came with Gamma's extension API 2.4.0
+        ai = ctx.ai if settings.get("aiMatching", False) and getattr(ctx.ai, "decisions_available", False) else None
+        found |= people.identify(rest, web, settings["categories"], language, ai, _profiles(ctx) if ai else {})
     now = _link(ctx, found, known, again) if found else {}
     return {name: now.get(name, known.get(name)) for name in names}
+
+
+def _profiles(ctx):
+    """The Google Scholar profiles known so far, which tell the AI model more about somebody."""
+    stored = ctx.storage.get("scholar") or {}
+    return stored.get("seen", {}) if stored.get("dataVersion") == 1 else {}
+
+
+class _Graph(dict):
+    """The graph of ``scholar.py``, which remembers how it was stored, to tell what an action added."""
+
+
+def _graph(ctx):
+    stored = ctx.storage.get("scholar") or {}
+    stored = stored if stored.get("dataVersion") == 1 else {}
+    scholar.recall(stored)   # also what another run of this server asked of Google
+    raw = json.dumps({key: stored.get(key, {}) for key in ("seen", "read", "trails")})
+    graph = _Graph(json.loads(raw))
+    graph.before = json.loads(raw)
+    return graph
+
+
+def _keep_graph(ctx, graph, names=()):
+    """Add what this action learned to the graph, which another one may have
+    changed meanwhile. The latest profiles are enough to go on, and the trails
+    of those who are still followed or asked for (``names``). Together they
+    fit into the 1 MiB that Gamma 0.5.7 and older keep in one value."""
+    before = getattr(graph, "before", {"seen": {}, "read": {}, "trails": {}})
+
+    def change(data):
+        data = data if (data or {}).get("dataVersion") == 1 else {}
+        kept = {key: dict(data.get(key, {})) for key in ("seen", "read", "trails")}
+        for uid, person in graph["seen"].items():
+            if person != (was := before["seen"].get(uid, {})):
+                there = kept["seen"].get(uid) or was
+                kept["seen"][uid] = {**there, **{key: value for key, value in person.items() if was.get(key) != value},
+                                     "by": list(dict.fromkeys([*there.get("by", ()), *person.get("by", ())]))}
+        for key in ("read", "trails"):
+            for old in before[key].keys() - graph[key].keys():
+                kept[key].pop(old, None)
+            kept[key] |= {one: value for one, value in graph[key].items() if before[key].get(one) != value}
+        followed = {*ctx.settings.get("authors", ()), *_kept(ctx.storage, "people"), *names}
+        kept["trails"] = {name: trail for name, trail in kept["trails"].items() if name in followed}
+        scholar.recall(data)
+        # What pages said is read and written whole at every step, and gone through for every page. The latest
+        # 2000 profiles, of a hundred pages or more, are enough to go on, and a page lists the others again.
+        seen = list(kept["seen"].items())[-2000:]
+        while True:
+            kept["seen"] = dict(seen)
+            kept["read"] = {uid: day for uid, day in kept["read"].items() if uid in kept["seen"]}
+            value = {"dataVersion": 1, **kept, **scholar.pace()}
+            if not seen or len(json.dumps(value)) < 900_000:
+                return value
+            seen = seen[(len(seen) + 1) // 2:]
+
+    _save(ctx, "scholar", change)
+
+
+def scholars(ctx, args):
+    """Go on looking for the Google Scholar profiles of these names: ask arXiv
+    and Wikidata about ten of them, or read a few profile pages. The page calls
+    it again for those who are ``left``, unless Google wants a break of some
+    seconds (``wait``). ``again`` starts over with these names, and reads
+    again the pages read more than a month ago."""
+    names = _terms(args.get("names"), "names")
+    settings = validate({**ctx.settings, **({"categories": args["categories"]} if args.get("categories") else {})})
+    return _scholars(ctx, names, settings["categories"], _language(ctx, args), _switch(args, "again", False))
+
+
+def _scholars(ctx, names, categories, language, again=False):
+    """One step of the search for Google Scholar profiles, for the page and the background match."""
+    known, graph = _kept(ctx.storage, "people"), _graph(ctx)
+    if again:
+        for name in names:
+            graph["trails"].pop(name, None)
+        month = f"{ctx.now - timedelta(days=30):%Y-%m-%d}"
+        graph["read"] = {uid: day for uid, day in graph["read"].items() if day >= month}
+    # A few hundred at a time keep the trails small. The page asks again for the others.
+    changed, left, wait = scholar.search(names[:200], known, graph, _web(ctx), categories, language, f"{ctx.now:%Y-%m-%d}")
+    found = _link(ctx, changed, known, True) if changed else {}   # first, as the graph may not fit
+    _keep_graph(ctx, graph, names)
+    return {"people": found, "left": left + names[200:], "wait": wait}
+
+
+def match(ctx, args):
+    """Find out who the followed authors are whom nobody looked up yet, and go
+    on to the Google Scholar profiles of those without one, in the background.
+    A schedule runs it after the daily check, if the reader wants that. It
+    stops after some minutes or when Google wants a break, and the next run
+    goes on. While it works, ``matching`` says since when and for whom."""
+    _unmatched(ctx)
+    settings = validate(ctx.settings)
+    if ctx.scheduled and not settings.get("matchDaily", False):
+        return {"looked": 0, "scholar": 0, "left": []}
+    start, language, known = monotonic(), _language(ctx, args), _kept(ctx.storage, "people")
+    # A Google Scholar search or a photo may have left marks on somebody nobody looked up.
+    fresh = [name for name in settings["authors"] if not (known.get(name) or {}).get("state")]
+    searched = lambda known: [name for name in settings["authors"] if (person := known.get(name) or {}).get("state")
+                              and scholar.wanted(name, person) and not person.get("sought", {}).get("scholar")]
+    names = [name for name in settings["authors"] if name in {*fresh, *searched(known)}]
+    if not names:
+        return {"looked": 0, "scholar": 0, "left": []}
+    _save(ctx, "matching", lambda _: {"started": ctx.now.isoformat(timespec="seconds"), "names": names})
+    looked, found, left, problem, stepped = 0, 0, [], None, False
+    batches, missed = [fresh[at:at + people.BATCH] for at in range(0, len(fresh), people.BATCH)], 0
+    try:
+        # One name can spoil a batch for the others, so they go on one at a time. When two in a row fail alone, nobody answers.
+        while batches and missed < 2:
+            if monotonic() - start > WORK:
+                break
+            ctx.progress()
+            batch = batches.pop(0)
+            try:
+                _identify(ctx, batch, settings, language)
+                looked, missed = looked + len(batch), 0
+            except ValueError as exc:
+                problem = problem or exc
+                if len(batch) > 1:
+                    batches[:0] = [[name] for name in batch]
+                else:
+                    left, missed = left + batch, missed + 1
+        left += chain.from_iterable(batches)
+        # Google Scholar is another service, and those who were looked up before wait for it too.
+        todo = searched(_kept(ctx.storage, "people"))
+        while todo and monotonic() - start <= WORK:
+            ctx.progress()
+            try:
+                step = _scholars(ctx, todo, settings["categories"], language)
+            except ValueError as exc:   # arXiv or Wikidata, which may answer next time. What the steps before found is kept
+                problem = problem or exc
+                break
+            stepped = True
+            found += sum(bool((step["people"].get(name) or {}).get("scholar")) for name in todo)
+            todo = step["left"]
+            if step["wait"]:   # Google wants a break
+                break
+        left += todo
+    finally:
+        _save(ctx, "matching", lambda _: None)
+    if problem and not looked and not stepped:   # nothing got through, which Gamma's next try may change
+        raise problem
+    return {"looked": looked, "scholar": found, "left": list(dict.fromkeys(left))}
+
+
+def _unmatched(ctx):
+    """Gamma runs one background action of a package and account at a time. So a
+    ``matching`` that one of them finds was left by a match that was stopped."""
+    if "matching" in ctx.storage:
+        _save(ctx, "matching", lambda _: None)
+
+
+def photos(ctx, args):
+    """Find photos of a few people on their websites, with the reader's AI model
+    if it is allowed. With a ``link``, the reader names the picture or the page.
+    ``missed`` are those the time didn't suffice for, and ``withoutModel`` says
+    that the model may not be used or none is set up."""
+    start = monotonic()   # the reader's browser waits from here
+    names, link = _terms(args.get("names"), "names"), args.get("link")
+    if not 0 < len(names) <= (portraits.BATCH if link is None else 1):
+        raise ValueError(f"Send 1 to {portraits.BATCH} names.")
+    known, graph, web, day = _kept(ctx.storage, "people"), _graph(ctx), _web(ctx), f"{ctx.now:%Y-%m-%d}"
+    # A picture kept itself must leave room in the 1 MiB that Gamma 0.5.7 and older keep for all people.
+    room, missed = len(json.dumps(known)) < 800_000, []
+    if link is not None:
+        person, problem, alone = portraits.named(names[0], known.get(names[0], {}), link, web, ctx.ai, room)
+        found, done = {names[0]: person}, [] if problem else names
+    else:
+        found, problem, missed, alone = portraits.find(portraits.evidence(names, known, graph, web, _language(ctx, args), day), web, ctx.ai, start, room=room)
+        found = {name: {**known.get(name, {}), **found.get(name, {})} for name in names if name in found or not problem and name not in missed}
+        for name, person in found.items():
+            if known.get(name, {}).get("site") and person.get("state") != "papers":   # the reader's or a profile's. The model's guess can give way
+                person["site"] = known[name]["site"]
+            if graph["seen"].get(person.get("scholar"), {}).get("photo") is False:   # Google's grey figure
+                person.setdefault("photo", "")
+        done = list(found)
+        _keep_graph(ctx, graph)
+    # Whoever the time or the AI didn't get to is still to do.
+    changed = {name: {**person, "sought": {**person.get("sought", {}), "photo": day}} if name in done else person for name, person in found.items()}
+    return {"people": _link(ctx, changed, known, True) if changed else {}, "problem": problem, "missed": missed, "withoutModel": alone}
 
 
 def papers(ctx, args):
@@ -683,6 +994,7 @@ def _summarize(ctx, day, language):
 
 def summaries(ctx, args):
     """Write the missing summaries of one list."""
+    _unmatched(ctx)
     days = _days(ctx.storage)
     day = args.get("date") or (days[0] if days else "")
     if day not in days:
@@ -765,4 +1077,4 @@ def restore(ctx, args):
 
 actions = {"refresh": refresh, "papers": papers, "mark": mark, "follow": follow, "summaries": summaries,
            "summary": summary, "figure": figure, "restore": restore, "pair": pair, "save": save,
-           "titles": titles, "link": link, "identify": identify}
+           "titles": titles, "link": link, "identify": identify, "scholars": scholars, "photos": photos, "match": match}

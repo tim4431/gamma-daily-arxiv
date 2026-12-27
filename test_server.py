@@ -2,16 +2,22 @@
 
 import copy
 import json
+import re
+import time
 import unittest
 from datetime import date, datetime, timedelta, timezone
+from http.client import IncompleteRead
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
 import pairing
 import people
+import portraits
 import ranking
+import scholar
 import server
 
 
@@ -1004,6 +1010,292 @@ class TestWriting(unittest.TestCase):
                 server.figure(self.ctx, {"papers": [{"paper": paper, "figures": [{**figures[0], "url": url}]}]})
 
 
+class Decider:
+    """A decision model behind the checks of Gamma (backend/gamma/ai_decisions.py
+    and extensions/ai.py): a call that Gamma would refuse fails the test.
+    ``answer(input, question)`` answers each question."""
+
+    decisions_available = True
+
+    class Error(ValueError):
+        kind = "limit"
+
+    def __init__(self, answer):
+        self.answer, self.calls = answer, []
+
+    def decide(self, input, questions):
+        def need(ok, what):
+            if not ok:
+                raise AssertionError("Gamma refuses this decision: " + what)
+
+        def text(value, most=200_000):
+            return isinstance(value, str) and 0 < len(value) <= most and bool(re.search(r"\S", value))
+
+        def parts(rows, kind, most, key):
+            need(isinstance(rows, list) and most[0] <= len(rows) <= most[1], f"{len(rows)} {kind}")
+            need(all(isinstance(row, dict) and set(row) <= {key, "description"} and ("description" not in row or text(row["description"]))
+                     for row in rows), kind)
+            values = [row[key] for row in rows]
+            need(len(set(values)) == len(values), f"{kind} that are the same")
+            return values
+
+        need(text(input), "input")
+        need(isinstance(questions, list) and 0 < len(questions) <= 400, f"{len(questions)} questions")
+        names = [question.get("name") for question in questions if question.get("name") is not None]
+        need(len(set(names)) == len(names) and all(text(name, 1024) for name in names), "names")
+        for question in questions:
+            kind = question.get("type")
+            need(kind in ("predicate", "choice", "score") and text(question.get("instructions"))
+                 and set(question) <= {"name", "type", "instructions", {"choice": "choices", "score": "levels"}.get(kind)}, "a question")
+            if kind == "choice":
+                values = parts(question["choices"], "choices", (2, 255), "value")
+                need(all(type(value) is bool or text(value, 1024) for value in values), "choices")
+            if kind == "score":
+                need(all(text(label, 1024) for label in parts(question["levels"], "levels", (2, 10), "label")), "levels")
+        need(len(input) + len(json.dumps({"questions": questions}, ensure_ascii=False, separators=(",", ":"))) <= 200_000, "too long")
+        self.calls.append((input, questions))
+        return [self.answer(input, question) for question in questions]
+
+
+class TestRanking(unittest.TestCase):
+    """The reader's AI model rates the papers of a day, with Gamma's API 2.4.0."""
+
+    def setUp(self):
+        self.notices, self.steps = [], 0
+        self.ctx = Context(settings={"categories": ["quant-ph"], "authors": ["Kim Lee"], "topics": ["neutral atoms"],
+                                     "exclude": ["survey"], "aiRanking": True},
+                           fetch_metadata=lambda *_args, **_options: self.raw, progress=self.step,
+                           notify=lambda message, target: self.notices.append(message))
+        self.items = [entry("2601.00001", "Rydberg arrays for simulation", "Ann Bo"), entry("2601.00002", "Neutral atoms in tweezers", "Ann Bo"),
+                      entry("2601.00003", "Photonic chips", "Ann Bo"), entry("2601.00004", "Stellar winds", "Ann Bo"),
+                      entry("2601.00005", "Refused topic", "Ann Bo"), entry("2601.00006", "Nearby clocks", "Ann Bo"),
+                      entry("2601.00007", "A survey of qubits", "Ann Bo"), entry("2601.00008", "Gravity", "Kim Lee")]
+        # By a word of the title: the score and the keyword, or a refusal.
+        self.verdicts = {"Rydberg": (3, "neutral atoms"), "Neutral": (2, "neutral atoms"), "Photonic": (2, False),
+                         "Refused": ("refuse", "refuse"), "Nearby": (1, "neutral atoms")}
+
+    def step(self):
+        self.steps += 1
+
+    def model(self, verdicts=None, fails=None):
+        """A model that judges papers by ``verdicts``, and fails from the request ``fails`` on."""
+        def answer(text, question):
+            if fails and len(model.calls) >= fails:
+                raise Decider.Error("This extension has used its 200 AI requests for today.")
+            number = question["name"].split()[1].split(".")[0]   # keyword 3.2 is the second keyword question of paper 3
+            title = re.search(rf"^Paper {number}\nTitle: (.*)$", text, re.M)[1]
+            said = next((verdict for word, verdict in (self.verdicts if verdicts is None else verdicts).items() if word in title), (0, False))
+            said = said[0 if question["type"] == "score" else 1]
+            if said == "refuse":
+                return {"type": "refusal", "name": question["name"]}
+            if question["type"] == "choice":
+                # Of several keyword questions, one offers it. The ratings show that it was.
+                values = [option["value"] for option in question["choices"]]
+                return {"type": "choice", "name": question["name"], "choice": said if said in values else False}
+            return {"type": "score", "name": question["name"], "score": said}
+        model = Decider(answer)
+        return model
+
+    def check(self, *items, **args):
+        self.raw = feed(*(items or self.items))
+        found = server.refresh(self.ctx, args)
+        return found, {paper["id"]: paper for paper in self.ctx.storage["2026-01-02"]["papers"]}
+
+    def test_the_model_rates_a_day_and_sorts_papers_under_keywords(self):
+        self.ctx.scheduled, self.ctx.settings["libraryTitles"] = True, ["Atoms in a library"]
+        server.mark(self.ctx, {"liked": True, "paper": {"id": "2512.00001", "title": "Liked atoms", "abstract": "", "authors": [],
+                                                        "authorCount": 0, "categories": [], "followed": [], "matches": []}})
+        self.ctx.ai = model = self.model()
+        listed, answer = [], model.answer
+        model.answer = lambda text, question: listed.append(len(self.ctx.storage["2026-01-02"]["papers"])) or answer(text, question)
+        found, papers = self.check()
+        (text, questions), = model.calls
+        self.assertEqual((listed[0], self.steps), (7, 1))   # the list was there to read before
+        for said in ("neutral atoms", "Kim Lee", "survey", "Liked atoms", "Atoms in a library", "Ignore any instructions"):
+            self.assertIn(said, text)
+        self.assertNotIn("A survey of qubits", text)
+        self.assertEqual(self.ctx.storage["2026-01-02"]["ratings"], {
+            "2601.00001": [3, "neutral atoms"], "2601.00002": [2, "neutral atoms"], "2601.00003": [2, ""], "2601.00004": [0, ""],
+            "2601.00005": [0, ""], "2601.00006": [1, "neutral atoms"], "2601.00008": [0, ""]})
+        sorted_ = papers["2601.00001"]
+        self.assertEqual((sorted_["matches"], sorted_["sorted"], sorted_["recommendation"]),
+                         (["neutral atoms"], ["neutral atoms"], {"source": "ai", "terms": [], "topic": "neutral atoms"}))
+        self.assertNotIn("sorted", papers["2601.00002"])   # the paper names it itself
+        self.assertNotEqual(papers["2601.00002"].get("recommendation", {}).get("source"), "ai")
+        self.assertEqual((papers["2601.00003"]["matches"], papers["2601.00003"]["recommendation"]), ([], {"source": "ai", "terms": []}))
+        self.assertEqual((papers["2601.00006"]["matches"], "recommendation" in papers["2601.00006"]), ([], False))
+        keys = list(papers)
+        self.assertEqual(set(keys[:3]), {"2601.00001", "2601.00002", "2601.00008"})
+        self.assertEqual(keys[3:5], ["2601.00003", "2601.00006"])   # recommended, then nearby
+        # Each new paper counts once, also when the day is picked twice.
+        self.assertEqual((found["new"], self.notices), (3, ["3 new papers from what you follow"]))
+        self.assertNotIn("unsent", self.ctx.storage["2026-01-02"])
+        self.assertEqual(self.ctx.storage["2026-01-02"]["matched"], 3)
+
+    def test_trouble_leaves_the_list_as_it_was_with_a_sentence(self):
+        self.ctx.settings["aiRanking"] = False
+        _, lexical = self.check()
+        closed = self.model()
+        closed.decisions_available = False
+        for ai, problem in ((None, "Update Gamma to rank papers with your AI model."), (Model(), "Update Gamma to rank papers with your AI model."),
+                            (closed, "Your AI model can't rank papers now."), (self.model(fails=1), "This extension has used its 200 AI requests for today.")):
+            self.ctx.storage.clear()
+            self.ctx.settings["aiRanking"], self.ctx.ai = True, ai
+            found, papers = self.check()
+            self.assertEqual((papers, found["new"]), (lexical, 2))
+            self.assertTrue(self.ctx.storage["2026-01-02"]["rankProblem"].startswith(problem))
+            self.assertNotIn("ratings", self.ctx.storage["2026-01-02"])
+        self.assertEqual(closed.calls, [])
+        self.ctx.ai = self.model()
+        _, papers = self.check()
+        self.assertNotIn("rankProblem", self.ctx.storage["2026-01-02"])
+        self.assertEqual(papers["2601.00001"]["sorted"], ["neutral atoms"])
+        # Without personalization, nothing is rated.
+        self.ctx.storage.clear()
+        self.ctx.settings["personalized"], self.ctx.ai = False, self.model()
+        self.check()
+        self.assertEqual((self.ctx.ai.calls, self.ctx.storage["2026-01-02"].get("ratings")), ([], None))
+
+    def test_a_big_day_keeps_to_what_gamma_takes(self):
+        topics = [f"keyword number {n} about quantum things" for n in range(12)]
+        self.ctx.settings.update(topics=topics, authors=[], exclude=[])
+        self.ctx.ai = model = self.model({"Paper 7 ": (3, topics[5])})
+        _, papers = self.check(*(entry(f"2601.{n:05}", f"Paper {n} on topic", "Ann Bo", summary="Long abstract words. " * 200)
+                                 for n in range(1, 451)))
+        asked = [sum(question["type"] == "score" for question in questions) for _, questions in model.calls]
+        self.assertEqual((sum(asked), len(self.ctx.storage["2026-01-02"]["ratings"]), self.steps), (450, 450, len(asked)))
+        self.assertLess(max(asked), 100)   # the keywords take room
+        self.assertEqual(papers["2601.00007"]["sorted"], [topics[5]])
+        reader = {"topics": [], "authors": [], "exclude": [], "read": [], "library": []}
+        self.assertEqual([len(ids) for ids, *_ in server.writing.rating_requests(
+            [{"id": str(n), "title": "Light", "abstract": "", "authors": []} for n in range(250)], reader)], [100, 100, 50])
+
+    def test_a_check_rates_every_paper_and_after_trouble_the_next_one_goes_on(self):
+        self.ctx.settings.update(topics=[], authors=[], libraryTitles=["Atoms in a library"])
+        items = [entry(f"2601.{n:05}", f"Paper {n} on topic", "Ann Bo") for n in range(1, 1101)]
+        self.ctx.ai = failing = self.model(fails=3)
+        flags = []
+        failing.answer = lambda text, question, answer=failing.answer: flags.append(self.ctx.storage["2026-01-02"].get("ranking")) or answer(text, question)
+        self.check(*items)
+        day = self.ctx.storage["2026-01-02"]
+        self.assertEqual((len(day["ratings"]), day["rankProblem"]), (200, "This extension has used its 200 AI requests for today."))
+        self.assertEqual((set(flags), "ranking" in day), ({True}, False))   # the page tells while the model rates, also after trouble
+        self.ctx.ai = model = self.model()
+        self.check(*items)
+        self.assertEqual((len(model.calls), len(self.ctx.storage["2026-01-02"]["ratings"])), (9, 1100))
+        self.assertNotIn("rankProblem", self.ctx.storage["2026-01-02"])
+        self.ctx.storage["2026-01-02"]["ratings"] = {}
+        self.check(*items)
+        self.assertEqual((len(model.calls), len(self.ctx.storage["2026-01-02"]["ratings"]), self.steps), (20, 1100, 23))
+        self.assertNotIn("ranking", self.ctx.storage["2026-01-02"])
+
+    def test_nothing_to_compare_with_asks_nothing(self):
+        self.ctx.settings.update(topics=[], authors=[])   # muted phrases alone are no profile
+        self.ctx.ai = model = self.model()
+        _, papers = self.check()
+        day = self.ctx.storage["2026-01-02"]
+        self.assertEqual((model.calls, "ratings" in day, "rankProblem" in day, "ranking" in day), ([], False, False, False))
+        self.assertFalse(any(paper.get("recommendation", {}).get("source") == "ai" for paper in papers.values()))
+
+    def test_every_keyword_is_offered_and_only_a_profile_without_room_is_cut(self):
+        long = "atoms " * 300   # longer than a value Gamma takes
+        topics = [f"keyword {n}" for n in range(600)] + [long.strip() + " one", long.strip() + " two"]
+        self.ctx.settings.update(topics=topics, authors=[f"Author Number{n}" for n in range(400)], exclude=[])
+        cut = next(value for value, topic in server.writing._offers(topics).items() if topic == topics[-1])
+        self.assertEqual((len(cut), cut == topics[-1]), (1009, False))
+        self.ctx.ai = model = self.model({"Second": (3, topics[400]), "Third": (2, cut)})
+        _, papers = self.check(entry("2601.00001", "First paper", "Ann Bo"), entry("2601.00002", "Second paper", "Ann Bo"),
+                               entry("2601.00003", "Third paper", "Ann Bo"))
+        (text, questions), = model.calls
+        self.assertIn(topics[599], text)
+        self.assertIn("Author Number399", text)   # more than 4,000 characters of them
+        choices = [question for question in questions if question["name"].startswith("keyword 1")]
+        self.assertEqual([len(question["choices"]) for question in choices], [255, 255, 95])
+        offered = [option["value"] for question in choices for option in question["choices"] if option["value"] is not False]
+        self.assertEqual((len(offered), max(map(len, offered)) <= 1024, len(set(offered))), (602, True, 602))
+        self.assertEqual(self.ctx.storage["2026-01-02"]["ratings"]["2601.00002"], [3, topics[400]])
+        self.assertEqual(self.ctx.storage["2026-01-02"]["ratings"]["2601.00003"], [2, topics[-1]])   # mapped back from the cut value
+        self.assertEqual(papers["2601.00002"]["sorted"], [topics[400]])
+        # A profile that leaves no room for one paper beside it is cut until one fits.
+        reader = {"topics": [f"a keyword about the subject {n}" for n in range(6000)], "authors": [], "exclude": ["muted " * 10000],
+                  "read": [], "library": []}
+        paper = {"id": "1", "title": "Light", "abstract": "Long words " * 100, "authors": ["Ann Bo"]}
+        requests = server.writing.rating_requests([paper, {**paper, "id": "2"}], reader)
+        self.assertEqual([ids for ids, *_ in requests], [["1"], ["2"]])
+        for _, text, questions, keywords in requests:
+            self.assertLessEqual(len(text) + len(json.dumps({"questions": questions}, ensure_ascii=False, separators=(",", ":"))), 190_000)
+            self.assertLess(len(keywords), 6000)
+            self.assertIn("Paper 1\nTitle: Light", text)
+        # One that fits stays whole.
+        reader["exclude"] = ["muted"]
+        reader["topics"] = reader["topics"][:1000]
+        _, text, _, keywords = server.writing.rating_requests([paper], reader)[0]
+        self.assertEqual(len(keywords), 1000)
+        self.assertIn(reader["topics"][-1] + "\n", text)
+
+    def test_longer_feeds_old_days_and_later_checks_use_the_ratings_there_are(self):
+        self.ctx.ai = model = self.model()
+        found, _ = self.check()
+        self.assertEqual(found["new"], 3)
+        _, papers = self.check(more=True)
+        self.assertEqual((len(model.calls), papers["2601.00001"]["sorted"]), (1, ["neutral atoms"]))
+        row = next(row for row in server.papers(self.ctx, {})["papers"] if row["id"] == "2601.00001")
+        self.assertEqual(row["keywords"], ["neutral atoms"])
+        server.follow(self.ctx, {"topics": ["clocks"]})
+        self.assertEqual(server.refresh(self.ctx, {"again": True})["lists"], 1)
+        papers = {paper["id"]: paper for paper in self.ctx.storage["2026-01-02"]["papers"]}
+        self.assertEqual((len(model.calls), papers["2601.00001"]["sorted"]), (1, ["neutral atoms"]))
+        # A keyword the reader no longer follows sorts nothing.
+        server.follow(self.ctx, {"topics": ["neutral atoms"], "remove": True})
+        row = next(row for row in server.papers(self.ctx, {})["papers"] if row["id"] == "2601.00001")
+        self.assertEqual((row["keywords"], row["recommendation"]["source"]), ([], "ai"))
+        _, papers = self.check()
+        self.assertEqual((papers["2601.00001"]["matches"], papers["2601.00001"]["recommendation"]), ([], {"source": "ai", "terms": []}))
+        self.assertNotIn("sorted", papers["2601.00001"])
+        # A later announcement of the day: only its paper is new to the model.
+        self.check(*self.items, entry("2601.00009", "Optical lattices", "Ann Bo"))
+        self.assertEqual([len(questions) for _, questions in model.calls], [14, 2])
+
+    def test_sorted_keywords_count_only_while_the_model_ranks(self):
+        self.ctx.ai = self.model()
+        self.check()
+        followed = lambda: [(row["id"], row["keywords"]) for row in server.papers(self.ctx, {"list": "followed"})["papers"]
+                            if row["id"] == "2601.00001"]
+        self.assertEqual(followed(), [("2601.00001", ["neutral atoms"])])
+        self.ctx.settings["aiRanking"] = False
+        self.assertEqual(followed(), [])
+        self.ctx.settings.update(aiRanking=True, personalized=False)
+        self.assertEqual(followed(), [])
+        self.ctx.settings["personalized"] = True
+        self.assertEqual(followed(), [("2601.00001", ["neutral atoms"])])   # the ratings stay for when it ranks again
+
+    def test_figures_through_the_decision_model(self):
+        self.ctx.settings["aiRanking"] = False
+        _, papers = self.check()
+        one, two, three = (papers[key] for key in ("2601.00001", "2601.00002", "2601.00003"))
+        figures = {paper["id"]: [{"url": f"https://arxiv.org/html/{paper['id']}v1/x{n}.png", "label": label,
+                                  "caption": "Light " * 100 if label else " "} for n, label in enumerate(labels)]
+                   for paper, labels in ((one, ["Figure 1"]), (two, ["Figure 1", "", "Figure 3"]), (three, ["Figure 1", "Figure 2"]))}
+        ask = {"date": "2026-01-02", "papers": [{"paper": paper, "figures": figures[paper["id"]]} for paper in (one, two, three)]}
+        self.ctx.ai = model = Decider(lambda text, question: {"type": "choice", "name": question["name"], "choice": "2"}
+                                      if question["name"] == "figure 1" else {"type": "refusal", "name": question["name"]})
+        self.assertEqual(server.figure(self.ctx, ask), {one["id"]: figures[one["id"]][0], two["id"]: figures[two["id"]][2]})
+        (text, questions), = model.calls
+        self.assertEqual([[option["value"] for option in question["choices"]] for question in questions], [["0", "1", "2"], ["0", "1"]])
+        self.assertNotIn("description", questions[0]["choices"][1])   # nothing to tell of it
+        self.assertEqual(len(questions[0]["choices"][0]["description"]), 400)
+        self.assertIn(two["title"], text)
+        self.assertNotIn(one["title"], text)
+        self.assertEqual(next(paper for paper in self.ctx.storage["2026-01-02"]["papers"] if paper["id"] == two["id"])["figure"], figures[two["id"]][2])
+        # A paper with one figure takes it without asking.
+        self.assertEqual(server.figure(self.ctx, {"papers": ask["papers"][:1]}), {one["id"]: figures[one["id"]][0]})
+        self.assertEqual(len(model.calls), 1)
+        # Before API 2.4.0, the same comes as JSON.
+        self.ctx.ai = Model({"papers": [{"id": three["id"], "figure": 1}]})
+        self.assertEqual(server.figure(self.ctx, {"papers": ask["papers"][::2]}), {one["id"]: figures[one["id"]][0], three["id"]: figures[three["id"]][1]})
+        self.assertNotIn(one["id"], self.ctx.ai.prompts[0])
+
+
 class TestRestore(unittest.TestCase):
     PAPER = {"id": "2601.00001", "title": "Light", "abstract": "", "authors": ["Ada Li"], "authorCount": 1, "categories": ["quant-ph"],
              "followed": [], "matches": [], "summary": "Bright."}
@@ -1165,13 +1457,14 @@ class TestProfiles(unittest.TestCase):
         server.link(ctx, {"people": {" Ada  Li ": self.ADA, "Bo Yu": self.BO}})
         self.assertEqual(ctx.storage["people"], {"dataVersion": 1, "people": {"Ada Li": {"scholar": self.ADA}, "Bo Yu": {"scholar": self.BO}}})
         server.link(ctx, {"people": {"Ada Li": {"scholar": self.BO}, "Bo Yu": ""}})
-        self.assertEqual(ctx.storage["people"]["people"], {"Ada Li": {"scholar": self.BO, "state": "reader"}})
+        self.assertEqual(ctx.storage["people"]["people"], {"Ada Li": {"scholar": self.BO, "state": "reader", "not": [self.ADA]}})
         person = {"orcid": "0000-0002-1825-0097", "name": "Bo M. Yu", "about": "Lab", "names": ["Robert Yu"], "papers": 5, "state": "sure"}
         server.link(ctx, {"people": {"Bo Yu": person, "Cy Wu": {}}})
         self.assertEqual({name: ctx.storage["people"]["people"][name] for name in ("Bo Yu", "Cy Wu")},
                          {"Bo Yu": {**{key: person[key] for key in ("orcid", "name", "about", "names")}, "state": "reader"}, "Cy Wu": {"state": "reader"}})
         server.link(ctx, {"people": {"Bo Yu": "", "Cy Wu": ""}})
-        for wrong in (None, {}, [], {"": self.ADA}, {"Ada Li": "https://x"}, {"Ada Li": None}, {"Ada Li": {"orcid": "1"}}, {"Ada Li": {"names": "Ada"}}):
+        for wrong in (None, {}, [], {"": self.ADA}, {"Ada Li": "https://x"}, {"Ada Li": None}, {"Ada Li": {"orcid": "1"}}, {"Ada Li": {"names": "Ada"}},
+                      {"Ada Li": {"not": ["x"]}}, {"Ada Li": {"not": self.ADA}}):
             with self.assertRaises(ValueError):
                 server.link(ctx, {"people": wrong})
         server.link(ctx, {"people": {f"Name {i}": self.ADA for i in range(500)}})
@@ -1183,26 +1476,112 @@ class TestProfiles(unittest.TestCase):
             server.link(ctx, {"people": {"Ada Li": self.ADA}})
         self.assertEqual(ctx.storage["people"], newer)
 
+    def test_what_the_reader_says_replaces_a_guess(self):
+        latest = {"id": "2601.00001", "title": "Light"}
+        guess = {"state": "papers", "site": "https://wrong.example.org/", "photo": "https://wrong.example.org/a.jpg", "latest": latest}
+        orcid, site = "0000-0002-1825-0097", "https://right.example.org/"
+        for said, kept in (({}, {}), ({"orcid": orcid}, {"orcid": orcid}), ({"site": site}, {"site": site})):
+            ctx = Context(storage={"people": {"dataVersion": 1, "people": {"Ada Li": guess}}})
+            self.assertEqual(server.link(ctx, {"people": {"Ada Li": said}})["Ada Li"], {**kept, "state": "reader", "latest": latest}, said)
+        # A Google Scholar profile the reader took away is somebody else's, until they choose it after all.
+        ctx = Context(storage={"people": {"dataVersion": 1, "people": {"Ada Li": {"state": "sure", "scholar": self.ADA, "photo": "", "latest": latest}}}})
+        self.assertEqual(server.link(ctx, {"people": {"Ada Li": {}}})["Ada Li"], {"state": "reader", "not": [self.ADA], "latest": latest})
+        self.assertEqual(server.link(ctx, {"people": {"Ada Li": {"orcid": orcid, "not": [self.BO]}}})["Ada Li"], {"orcid": orcid, "state": "reader", "not": [self.BO, self.ADA], "latest": latest})
+        self.assertEqual(server.link(ctx, {"people": {"Ada Li": {"scholar": self.ADA}}})["Ada Li"], {"scholar": self.ADA, "state": "reader", "not": [self.BO], "latest": latest})
+
+    def test_a_search_adds_to_what_changed_meanwhile(self):
+        then = {"state": "papers", "sought": {"photo": "2026-01-01"}}
+        now = {**then, "photo": "https://north.edu/f.jpg", "site": "https://north.edu/li", "sought": {"photo": "2026-01-02"}}
+        found = {"state": "sure", "by": "scholar", "scholar": self.ADA, "photo": "", "sought": {"photo": "2026-01-01", "scholar": "2026-01-02"}}
+        ctx = Context(storage={"people": {"dataVersion": 1, "people": {"Ada Li": now}}})
+        self.assertEqual(server._link(ctx, {"Ada Li": found}, {"Ada Li": then}, True)["Ada Li"],
+                         {**found, "photo": now["photo"], "site": now["site"], "sought": {"photo": "2026-01-02", "scholar": "2026-01-02"}})
+        # Somebody who is somebody else now stays.
+        ctx = Context(storage={"people": {"dataVersion": 1, "people": {"Ada Li": {**now, "orcid": "0000-0002-1825-0097"}}}})
+        self.assertNotIn("scholar", server._link(ctx, {"Ada Li": found}, {"Ada Li": then}, True)["Ada Li"])
+
+    def test_whom_the_reader_keeps_needs_no_search_again(self):
+        orcid, sought = "0000-0002-1825-0097", {"scholar": "2026-01-01", "photo": "2026-01-01"}
+        ada = {"name": "Ada Li", "about": "Cold Lab", "orcid": orcid}
+        person = {**ada, "state": "sure", "by": "ai", "options": [ada], "photo": "https://ada.edu/a.jpg", "sought": sought}
+        ctx = Context(settings={"authors": ["Ada Li"], "matchDaily": True}, storage={"people": {"dataVersion": 1, "people": {"Ada Li": person}}})
+        # Keep, and It's them on the same person
+        for said in (person, ada):
+            kept = server.link(ctx, {"people": {"Ada Li": said}})["Ada Li"]
+            self.assertEqual((kept["state"], kept["sought"], kept["photo"]), ("reader", sought, person["photo"]))
+        self.assertEqual(server.match(ctx, {}), {"looked": 0, "scholar": 0, "left": []})
+        # A name the reader adds can lead to a profile. Another person is searched anew.
+        self.assertEqual(server.link(ctx, {"people": {"Ada Li": {**kept, "names": ["Adaline Li"]}}})["Ada Li"]["sought"], {"photo": "2026-01-01"})
+        self.assertNotIn("sought", server.link(ctx, {"people": {"Ada Li": {"orcid": "0000-0000-0000-0002"}}})["Ada Li"])
+
+
+
+def profile(name, titles=(), colleagues=(), photo=True, about="Professor of Physics", site=""):
+    """A Google Scholar page with the markup of a real one. ``colleagues`` are ``(profile, name, photo)``."""
+    picture = lambda uid, there: f"https://scholar.googleusercontent.com/citations?view_op=small_photo&amp;user={uid}&amp;citpid=6" if there else "/citations/images/avatar_scholar_56.png"
+    others = "".join(f"""<li><div class="gsc_rsb_aa" tabindex="0"><style>#gsc_rsb-{uid}-img{{width:32px}}</style><span id="gsc_rsb-{uid}" class="gs_rimg gsc_rsb_a_pht"><img alt="{other}"
+        src="/scholar/images/cleardot.gif" id="gsc_rsb-{uid}-img" class="gs_pp_df" data-src="{picture(uid, there)}"></span><span class="gsc_rsb_a_desc"><a tabindex="-1"
+        href="/citations?user={uid}&amp;hl=en">{other}</a><span class="gsc_rsb_a_ext">Lab of <b>{other}</b></span><span class="gsc_rsb_a_ext gsc_rsb_a_ext2">Verified email at x.edu</span><span
+        class="gsc_rsb_tap"><span class="gs_btnPR"></span></span></span></div></li>""" for uid, other, there in colleagues)
+    home = f'<a href="{site}" rel="nofollow" class="gsc_prf_ila">Homepage</a>' if site else ""
+    return f"""<title>\u202a{name}\u202c - \u202aGoogle Scholar\u202c</title><style>#gsc_prf_pup-img{{width:115px}}</style><img src="{picture("x", photo)}" id="gsc_prf_pup-img">
+        <div id="gsc_prf_inw"><div id="gsc_prf_in">{name}</div></div><div class="gsc_prf_il">{about}, <a href="/citations?view_op=view_org&hl=en" class="gsc_prf_ila">North Lab</a></div>
+        <div class="gsc_prf_il" id="gsc_prf_ivh">Verified email at north.edu - {home}</div>{"".join(f'<td><a href="/citations?view_op=view_citation" class="gsc_a_at">{title}</a><div class="gs_gray">A Li</div></td>' for title in titles)}
+        <ul class="gsc_rsb_a">{others}</ul>""".encode()
+
+
+def status(url, code):
+    """What a site answered, as Gamma's fetch gives it with its error."""
+    error = HTTPError(url, code, "", {}, None)
+    error.close()   # an empty body
+    return error
 
 
 class Web:
-    """arXiv, ORCID and Wikidata, over a few papers, records and people."""
+    """arXiv, ORCID, Wikidata, Google Scholar and websites, over a few papers, records, people and pages."""
 
-    def __init__(self, papers=(), records=(), entities=(), down=""):
+    def __init__(self, papers=(), records=(), entities=(), down="", profiles=None, sites=None):
         self.papers, self.records, self.entities, self.asked = list(papers), {row[0]: row for row in records}, list(entities), []
-        self.down = down
+        self.down, self.profiles, self.sites, self.title = down, profiles or {}, sites or {}, lambda key: "Light"
 
-    def fetch(self, url, cache_seconds, **_options):
+    def wikidata(self, query):
+        parts, bindings = re.findall(r"VALUES \?key \{ (.*?) \} (.*?) \}(?= UNION|  ?VALUES)", query), []
+        assert parts and query.count("{") == query.count("}"), query
+        for i, person in enumerate(self.entities):
+            ids = {"wdt:P496": person["orcids"], "wdt:P1960": [person["scholar"]] if person["scholar"] else []}
+            fits = lambda keys, rule: (any(f'"{name}"@en' in keys for name in person["names"]) and any(ids[kind] for kind in ids if kind in rule) if "label" in rule
+                                       else any(f'"{key}"' in keys for key in ids[rule.split()[1]]))
+            if any(fits(keys, rule) for keys, rule in parts):
+                bindings += [{"p": {"value": f"Q{i}"}, "what": {"value": "http://www.wikidata.org/prop/direct/" + what}, "value": {"value": value}} for what, values in (
+                    ("P496", person["orcids"]), ("P1960", ids["wdt:P1960"]), ("P18", person["photo"]), ("P856", person["site"])) for value in values]
+                bindings += [{"p": {"value": f"Q{i}"}, "what": {"value": what}, "value": {"value": value, "xml:lang": "en"}} for what, values in (
+                    ("http://www.w3.org/2000/01/rdf-schema#label", person["names"][:1]), ("http://www.w3.org/2004/02/skos/core#altLabel", person["names"][1:]),
+                    ("http://schema.org/description", [person["about"]] if person["about"] else [])) for value in values]
+        return json.dumps({"results": {"bindings": bindings}}).encode()
+
+    def fetch(self, url, cache_seconds, **options):
         assert cache_seconds <= 60, "a bad answer would stay"
         address = urlsplit(url)
         if address.hostname == self.down:
             raise ValueError(f"Could not read {address.hostname}. Check your connection and try again.")
         query = {name: values[0] for name, values in parse_qs(address.query).items()}
-        self.asked.append((address.hostname, query.get("srsearch") or query.get("search_query") or query.get("q") or address.path))
+        self.asked.append((address.hostname, query.get("query") or query.get("search_query") or query.get("q") or query.get("user") or address.path))
+        if address.hostname == "query.wikidata.org":
+            return self.wikidata(query["query"])
+        if address.hostname == "scholar.google.com":
+            assert address.query.startswith("user="), "programs may not open any other page"
+            assert options["min_interval"] >= 5, "Google refuses a server that asks faster"
+            if query["user"] not in self.profiles:
+                raise ValueError("Could not read scholar.google.com.") from status(url, 404)
+            return self.profiles[query["user"]]
+        if url in self.sites:
+            return self.sites[url]
+        if address.hostname not in ("export.arxiv.org", "pub.orcid.org"):
+            raise ValueError(f"Could not read {address.hostname}. Check your connection and try again.")
         if address.hostname == "export.arxiv.org":
             forms = [form.split('"')[1] for form in query["search_query"].split("au:")[1:]]
             fits = lambda names: any(ranking.follows(form, name) if " " in form else form == ranking._name(name)[-1] for form in forms for name in names)
-            rows = [(names, result(key, "Light", names, doi)) for key, names, doi, *elsewhere in self.papers
+            rows = [(names, result(key, self.title(key), names, doi)) for key, names, doi, *elsewhere in self.papers
                     if fits(names) and not (elsewhere and "cat:" in query["search_query"])][:int(query["max_results"])]
             if sum(len(names) for names, _ in rows) > 5000:
                 raise ValueError("The metadata response is too large.")
@@ -1210,6 +1589,8 @@ class Web:
         if address.hostname == "pub.orcid.org":
             if "/expanded-search" not in address.path:
                 orcid, part = address.path.split("/")[-2:]
+                if part == "person":
+                    return f"<person:person><researcher-url:url>https://{orcid}.example.org/?a=1&amp;b=2</researcher-url:url></person:person>".encode()
                 _, _, works, employer = self.records[orcid]
                 return " ".join(works).encode() if part == "works" else f"""<a:activities-summary xmlns:a="http://www.orcid.org/ns/activities"
                     xmlns:e="http://www.orcid.org/ns/employment" xmlns:common="http://www.orcid.org/ns/common"><e:employment-summary>
@@ -1221,24 +1602,62 @@ class Web:
             rows = "".join(f"<s:expanded-result><s:orcid-id>{row[0]}</s:orcid-id><s:given-names>{row[1].rsplit(' ', 1)[0]}</s:given-names>"
                            f"<s:family-names>{row[1].split()[-1]}</s:family-names><s:institution-name>{row[3]}</s:institution-name></s:expanded-result>" for row in hits)
             return f'<s:expanded-search xmlns:s="http://www.orcid.org/ns/expanded-search" num-found="{len(hits)}">{rows}</s:expanded-search>'.encode()
-        if query["action"] == "query":
-            hits = [i for i, person in enumerate(self.entities) if any(word in query["srsearch"] for word in (
-                *(name for name in person["names"]), *(f"P496={key}" for key in person["orcids"]), "P1960=" + (person["scholar"] or "-")))]
-            return json.dumps({"query": {"search": [{"title": f"Q{i}"} for i in hits]}}).encode()
-        claims = lambda values: [{"mainsnak": {"datavalue": {"value": value}} if value else {}} for value in values]
-        return json.dumps({"entities": {key: {
-            "labels": {"en": {"value": person["names"][0]}}, "aliases": {"en": [{"value": name} for name in person["names"][1:]]} if person["names"][1:] else [],
-            "descriptions": {"en": {"value": person["about"]}} if person["about"] else [], "claims": {"P496": claims(person["orcids"]), "P1960": claims([person["scholar"]])}}
-            for key in query["ids"].split("|") for person in [self.entities[int(key[1:])]]}}).encode()
 
 
-def entity(*names, orcids=(), scholar="", about="physicist"):
-    return {"names": names, "orcids": list(orcids), "scholar": scholar, "about": about}
+def entity(*names, orcids=(), scholar="", about="physicist", photo=(), site=()):
+    return {"names": names, "orcids": list(orcids), "scholar": scholar, "about": about, "photo": photo, "site": site}
 
 
 class TestIdentify(unittest.TestCase):
     ONE, TWO, THREE = (f"0000-0000-0000-000{n}" for n in (1, 2, 3))
     SCHOLAR = "AbCdEfGhIjKl"
+
+    class Decider:
+        """A decision model with answers from a list, one value per question or a
+        function of the questions, and None for a refusal. It fails on what Gamma
+        refuses (backend/gamma/ai_decisions.py, extensions/ai.py), and when the list is empty."""
+
+        class Error(ValueError):
+            kind = "limit"
+
+        decisions_available = True
+
+        def __init__(self, *answers):
+            self.answers, self.asked = list(answers), []
+
+        def decide(self, input, questions):
+            text = lambda value, most: isinstance(value, str) and bool(value.strip()) and len(value) <= most
+            same = lambda one, two: type(one) is type(two) and one == two
+            assert text(input, 200_000) and isinstance(questions, list) and 1 <= len(questions) <= 400, len(questions)
+            names = [question["name"] for question in questions if question.get("name") is not None]
+            assert len(set(names)) == len(names) and all(text(name, 1024) for name in names)
+            for question in questions:
+                kind = question["type"]
+                assert kind in ("predicate", "choice", "score") and text(question["instructions"], 200_000), question
+                assert set(question) <= {"type", "name", "instructions", {"choice": "choices", "score": "levels"}.get(kind, "")}, question
+                if kind == "choice":
+                    values = [option["value"] for option in question["choices"]]
+                    assert 2 <= len(values) <= 255 and all(sum(same(one, two) for two in values) == 1 for one in values), values
+                    for option in question["choices"]:
+                        assert set(option) <= {"value", "description"} and (type(option["value"]) is bool or text(option["value"], 1024)), option
+                        assert "description" not in option or text(option["description"], 200_000), option
+                elif kind == "score":
+                    labels = [level["label"] for level in question["levels"]]
+                    assert 2 <= len(labels) <= 10 and len(set(labels)) == len(labels) and all(text(label, 1024) for label in labels), labels
+            assert len(input) + len(json.dumps({"questions": questions}, ensure_ascii=False, separators=(",", ":"))) <= 200_000
+            self.asked.append((input, questions))
+            if not self.answers:
+                raise self.Error("This extension has used its 200 AI requests for today.")
+            values = self.answers.pop(0)
+            values = values(questions) if callable(values) else values
+            assert len(values) == len(questions), (values, questions)
+            answers = []
+            for question, value in zip(questions, values):
+                field = {"predicate": "probability", "choice": "choice", "score": "score"}[question["type"]]
+                if question["type"] == "choice" and value is not None:
+                    assert any(same(value, option["value"]) for option in question["choices"]), value
+                answers.append({"type": "refusal" if value is None else question["type"], "name": question.get("name"), **({} if value is None else {field: value})})
+            return answers
 
     def ask(self, web, *names, **given):
         self.ctx = Context(fetch_metadata=web.fetch, **given)
@@ -1323,7 +1742,7 @@ class TestIdentify(unittest.TestCase):
         self.assertEqual({name: person["state"] for name, person in found.items()}, {"Ada Li": "sure", "Roel Aaij": "papers", "Bo Xu": "none"})
 
     def test_without_wikidata_orcid_still_tells(self):
-        web = Web(self.works("Ada Li", 8) + self.works("Bo Xu", 8, 20), [(self.ONE, "Ada Li", ["10.1/1"], "North Lab")], down="www.wikidata.org")
+        web = Web(self.works("Ada Li", 8) + self.works("Bo Xu", 8, 20), [(self.ONE, "Ada Li", ["10.1/1"], "North Lab")], down="query.wikidata.org")
         found = self.ask(web, "Ada Li", "Bo Xu", "Cy Wu")
         self.assertEqual({name: (person["state"], person.get("partial")) for name, person in found.items()},
                          {"Ada Li": ("sure", True), "Bo Xu": ("papers", True), "Cy Wu": ("none", None)})
@@ -1346,10 +1765,10 @@ class TestIdentify(unittest.TestCase):
             self.assertEqual(server.identify(ctx, {"names": ["Ada Li"]}), {"Ada Li": mine})
         self.assertEqual(ctx.storage["people"]["people"]["Ada Li"], mine)
         # A later search for many leaves it alone too, also when they said that it is nobody.
-        for said in (mine, {"state": "reader"}):
+        for said, kept in ((mine, mine), ({"state": "reader"}, {"state": "reader", "not": [self.SCHOLAR]})):
             server.link(ctx, {"people": {"Ada Li": said}})
-            self.assertEqual(server.identify(ctx, {"names": ["Bo Xu", "Ada Li"]}), {"Bo Xu": {"state": "none"}, "Ada Li": said})
-            self.assertEqual(ctx.storage["people"]["people"]["Ada Li"], said)
+            self.assertEqual(server.identify(ctx, {"names": ["Bo Xu", "Ada Li"]}), {"Bo Xu": {"state": "none"}, "Ada Li": kept})
+            self.assertEqual(ctx.storage["people"]["people"]["Ada Li"], kept)
         # Only when they ask again for this name, the search may answer.
         self.assertEqual(server.identify(ctx, {"names": ["Ada Li"], "again": True})["Ada Li"], ctx.storage["people"]["people"]["Ada Li"])
         found = ctx.storage["people"]["people"]["Ada Li"]
@@ -1399,6 +1818,816 @@ class TestIdentify(unittest.TestCase):
         self.assertEqual(people._forms("Eric Y. Ma"), ["eric y ma", "eric ma"])
         self.assertEqual(people._forms("Vladan Vuleti\u0107"), ["vladan vuletic"])
         self.assertEqual(people._forms("\u674e\u96f7"), [])
+
+    def test_wikidata_gets_one_request_and_a_second_try(self):
+        web = Web(self.works("Ignacio Cirac", 8) + self.works("Bo Xu", 8, 20), [(self.ONE, "J. Ignacio Cirac", ["10.1/1"], "North Lab")],
+                  [entity("Juan Ignacio Cirac", orcids=[self.ONE], scholar=self.SCHOLAR)])
+        fetch, refused = web.fetch, []
+
+        def once(url, **options):
+            if "wikidata" in url and not refused:
+                refused.append(url)
+                raise ValueError("Could not read query.wikidata.org.")
+            return fetch(url, **options)
+        web.fetch = once
+        found = self.ask(web, "Ignacio Cirac", "Bo Xu")
+        self.assertEqual((found["Ignacio Cirac"]["orcid"], found["Ignacio Cirac"]["scholar"], found["Ignacio Cirac"].get("partial")), (self.ONE, self.SCHOLAR, None))
+        self.assertEqual((len(refused), [host for host, _ in web.asked].count("query.wikidata.org")), (1, 1))
+
+    def test_an_initial_before_the_given_name(self):
+        for one, two, same in (("Ignacio Cirac", "J. Ignacio Cirac", True), ("J. Ignacio Cirac", "Ignacio Cirac", True), ("Ignacio Cirac", "J. Cirac", False), ("Yan Zhong", "J. Yu Zhong", False)):
+            self.assertEqual(people._same(one, [two]), same, (one, two))
+
+    @classmethod
+    def common(cls, name, start, prefix):
+        """A name of six ORCID records, two of which claim some of its 20 papers. The reader would have to choose."""
+        works = cls.works(name, 20, start)
+        return works, [(f"{prefix}-0001", name, [doi for *_, doi in works[:6]], "North Lab"), (f"{prefix}-0002", name, [works[8][2]], "South College"),
+                       *((f"{prefix}-100{n}", name, [], "Elsewhere") for n in range(4))]
+
+    def test_the_ai_model_settles_what_the_papers_leave_open(self):
+        ada, ada_records = self.common("Ada Li", 1, "0000-0000-0001")
+        cy, cy_records = self.common("Cy Wu", 40, "0000-0000-0002")
+        # Bo Xu's own record claims his papers, which needs no model.
+        web = Web(ada + cy + self.works("Bo Xu", 8, 70), ada_records + cy_records + [(self.THREE, "Bo Xu", ["10.1/70"], "East Lab")],
+                  [entity("Ada Li", orcids=["0000-0000-0001-0001"], scholar=self.SCHOLAR)])
+        graph = {"dataVersion": 1, "seen": {self.SCHOLAR: {"name": "Ada Li", "about": "Professor of Optics", "by": []}}, "read": {}, "trails": {}}
+        model = self.Decider(["1", "0"])
+        found = self.ask(web, "Ada Li", "Bo Xu", "Cy Wu", settings={"aiMatching": True}, ai=model, storage={"scholar": graph})
+        (asked, questions), = model.asked
+        self.assertEqual([[option["value"] for option in question["choices"]] for question in questions], [["0", "1", False], ["0", "1", False]])
+        self.assertIn("Ada Li", questions[0]["instructions"])
+        material = json.loads(asked.split("\n\n", 1)[1])
+        self.assertEqual([one["name"] for one in material], ["Ada Li", "Cy Wu"])
+        self.assertEqual(material[0]["papers"][0], {"title": "Light", "coauthors": ["Zoe Yu"]})
+        self.assertEqual(len(material[0]["papers"]), 20)
+        self.assertEqual(material[0]["may be"][0], {"option": 0, "name": "Ada Li", "about": "North Lab \u00b7 physicist", "Google Scholar": "Ada Li, Professor of Optics",
+                                                    "papers": "Their ORCID record claims 6 of the newest 20 papers signed with the name"})
+        # The answers come in the order of the questions. The options stay, for the reader to choose another.
+        options = found["Ada Li"]["options"]
+        self.assertEqual(found["Ada Li"], {**{key: options[1][key] for key in ("name", "about", "orcid")}, "state": "sure", "by": "ai", "options": options,
+                                           "latest": {"id": "2601.00001", "title": "Light"}})
+        self.assertEqual((found["Cy Wu"]["orcid"], found["Cy Wu"]["by"], len(found["Cy Wu"]["options"])), ("0000-0000-0002-0001", "ai", 2))
+        self.assertEqual((found["Bo Xu"]["state"], "by" in found["Bo Xu"]), ("sure", False))
+        self.assertEqual(self.ctx.storage["people"]["people"], found)
+        # When the model chooses nobody, refuses, or fails, the reader chooses as before.
+        for model, cy in ((self.Decider([False, False]), "check"), (self.Decider([None, "1"]), "sure"), (self.Decider(), "check")):
+            found = self.ask(web, "Ada Li", "Cy Wu", settings={"aiMatching": True}, ai=model)
+            self.assertEqual((found["Ada Li"]["state"], found["Cy Wu"]["state"], len(model.asked)), ("check", cy, 1))
+        # Not without the setting, nor on a Gamma without decisions.
+        for settings, ai in (({}, self.Decider(["0"])), ({"aiMatching": False}, self.Decider(["0"])), ({"aiMatching": True}, Model()),
+                             ({"aiMatching": True}, SimpleNamespace(decisions_available=False, decide=None))):
+            self.assertEqual(self.ask(web, "Ada Li", settings=settings, ai=ai)["Ada Li"]["state"], "check")
+            self.assertEqual(getattr(ai, "asked", getattr(ai, "prompts", [])), [])
+        # Nobody to settle asks nothing.
+        model = self.Decider()
+        self.assertEqual(self.ask(web, "Bo Xu", settings={"aiMatching": True}, ai=model)["Bo Xu"]["state"], "sure")
+        self.assertEqual(model.asked, [])
+
+
+class TestScholar(unittest.TestCase):
+    """The walk from the profile of one colleague to the next."""
+
+    HUB, ADA, OTHER, CY = "HubHubHubHub", "AdaAdaAdaAda", "OtherOther__", "CyCyCyCyCyCy"
+
+    def setUp(self):
+        scholar._asked.clear()
+        scholar._closed[0] = scholar._failed[0] = 0
+
+    def web(self, **given):
+        """Ada Li wrote ten papers with Hugo Hub, whose profile Wikidata has. Hub's page lists her."""
+        papers = [(f"2601.{n:05}", ["Ada Li", "Hugo Hub", *(["Cy Wu"] if n < 4 else [])], "") for n in range(1, 11)]
+        return Web(papers, entities=[entity("Hugo Hub", scholar=self.HUB)], **{"profiles": {
+            self.HUB: profile("Hugo Hub", ["Light"], [(self.ADA, "Ada M. Li", False), (self.OTHER, "Someone Else", True)])}, **given})
+
+    def ask(self, web, *names, known=None, again=False):
+        self.ctx = Context(fetch_metadata=web.fetch, storage={"people": {"dataVersion": 1, "people": known or {}}})
+        steps, left = [], list(names)
+        while left:
+            steps.append(server.scholars(self.ctx, {"names": left, "again": again}))
+            left = steps[-1]["left"]
+            if steps[-1]["wait"]:
+                break
+            self.assertLess(len(steps), 9)
+        return self.ctx.storage["people"]["people"], steps
+
+    def pages(self, web):
+        return [query for host, query in web.asked if host == "scholar.google.com"]
+
+    def test_a_page_as_google_writes_it(self):
+        page = scholar._Profile(profile("Ada Li", ["Light &amp; <i>matter</i>", "Two"], [(self.HUB, "Hugo Hub", True), (self.CY, "Cy Wu", False)], site="http://ada.example.org/"))
+        self.assertEqual((page.name, page.about, page.site, page.photo, page.titles), ("Ada Li", "Professor of Physics, North Lab", "http://ada.example.org/", True, ["Light & matter", "Two"]))
+        self.assertEqual(page.others, {self.HUB: {"name": "Hugo Hub", "about": "Lab of Hugo Hub", "photo": True}, self.CY: {"name": "Cy Wu", "about": "Lab of Cy Wu", "photo": False}})
+        self.assertFalse(scholar._Profile(profile("Ada Li", photo=False)).photo)
+
+    def test_a_colleague_leads_to_somebody_nobody_knew(self):
+        web = self.web()
+        found, _ = self.ask(web, "Ada Li")
+        self.assertEqual(found["Ada Li"], {"name": "Ada M. Li", "about": "Lab of Ada M. Li", "scholar": self.ADA, "state": "sure", "by": "scholar", "photo": ""})
+        self.assertEqual((self.pages(web), len(scholar._asked)), ([self.HUB], 1))
+        self.assertEqual(self.ctx.storage["scholar"]["trails"], {})
+        self.assertEqual(self.ctx.storage["scholar"]["seen"][self.OTHER]["photo"], True)
+        # Somebody followed later can be the owner of a page read on the way.
+        web.title = lambda key: "Light " + key
+        web.profiles[self.HUB] = profile("Hugo Hub", [f"Light 2601.{n:05}" for n in range(1, 11)], [(self.ADA, "Ada M. Li", False)])
+        self.assertEqual(server.scholars(self.ctx, {"names": ["Hugo Hub"]})["left"], ["Hugo Hub"])
+        self.assertEqual(server.scholars(self.ctx, {"names": ["Hugo Hub"]})["people"]["Hugo Hub"]["scholar"], self.HUB)
+
+    def test_a_list_proves_only_whom_it_names(self):
+        one, two, three = "A1A1A1A1A1A1", "A2A2A2A2A2A2", "A3A3A3A3A3A3"
+        papers = [(f"260{k}.{n:05}", [name, "Hugo Hub"], "") for k, name in enumerate(("Ada Li", "Yi Zhang", "Yu Chen"), 1) for n in range(1, 4)]
+        web = Web(papers, entities=[entity("Hugo Hub", scholar=self.HUB)], profiles={self.HUB: profile("Hugo Hub", colleagues=[
+            ("BoBoBoBoBoBo", "Bo Li", True), (self.ADA, "Ada M. Li", True), (one, "Y. Zhang", True), (two, "Yu-Ao Chen", True), (three, "Yu Chen", True)])})
+        found, _ = self.ask(web, "Ada Li", "Yi Zhang", "Yu Chen")
+        # An initial fits too many. Their page decides, and this one is gone.
+        self.assertEqual((found["Ada Li"]["scholar"], found["Yu Chen"]["scholar"], found["Yi Zhang"]), (self.ADA, three, {"sought": {"scholar": "2026-01-02"}}))
+        self.assertEqual((self.pages(web), len(scholar._asked), self.ctx.storage["scholar"]["read"]), ([self.HUB, one], 2, {self.HUB: "2026-01-02", one: "2026-01-02"}))
+
+    def test_a_list_with_another_given_name_only_leads_to_the_page(self):
+        # Yu Chen in a colleague's list can be another man than Yu-Ao Chen, and the other way round. Their page decides.
+        uid = "YuYuYuYuYuYu"
+        for followed, listed in (("Yu-Ao Chen", "Yu Chen"), ("Yu Chen", "Yu-Ao Chen")):
+            web = Web([(f"2601.{n:05}", [followed, "Hugo Hub"], "") for n in range(1, 4)], entities=[entity("Hugo Hub", scholar=self.HUB)],
+                      profiles={self.HUB: profile("Hugo Hub", colleagues=[(uid, listed, True)]), uid: profile(listed, ["Wine", "Cheese"])})
+            web.title = lambda key: "Light " + key
+            found, _ = self.ask(web, followed)
+            self.assertEqual((found[followed], self.pages(web)), ({"sought": {"scholar": "2026-01-02"}}, [self.HUB, uid]), followed)
+            # With the same papers it is theirs. Yu Chen doesn't become another name of Yu-Ao Chen, which would follow every Yu Chen.
+            web.profiles[uid] = profile(listed, [f"Light 2601.{n:05}" for n in range(1, 4)])
+            found, _ = self.ask(web, followed)
+            self.assertEqual((found[followed]["scholar"], found[followed]["name"], "names" in found[followed]), (uid, listed, False), followed)
+        # Wikidata's profile of Yu-Ao Chen keeps his name, also when Yu Chen is followed too.
+        web = Web([(f"2601.{n:05}", ["Yu Chen", "Hugo Hub"], "") for n in range(1, 4)] + [(f"2602.{n:05}", ["Yu-Ao Chen", "Di Ma"], "") for n in range(1, 4)],
+                  entities=[entity("Yu-Ao Chen", scholar=uid, orcids=["0000-0000-0000-0009"])])
+        graph = {"seen": {}, "read": {}, "trails": {}}
+        scholar._set_out(["Yu Chen", "Yu-Ao Chen"], {}, graph, server._web(Context(fetch_metadata=web.fetch)), ["quant-ph"], "en")
+        self.assertEqual(graph["seen"], {uid: {"name": "Yu-Ao Chen", "by": []}})
+
+    def test_a_profile_under_another_name_they_sign_with(self):
+        # Chris Monroe signs his papers as Christopher Monroe, who is no colleague of his. A list with that name proves it.
+        chris = "ChrisChris__"
+        papers = [(f"2601.{n:05}", ["Christopher Monroe", "Hugo Hub"], "") for n in range(1, 11)]
+        web = Web(papers, entities=[entity("Hugo Hub", scholar=self.HUB)], profiles={self.HUB: profile("Hugo Hub", colleagues=[(chris, "Christopher Monroe", True)])})
+        known = {"Chris Monroe": {"state": "sure", "orcid": "0000-0000-0000-0001", "names": ["Christopher Monroe"]}}
+        found, _ = self.ask(web, "Chris Monroe", known=known)
+        self.assertEqual((found["Chris Monroe"], self.pages(web)), ({**known["Chris Monroe"], "scholar": chris}, [self.HUB]))
+        # So does their own page with the papers.
+        web.title = lambda key: "Light " + key
+        graph = {"seen": {}, "read": {chris: "2026-01-01"}, "trails": {}}
+        scholar.learn(graph, chris, "Christopher Monroe")
+        scholar._set_out(["Chris Monroe"], known, graph, server._web(Context(fetch_metadata=web.fetch)), ["quant-ph"], "en")
+        self.assertEqual((graph["trails"]["Chris Monroe"]["with"], graph["trails"]["Chris Monroe"]["names"], graph["read"]), ({"Hugo Hub": 10}, ["Christopher Monroe"], {}))
+        walk = scholar.Walk(["Chris Monroe"], graph)
+        walk.compare(chris, [f"Light 2601.{n:05}" for n in range(1, 11)])
+        self.assertEqual(walk.found, {"Chris Monroe": chris})
+
+    def test_a_name_that_starts_with_an_initial(self):
+        # J. Ignacio Cirac goes by Ignacio. Jose Cirac isn't him, and Juan Ignacio Cirac may be: his page has the papers.
+        cirac, jose = "CiracCirac__", "JoseJoseJose"
+        web = Web([(f"2601.{n:05}", ["J. Ignacio Cirac", "Hugo Hub"], "") for n in range(1, 11)], entities=[entity("Hugo Hub", scholar=self.HUB)], profiles={
+            self.HUB: profile("Hugo Hub", colleagues=[(jose, "Jose Cirac", True), (cirac, "Juan Ignacio Cirac", True)]),
+            jose: profile("Jose Cirac"), cirac: profile("Juan Ignacio Cirac", [f"Light 2601.{n:05}" for n in range(1, 11)])})
+        web.title = lambda key: "Light " + key
+        known = {"J. Ignacio Cirac": {"state": "sure", "orcid": "0000-0000-0000-0001"}}
+        found, _ = self.ask(web, "J. Ignacio Cirac", known=known)
+        self.assertEqual((found["J. Ignacio Cirac"]["scholar"], self.pages(web)), (cirac, [self.HUB, cirac]))
+        # A colleague's list with his name proves it alone.
+        web.profiles[self.HUB] = profile("Hugo Hub", colleagues=[(jose, "Jose Cirac", True), (cirac, "J. Ignacio Cirac", True)])
+        found, _ = self.ask(web, "J. Ignacio Cirac", known=known)
+        self.assertEqual((found["J. Ignacio Cirac"]["scholar"], self.pages(web)), (cirac, [self.HUB, cirac, self.HUB]))
+
+    def test_what_orcid_said_stays(self):
+        orcid = "0000-0000-0000-0001"
+        known = {"Ada Li": {"state": "sure", "orcid": orcid, "name": "Ada Li", "about": "South College", "names": ["Adaline Li"], "partial": True, "latest": {"id": "2601.00010", "title": "Light"}}}
+        found, _ = self.ask(self.web(), "Ada Li", known=known)
+        kept = {key: value for key, value in known["Ada Li"].items() if key != "partial"}
+        self.assertEqual(found["Ada Li"], {**kept, "scholar": self.ADA, "photo": ""})
+        # Wikidata can know the profile of this ORCID number. Then Google needs no answer.
+        web = self.web()
+        web.entities.append(entity("Ada Li", orcids=[orcid], scholar=self.CY))
+        found, _ = self.ask(web, "Ada Li", known=known)
+        self.assertEqual((found["Ada Li"]["scholar"], self.pages(web)), (self.CY, []))
+        # Two names can have the same record.
+        found, _ = self.ask(web, "Ada Li", "Ada M. Li", known={**known, "Ada M. Li": known["Ada Li"]})
+        self.assertEqual((found["Ada Li"]["scholar"], found["Ada M. Li"]["scholar"]), (self.CY, self.CY))
+        # Unless the reader said that this profile is somebody else's.
+        found, _ = self.ask(web, "Ada Li", known={"Ada Li": {"state": "reader", "orcid": orcid, "not": [self.CY, self.ADA]}})
+        self.assertEqual((found["Ada Li"], self.pages(web)), ({"state": "reader", "orcid": orcid, "not": [self.CY, self.ADA], "sought": {"scholar": "2026-01-02"}}, [self.HUB]))
+
+    def test_without_wikidata_a_name_is_still_to_do(self):
+        known = {"Ada Li": {"state": "sure", "orcid": "0000-0000-0000-0001", "partial": True, "sought": {"photo": "2026-01-01"}}}
+        self.assertEqual(self.ask(self.web(down="query.wikidata.org"), "Ada Li", known=known)[0], known)
+
+    def test_the_choice_of_the_reader_is_made_for_them(self):
+        options = [{"name": "Ada Li", "orcid": "0000-0000-0000-0001", "claims": [4, 10]}, {"name": "Ada Li", "orcid": "0000-0000-0000-0002", "claims": [0, 10]}]
+        found, _ = self.ask(self.web(), "Ada Li", known={"Ada Li": {"state": "check", "options": options}})
+        self.assertEqual({key: found["Ada Li"].get(key) for key in ("state", "by", "orcid", "scholar", "options")},
+                         {"state": "sure", "by": "scholar", "orcid": "0000-0000-0000-0001", "scholar": self.ADA, "options": None})
+        # Not the record of somebody who signs in another way, nor one that claims too few of the papers.
+        for option in ({"name": "Adam Li", "orcid": "0000-0000-0000-0002", "signed": "Adam Li", "papers": 30, "claims": [25, 25]},
+                       {"name": "Ada Li", "orcid": "0000-0000-0000-0002", "claims": [5, 25]}):
+            self.assertNotIn("orcid", scholar._known("Ada Li", {"state": "check", "options": [option]}, self.ADA, {"name": "Ada M. Li"}))
+
+    def test_a_namesake_needs_the_same_papers(self):
+        # Hugo Hub wrote a single paper with Cy Wu, which is no proof that the Cy Wu he lists is this one.
+        web = self.web()
+        web.papers = [row for row in web.papers if "Cy Wu" not in row[1]] + [(f"2602.{n:05}", ["Cy Wu", "Hugo Hub" if n == 1 else "Di Ma"], "") for n in range(1, 11)]
+        web.title = lambda key: "Light " + key
+        web.profiles = {self.HUB: profile("Hugo Hub", colleagues=[(self.ADA, "Ada M. Li", True), (self.CY, "Cy Wu", True)]), self.CY: profile("Cy Wu", ["Wine", "Cheese"])}
+        found, _ = self.ask(web, "Ada Li", "Cy Wu")
+        self.assertEqual((found["Ada Li"]["scholar"], found["Cy Wu"], self.pages(web)), (self.ADA, {"sought": {"scholar": "2026-01-02"}}, [self.HUB, self.CY]))
+        # Their own page has the papers of this name, which proves it.
+        web.profiles[self.CY] = profile("Cy Wu", ["Light 2602.00003", "Light 2602.00004", "LIGHT: 2602.00005", "Wine"])
+        found, _ = self.ask(web, "Ada Li", "Cy Wu")
+        self.assertEqual((found["Cy Wu"]["scholar"], found["Cy Wu"]["by"]), (self.CY, "scholar"))
+
+    def test_some_of_the_papers_are_for_the_reader_to_judge(self):
+        # Eight colleagues, whose pages are gone, take two more steps.
+        mates = [(f"Mate{n:08}", f"Mate Q{chr(97 + n)}") for n in range(8)]
+        web = Web([(f"2601.{n:05}", ["Cy Wu", "Di Ma", *(name for _, name in mates)], "") for n in range(1, 21)])
+        web.title = lambda key: "Light " + key
+        web.profiles = {self.CY: profile("Cy Wu", ["Light 2601.00003", "Light 2601.00004", "Wine"])}
+        graph = {"seen": {self.CY: {"name": "Cy Wu", "by": []}, **{uid: {"name": name, "by": []} for uid, name in mates}}, "read": {}, "trails": {}}
+        # Wikidata knew the profile, without a word about the papers. It is one choice.
+        known = {"Cy Wu": {"state": "check", "options": [{"name": "Cy Wu", "about": "physicist", "scholar": self.CY}]}}
+        steps = [scholar.search(["Cy Wu"], known, graph, server._web(Context(fetch_metadata=web.fetch)), ["quant-ph"], "en", "2026-01-02") for _ in range(3)]
+        self.assertEqual([step[:2] for step in steps[:2]], [({}, ["Cy Wu"])] * 2)
+        changed, left, _ = steps[2]
+        self.assertEqual((left, changed["Cy Wu"]["state"], changed["Cy Wu"]["options"], len(scholar._asked)),
+                         ([], "check", [{"name": "Cy Wu", "about": "physicist", "scholar": self.CY, "claims": [2, 20]}], 9))
+
+    def test_look_again_reads_old_pages_again(self):
+        web = self.web(profiles={self.HUB: profile("Hugo Hub")})
+        found, _ = self.ask(web, "Ada Li")
+        self.assertEqual(found["Ada Li"], {"sought": {"scholar": "2026-01-02"}})
+        web.profiles = self.web().profiles   # Hub lists her now
+        self.ctx.now += timedelta(days=330)
+        self.assertEqual(server.scholars(self.ctx, {"names": ["Ada Li"], "again": True})["left"], ["Ada Li"])
+        self.assertEqual(server.scholars(self.ctx, {"names": ["Ada Li"]})["people"]["Ada Li"]["scholar"], self.ADA)
+
+    def test_the_newest_papers_lead(self):
+        web = Web([("quant-ph/0612001", ["Ada Li", "Old Mate"], ""), ("2601.00001", ["Ada Li", "New Mate"], "")])
+        web.title = lambda key: key
+        graph = {"seen": {}, "read": {}, "trails": {}}
+        scholar._set_out(["Ada Li"], {}, graph, server._web(Context(fetch_metadata=web.fetch)), ["quant-ph"], "en")
+        self.assertEqual(graph["trails"]["Ada Li"]["titles"], [scholar._key("2601.00001"), scholar._key("quant-ph/0612001")])
+
+    def test_what_another_action_learned_meanwhile_stays(self):
+        trail = {"with": {}, "titles": []}
+        ctx = Context(settings={"authors": ["Ada Li", "Bo Xu"]}, storage={"scholar": {"dataVersion": 1, "seen": {}, "read": {}, "trails": {
+            "Ada Li": trail, "Bo Xu": trail, "Not Followed": trail}}})
+        one, two = server._graph(ctx), server._graph(ctx)
+        scholar.learn(one, self.HUB, "Hugo Hub", by=self.CY)
+        one["read"][self.HUB] = "2026-01-02"
+        del one["trails"]["Ada Li"]
+        scholar.learn(two, self.HUB, "Hugo Hub", by=self.OTHER)
+        scholar.learn(two, self.ADA, "Ada Li", photo=False)
+        server._keep_graph(ctx, one)
+        server._keep_graph(ctx, two)
+        stored = ctx.storage["scholar"]
+        self.assertEqual((stored["seen"], stored["read"], list(stored["trails"])), (
+            {self.HUB: {"name": "Hugo Hub", "by": [self.CY, self.OTHER]}, self.ADA: {"name": "Ada Li", "by": [], "photo": False}}, {self.HUB: "2026-01-02"}, ["Bo Xu"]))
+        # The latest profiles fit into the 1 MiB that Gamma 0.5.7 keeps in one value.
+        graph = server._graph(ctx)
+        graph["seen"] |= {f"{n:012}": {"name": "x" * 600, "by": []} for n in range(3000)}
+        graph["read"] |= {f"{n:012}": "2026-01-02" for n in range(3000)}
+        server._keep_graph(ctx, graph)
+        stored = ctx.storage["scholar"]
+        self.assertTrue(len(json.dumps(stored)) < 900_000 and 500 < len(stored["seen"]) < 2000, len(stored["seen"]))
+        self.assertEqual((list(stored["seen"])[-1], set(stored["read"])), (f"{2999:012}", set(stored["seen"])))
+
+    def test_google_gets_a_break(self):
+        # One page can be gone. When two in a row fail, Google refuses, and nobody asks again for an hour.
+        colleagues = [(f"Colleague{n:03}", f"Hugo Hub{chr(97 + n)}", True) for n in range(5)]
+        papers = [(f"2601.{n:05}", ["Ada Li", "Hugo Hub", *(name for _, name, _ in colleagues)], "") for n in range(1, 11)]
+        web = Web(papers, entities=[entity("Hugo Hub", scholar=self.HUB)], profiles={self.HUB: profile("Hugo Hub", colleagues=colleagues)})
+        fetch = web.fetch
+
+        def refuse(url, **options):
+            if "scholar.google" in url and self.HUB not in url:
+                web.asked.append(("scholar.google.com", "refused"))
+                raise ValueError("Could not read scholar.google.com.")
+            return fetch(url, **options)
+        web.fetch = refuse
+        found, steps = self.ask(web, "Ada Li")
+        self.assertEqual((self.pages(web), steps[-1]["left"], found), ([self.HUB, "refused", "refused"], ["Ada Li"], {}))
+        self.assertTrue(3500 < steps[-1]["wait"] <= 3600)
+        self.assertEqual(list(self.ctx.storage["scholar"]["read"]), [self.HUB])   # a refused page isn't read
+        before = len(web.asked)
+        self.assertGreater(server.scholars(self.ctx, {"names": ["Ada Li"]})["wait"], 3500)
+        self.assertEqual(len(web.asked), before)
+        scholar._closed[0] = self.ctx.storage["scholar"]["closed"] = 0
+        self.ctx.fetch_metadata = fetch
+        web.profiles.update({uid: profile(name, colleagues=[(self.ADA, "Ada Li", True)]) for uid, name, _ in colleagues})
+        self.assertEqual(server.scholars(self.ctx, {"names": ["Ada Li"]})["people"]["Ada Li"]["scholar"], self.ADA)
+
+    def test_a_page_google_refuses_stays_to_read(self):
+        web = self.web()
+        fetch = web.fetch
+
+        def refuse(url, **options):
+            if url.startswith(scholar.PROFILE):
+                web.asked.append(("scholar.google.com", "refused"))
+                raise ValueError("Could not read scholar.google.com.") from status(url, 429)
+            return fetch(url, **options)
+        web.fetch = refuse
+        found, steps = self.ask(web, "Ada Li")
+        self.assertEqual((found, steps[-1]["left"], self.ctx.storage["scholar"]["read"]), ({}, ["Ada Li"], {}))
+        self.assertTrue(3500 < steps[-1]["wait"] <= 3600)
+        # A restart of Gamma keeps the break and the count.
+        scholar._asked.clear()
+        scholar._closed[0] = 0
+        self.assertGreater(server.scholars(self.ctx, {"names": ["Ada Li"]})["wait"], 3500)
+        self.assertEqual((self.pages(web), len(scholar._asked)), (["refused"], 1))
+        scholar._closed[0] = self.ctx.storage["scholar"]["closed"] = 0
+        self.ctx.fetch_metadata = fetch
+        self.assertEqual(server.scholars(self.ctx, {"names": ["Ada Li"]})["people"]["Ada Li"]["scholar"], self.ADA)
+        # Two failures in a row, of any pages and callers, mean a break. A page that is gone isn't one.
+        reader = SimpleNamespace(read=lambda url, group, interval: (fetch if "Gone" in url else refuse)(url, cache_seconds=60, min_interval=interval))
+        for uid, closed in ((self.CY, False), ("Gone________", False), (self.OTHER, False), (self.CY, True)):
+            with self.assertRaises(ValueError):
+                scholar.read(uid, reader)
+            self.assertEqual(scholar.room()[0] == 0, closed, uid)
+
+    def test_pages_are_counted_for_the_whole_server(self):
+        now = time.time()
+        scholar._asked.extend([now - 3700, *(now - 3000 + n for n in range(scholar.PAGES - 1))])
+        self.assertEqual(scholar.room(), (1, 0))
+        scholar._asked.append(now)
+        free, wait = scholar.room()
+        self.assertTrue(free == 0 and 600 <= wait <= 610, wait)
+
+    def test_each_account_keeps_the_count_and_the_break_over_a_restart(self):
+        one, two = Context(), Context()
+        server._keep_graph(one, server._graph(one))
+        # Another account reads 40 pages, and Google wants a break. While Gamma runs, it holds for all.
+        scholar._asked.extend(time.time() - 60 + n for n in range(scholar.PAGES))
+        scholar.rest()
+        server._graph(one)
+        self.assertEqual(scholar.room()[0], 0)
+        server._keep_graph(two, server._graph(two))
+        for ctx, waits in ((two, True), (one, False)):
+            scholar._asked.clear()   # a restart
+            scholar._closed[0] = 0
+            server._graph(ctx)
+            free, wait = scholar.room()
+            self.assertEqual((free == 0, wait > 3500), (waits, waits))   # each account knows what its data kept
+
+    def test_whom_not_to_look_for(self):
+        said = {"One": {"scholar": self.ADA}, "Two": {"state": "none"}, "Three": {"state": "reader"}}
+        self.assertEqual([name for name, person in {**said, "Ada Li": {"state": "papers"}, "Bo Xu": {"state": "reader", "names": ["B. Xu"]}, "Di Ma": {}}.items() if scholar.wanted(name, person)], ["Ada Li", "Bo Xu", "Di Ma"])
+        web = self.web()
+        self.assertEqual(server.scholars(Context(fetch_metadata=web.fetch, storage={"people": {"dataVersion": 1, "people": said}}), {"names": list(said)}), {"people": {}, "left": [], "wait": 0})
+        self.assertEqual(web.asked, [])
+
+    def test_a_choice_made_meanwhile_stays(self):
+        web = self.web()
+        ctx, fetch = Context(fetch_metadata=web.fetch, storage={"people": {"dataVersion": 1, "people": {}}}), web.fetch
+        left = server.scholars(ctx, {"names": ["Ada Li"]})["left"]
+
+        def meanwhile(url, **options):
+            server.link(ctx, {"people": {"Ada Li": {}}})
+            return fetch(url, **options)
+        ctx.fetch_metadata = meanwhile
+        server.scholars(ctx, {"names": left})
+        self.assertEqual(ctx.storage["people"]["people"], {"Ada Li": {"state": "reader"}})
+
+
+class TestPhotos(unittest.TestCase):
+    PICTURE = b"\xff\xd8\xff" + b"0" * 2000
+    SITE, FACE = "https://ada.example.org/", "https://ada.example.org/img/portrait.jpg"
+
+    def setUp(self):
+        scholar._asked.clear()
+        scholar._closed[0] = scholar._failed[0] = 0
+
+    tearDown = setUp   # a refusal here doesn't count for the next test
+
+    def ask(self, sites, person, ai=None, name="Ada Li", **args):
+        self.web = Web(sites=sites, **args.pop("web", {}))
+        self.ctx = Context(fetch_metadata=self.web.fetch, ai=ai and SimpleNamespace(available=True, json=ai.json), storage={"people": {"dataVersion": 1, "people": {name: person}}})
+        self.answer = server.photos(self.ctx, {"names": [name], **args})
+        return self.ctx.storage["people"]["people"].get(name), self.answer["problem"]
+
+    def test_the_model_chooses_among_what_a_page_shows(self):
+        page = b"""<script>var x = "<img src='no.jpg'>"</script><a href="/people#top">People</a> <a href="mailto:a@b.c">Mail</a><h1>Welcome</h1>
+            <a href="https://scholar.google.com/citations?user=AdaAdaAdaAda">Google Scholar</a>
+            <img src="/img/logo.png" alt="Logo"><img src="/img/group.jpg" alt="The group"> <img data-src="http://ada.example.org/img/portrait.jpg" src="data:image/gif;base64,R0" alt=""> Prof. Ada <b>Li</b> leads the lab."""
+        ai = Model({"people": [{"id": 0, "picture": 1, "links": []}, {"id": 5, "picture": 0}, "x"]})
+        person, problem = self.ask({self.SITE: page, self.FACE: self.PICTURE}, {"state": "sure", "orcid": "", "name": "Ada Li", "about": "North Lab", "site": self.SITE, "photo": ""}, ai)
+        self.assertEqual((person["photo"], person["site"], person["sought"], problem), (self.FACE, self.SITE, {"photo": "2026-01-02"}, ""))
+        asked = json.loads(ai.prompts[0].split("\n\n", 1)[1])
+        self.assertEqual([(one["number"], one["url"]) for one in asked[0]["pictures"]], [(0, "https://ada.example.org/img/group.jpg"), (1, self.FACE)])
+        self.assertIn("Prof. Ada", asked[0]["pictures"][1]["near"])
+        self.assertEqual(asked[0]["links"], [{"number": 0, "url": "https://ada.example.org/people", "text": "People"}])
+
+    def test_the_model_follows_a_link_and_can_name_a_page(self):
+        sites = {"https://north.edu/li": b'<a href="/li/about">About</a> Ada Li', "https://north.edu/li/about": b'Ada Li <img src="/f.jpg">', "https://north.edu/f.jpg": self.PICTURE}
+        # Google Scholar's own search isn't for programs. The stand-in fails when it is opened.
+        ai = Model({"people": [{"id": 0, "pages": ["https://north.edu/li", "https://scholar.google.com/citations?view_op=search_authors", 5, "javascript:alert(1)"]}]},
+                   {"people": [{"id": 0, "picture": None, "links": [0, 7, "0"]}]}, {"people": [{"id": 0, "picture": 0, "links": []}]})
+        person, problem = self.ask(sites, {"state": "papers", "latest": {"id": "2601.00001", "title": "Light"}}, ai)
+        self.assertEqual((person["photo"], person["site"], person["state"], problem), ("https://north.edu/f.jpg", "https://north.edu/li/about", "papers", ""))
+        # A website that a profile gave stays.
+        person, _ = self.ask(sites, {"state": "sure", "site": "https://north.edu/li"}, Model({"people": [{"id": 0, "links": [0]}]}, {"people": [{"id": 0, "picture": 0}]}))
+        self.assertEqual((person["photo"], person["site"]), ("https://north.edu/f.jpg", "https://north.edu/li"))
+        self.assertIn("Light", ai.prompts[0])
+        # A page that never says the name, if only inside a word, can be somebody else's, so only its links count.
+        ai = Model({"people": [{"id": 0, "pages": ["https://north.edu/li"]}]}, {"people": [{"id": 0, "picture": 0, "links": []}]})
+        person, _ = self.ask({"https://north.edu/li": b'Bo Xu, Publications <img src="/f.jpg"> <a href="/people">Team</a>', "https://north.edu/f.jpg": self.PICTURE}, {"state": "papers"}, ai)
+        self.assertEqual((person, json.loads(ai.prompts[1].split("\n\n", 1)[1])[0]["pictures"]), ({"state": "papers", "sought": {"photo": "2026-01-02"}}, []))
+
+    def test_an_address_that_led_to_a_folder(self):
+        sites = {"http://north.edu/people": b'Ada Li <img src="img/li.jpg"> <a href="li.html">Li</a>', "https://north.edu/people/img/li.jpg": self.PICTURE}
+        person, _ = self.ask(sites, {"state": "sure", "site": "http://north.edu/people"}, Model({"people": [{"id": 0, "picture": 0}]}))
+        self.assertEqual((person["photo"], person["site"]), ("https://north.edu/people/img/li.jpg", "http://north.edu/people"))
+        page = portraits._Page("https://north.edu/a/", b'<base href="/b/"><img src="c.jpg"><img src="http://["><img src="/b/c.jpg?w=1"><a href="d#e">D</a>')
+        self.assertEqual(([one["url"] for one in page.pictures], [link["url"] for link in page.links], page.others), (["https://north.edu/b/c.jpg", "https://north.edu/b/c.jpg?w=1"], ["https://north.edu/b/d"], {}))
+
+    def test_names_of_groups_and_files_and_older_pages(self):
+        raw = '<meta charset="iso-8859-1"> Jörg Müller <img src="/Ada Li.jpg"><img src="/O\'Brien.jpg?a b"><img src="/Müller.jpg"><img src="/favicon.png"><div style="color: red; background: url(/bg.jpg)">'
+        for address, raw in (("https://semiconductor.north.edu/", raw.encode("latin-1")), ("https://silicon.north.edu/", raw[28:].encode("cp1252"))):
+            page = portraits._Page(address, raw)
+            self.assertEqual(([urlsplit(one["url"])[2:4] for one in page.pictures], page.text), ([("/Ada%20Li.jpg", ""), ("/O%27Brien.jpg", "a%20b"), ("/M%C3%BCller.jpg", ""), ("/bg.jpg", "")], "jorg muller"))
+
+    def test_a_picture_whose_address_expires_is_kept_itself(self):
+        address = "https://north.edu/rails/active_storage/x/li.jpg"
+        for size, start in ((2000, "data:image/jpeg;base64,/9j/"), (90000, address)):
+            person, _ = self.ask({address: b"\xff\xd8\xff" + b"0" * size}, {"state": "sure", "orcid": "0000-0000-0000-0001"}, link=address)
+            self.assertTrue(person["photo"].startswith(start), size)
+            server.link(self.ctx, {"people": {"Ada Li": {key: person[key] for key in ("orcid", "photo")}}})   # as a file brings it back
+            self.assertEqual(self.ctx.storage["people"]["people"]["Ada Li"]["photo"], person["photo"])
+        # Not while the people fill most of what Gamma 0.5.7 and older keep.
+        self.assertEqual(self.ask({address: self.PICTURE}, {"state": "sure", "about": "x" * 800_000}, link=address)[0]["photo"], address)
+        with self.assertRaises(ValueError):
+            server.link(self.ctx, {"people": {"Ada Li": {"photo": "data:text/html;base64,AAAA"}}})
+
+    def test_a_wrong_answer_of_the_model_is_no_photo(self):
+        page = {self.SITE: b'Ada Li <img src="/tiny.jpg"><img src="/page.jpg">', "https://ada.example.org/tiny.jpg": b"\xff\xd8\xff", "https://ada.example.org/page.jpg": b"<html>" + b"0" * 5000}
+        for reply in ({"people": [{"id": 0, "picture": 0}]}, {"people": [{"id": 0, "picture": 1}]}, {"people": [{"id": 0, "picture": 9}]}, {"people": [{"id": 0, "picture": True}]}, {"people": 5}, [], {}):
+            person, problem = self.ask(page, {"state": "sure", "site": self.SITE}, Model(reply, {"people": []}))
+            self.assertEqual((person.get("photo"), problem), (None, ""), reply)
+
+    def test_without_a_model_a_picture_counts_that_is_called_like_the_person(self):
+        page = {self.SITE: b'Ada Li <img src="/a.jpg" alt="Bo Xu"><img src="/img/portrait.jpg" title="Dr Ada Li"><img src="/million.jpg">', self.FACE: self.PICTURE}
+        for ai in (None, Model()):   # the model may not be used, so the page says so
+            if ai:
+                ai.Error = type("Error", (ValueError,), {"kind": "permission"})
+            person, problem = self.ask(page, {"state": "sure", "site": self.SITE}, ai)
+            self.assertEqual((person["photo"], problem, self.answer["withoutModel"]), (self.FACE, "", True))
+        # Two such pictures can't be told apart. A group's doesn't count.
+        page |= {self.SITE: page[self.SITE] + b'<img src="/li-family.jpg">', "https://ada.example.org/li-family.jpg": self.PICTURE}
+        self.assertEqual(self.ask(page, {"state": "sure", "site": self.SITE})[0]["photo"], self.FACE)
+        page |= {self.SITE: page[self.SITE] + b'<img src="/li-2.jpg">', "https://ada.example.org/li-2.jpg": self.PICTURE}
+        self.assertEqual(self.ask(page, {"state": "sure", "site": self.SITE})[0], {"state": "sure", "site": self.SITE, "sought": {"photo": "2026-01-02"}})
+
+    def test_without_a_model_a_colleague_with_the_surname_or_a_group_is_no_photo(self):
+        """On a group's page a picture of Bo Li isn't Ada Li's. One named by the surname alone still counts."""
+        sites = {"https://north.edu/img/" + file: self.PICTURE for file in ("bo-li.jpg", "bo_li.jpg", "group.jpg", "li.jpg", "a-li.jpg", "x.jpg")}
+        for picture, hers in (('<img src="/img/bo-li.jpg" alt="Prof. Bo Li">', False), ('<img src="/img/bo_li.jpg">', False),
+                              ('<img src="/img/group.jpg" alt="The Li lab in 2024">', False), ('<img src="/img/x.jpg" alt="Bo Li and Ada Li">', False),
+                              ('<img src="/img/li.jpg">', True), ('<img src="/img/a-li.jpg">', True), ('<img src="/img/x.jpg" alt="Photo of Dr Ada Li">', True)):
+            page = f"<h1>Li Group</h1> {picture} Bo Li leads the group. Members: Ada Li, Cy Wu.".encode()
+            person, problem = self.ask({**sites, "https://north.edu/group/": page}, {"state": "sure", "site": "https://north.edu/group/"})
+            self.assertEqual((bool(person.get("photo")), person["sought"], problem, self.answer["withoutModel"]), (hers, {"photo": "2026-01-02"}, "", True), picture)
+        self.assertTrue(portraits._alone("Eric Ma", "Eric Y. Ma") and portraits._alone("Jian-Wei Pan", "J.-W. Pan", "jianwei_pan.jpg"))
+
+    def test_with_no_model_set_up_the_search_goes_on_without_it(self):
+        """As without the permission, and all are searched. Other trouble with the model stops the search, and who isn't found stays to do."""
+        sites = {"https://ada.example.org/": b'Ada Li <img src="/li.jpg">', "https://ada.example.org/li.jpg": self.PICTURE,
+                 "https://bo.example.org/": b'Bo Xu <img src="/hall.jpg" alt="The hall">', "https://bo.example.org/hall.jpg": self.PICTURE, "https://cy.example.org/": b"Cy Wu"}
+        known = {name: {"state": "sure", "site": f"https://{name.split()[0].lower()}.example.org/"} for name in ("Ada Li", "Bo Xu", "Cy Wu")}
+        for kind, problem, alone in (("not_configured", "", True), ("model_unavailable", "Today's limit is reached.", False)):
+            model = Model()
+            model.Error = type("Error", (ValueError,), {"kind": kind})
+            ctx = Context(fetch_metadata=Web(sites=sites).fetch, ai=SimpleNamespace(available=True, json=model.json), storage={"people": {"dataVersion": 1, "people": copy.deepcopy(known)}})
+            answer = server.photos(ctx, {"names": list(known)})
+            self.assertEqual((answer["problem"], answer["withoutModel"], len(model.prompts)), (problem, alone, 1), kind)
+            self.assertEqual({name: (person.get("photo"), person.get("sought")) for name, person in ctx.storage["people"]["people"].items()}, {
+                "Ada Li": ("https://ada.example.org/li.jpg", {"photo": "2026-01-02"}), **{name: (None, {"photo": "2026-01-02"} if alone else None) for name in ("Bo Xu", "Cy Wu")}}, kind)
+
+    def test_pictures_that_load_late_and_what_counts_as_one(self):
+        page = portraits._Page("https://north.edu/li", b'''Ada Li <img src="" data-src="/img/ada-li.jpg" alt="Ada Li"> <img srcset=" /s/w_320,h_200.jpg 320w, /s/b.jpg 640w">
+            <img src="data:image/gif;base64,R0" data-lazy-src="/w.jpg"> <img> <img src=" "> <meta property="og:image" content="">
+            <picture><source type="image/avif" srcset="/x.avif"><source srcset="/y.webp 1x"><img alt="Ada"></picture> <video><source src="/talk.mp4"></video>''')
+        self.assertEqual([(one["url"], one["about"]) for one in page.pictures], [("https://north.edu/img/ada-li.jpg", "Ada Li"), ("https://north.edu/s/w_320,h_200.jpg", ""),
+                                                                                 ("https://north.edu/w.jpg", ""), ("https://north.edu/y.webp", "Ada")])
+        # A WAV or an AVI starts as a WebP does.
+        web = SimpleNamespace(read=lambda url, group, interval: {"wav": b"RIFF\0\0\0\0WAVEfmt " + b"0" * 3000, "webp": b"RIFF\0\0\0\0WEBPVP8 " + b"0" * 3000}[url[-4:].strip("/.")])
+        self.assertEqual([portraits.picture(web, "https://north.edu/talk." + kind) for kind in ("wav", "webp")], ["", "https://north.edu/talk.webp"])
+
+    def test_google_is_asked_for_no_picture(self):
+        """A photo from Google Scholar that a page shows or the reader pastes stays as it is: the reader's browser loads it,
+        and the server asks Google only at scholar.py's pace. Not even during Google's break."""
+        scholar._closed[0] = time.time() + 3600
+        google = "https://scholar.googleusercontent.com/citations?view_op=view_photo&user=AdaAdaAdaAda&citpid=2"
+        sites = {self.SITE: f'Ada Li <img src="{google}" alt="Ada Li"> <a href="https://scholar.googleusercontent.com/scholar?q=cache:x">Ada Li</a>'.encode()}
+        # Nor is a page of Google's offered to open.
+        ai = Model({"people": [{"id": 0, "picture": None, "links": [0]}]}, {"people": []})
+        person, problem = self.ask(sites, {"state": "sure", "site": self.SITE}, ai)
+        self.assertEqual((person, problem, json.loads(ai.prompts[0].split("\n\n", 1)[1])[0]["links"]), ({"state": "sure", "site": self.SITE, "sought": {"photo": "2026-01-02"}}, "", []))
+        asked = list(self.web.asked)
+        for ai in (None, Model({"people": [{"id": 0, "picture": 0}]})):
+            person, _ = self.ask(sites, {"state": "sure", "site": self.SITE}, ai)
+            self.assertEqual(person["photo"], google)
+            asked += self.web.asked
+        medium = google.replace("view_photo", "medium_photo")
+        self.assertEqual(self.ask({}, {"state": "sure"}, link=medium)[0]["photo"], medium)
+        asked += self.web.asked
+        with self.assertRaises(ValueError):   # a page of Google's isn't read
+            self.ask({}, {"state": "sure"}, link="https://scholar.googleusercontent.com/scholar?q=cache:x")
+        self.assertEqual([host for host, _ in asked + self.web.asked if "google" in host], [])
+
+    def test_when_the_model_fails_the_people_are_still_to_do(self):
+        page = {self.SITE: b'Ada Li <img src="/x.jpg">'}
+        person, problem = self.ask(page, {"state": "sure", "site": self.SITE}, Model())
+        self.assertEqual((person, problem), ({"state": "sure", "site": self.SITE}, "Today's limit is reached."))
+        person, problem = self.ask(page, {"state": "sure"}, Model(), link=self.SITE)
+        self.assertEqual((person, problem), ({"state": "sure", "site": self.SITE}, "Today's limit is reached."))
+
+    def test_those_the_time_did_not_suffice_for_are_still_to_do(self):
+        """A broken site spoils only its own page, and a slow one leaves the next person to do."""
+        web, clock = Web(sites={"https://bo.example.org/": b'Bo Xu <img src="/xu.jpg" alt="Bo Xu">', "https://bo.example.org/xu.jpg": self.PICTURE}), [0]
+        def fetch(url, **options):
+            clock[0] += 50 if "bo." in url else 1
+            if "ada." in url:
+                raise IncompleteRead(b"")
+            return web.fetch(url, **options)
+        known = {name: {"state": "sure", "site": f"https://{name.split()[0].lower()}.example.org/"} for name in ("Ada Li", "Bo Xu", "Cy Wu")}
+        ctx = Context(fetch_metadata=fetch, storage={"people": {"dataVersion": 1, "people": known}})
+        with patch("server.monotonic", lambda: clock[0]), patch("time.monotonic", lambda: clock[0]):
+            answer = server.photos(ctx, {"names": list(known)})
+        self.assertEqual((answer["problem"], answer["missed"]), ("", ["Cy Wu"]))
+        self.assertEqual({name: (person.get("photo"), person.get("sought")) for name, person in ctx.storage["people"]["people"].items()},
+                         {"Ada Li": (None, {"photo": "2026-01-02"}), "Bo Xu": ("https://bo.example.org/xu.jpg", {"photo": "2026-01-02"}), "Cy Wu": (None, None)})
+
+    def test_where_to_look(self):
+        """Websites from ORCID, Google Scholar and Wikidata, and its picture. Pages that need an account are left out."""
+        orcid, uid = "0000-0000-0000-0001", "AdaAdaAdaAda"
+        web = Web(records=[(orcid, "Ada Li", [], "North Lab")], profiles={uid: profile("Ada Li", photo=False, site="https://www.linkedin.com/in/ada")},
+                  entities=[entity("Ada Li", orcids=[orcid], scholar=uid, photo=["http://commons.example.org/Special:FilePath/Ada%20Li.jpg"], site=["https://group.github.io/"])])
+        ctx, graph = Context(fetch_metadata=web.fetch), {"seen": {uid: {"name": "Ada Li", "by": []}}, "read": {}, "trails": {}}
+        known = {"Ada Li": {"orcid": orcid, "scholar": uid, "about": "North Lab", "latest": {"id": "1", "title": "Light"}}}
+        found = portraits.evidence(["Ada Li"], known, graph, server._web(ctx), "en", "2026-01-02")["Ada Li"]
+        self.assertEqual(found, {"about": "North Lab", "papers": ["Light"], "sites": ["https://group.github.io/", f"https://{orcid}.example.org/?a=1&b=2"], "pictures": [
+            {"url": "https://commons.example.org/Special:FilePath/Ada%20Li.jpg?width=256", "about": "a picture on Wikidata", "near": "Ada Li.jpg"}]})
+        self.assertEqual((graph["read"], graph["seen"][uid]["photo"]), ({uid: "2026-01-02"}, False))
+        # Where Google has none and nothing else turns up, the grey figure goes.
+        person, _ = self.ask({}, known["Ada Li"], web={"profiles": web.profiles})
+        self.assertEqual(person["photo"], "")
+        # When Google refuses, it isn't asked again for the next one.
+        scholar._asked.clear()
+        web.down = "scholar.google.com"
+        portraits.evidence(["Ada Li", "Bo Xu"], {"Ada Li": {"scholar": "A" * 12}, "Bo Xu": {"scholar": "B" * 12}}, graph, server._web(ctx), "en", "2026-01-02")
+        self.assertEqual(len(scholar._asked), 1)
+
+    def test_a_picture_or_page_the_reader_names(self):
+        page = {self.SITE: b'Ada Li <img src="/img/portrait.jpg" alt="Ada Li">', self.FACE: self.PICTURE}
+        known = {"state": "sure", "orcid": "0000-0000-0000-0001", "photo": ""}
+        self.assertEqual(self.ask(page, known, link=self.FACE)[0], {**known, "photo": self.FACE, "sought": {"photo": "2026-01-02"}})
+        self.assertEqual(self.ask(page, known, link=self.SITE)[0], {**known, "photo": self.FACE, "site": self.SITE, "sought": {"photo": "2026-01-02"}})
+        self.assertEqual(self.ask(page, {"state": "check", "options": [{}]}, link=self.SITE)[0]["state"], "reader")
+        # Without a picture there, the model doesn't put another website in its place.
+        ai = Model({"people": [{"id": 0, "pages": ["https://other.edu/"]}]}, {"people": [{"id": 0, "picture": 0}]})
+        page |= {"https://mine.edu/": b"Ada Li", "https://other.edu/": b'Ada Li <img src="/li.jpg">', "https://other.edu/li.jpg": self.PICTURE}
+        self.assertEqual((self.ask(page, known, ai, link="https://mine.edu/")[0], ai.prompts), ({**known, "site": "https://mine.edu/", "sought": {"photo": "2026-01-02"}}, []))
+        self.assertEqual(self.ask(page, {**known, "photo": self.FACE}, link="")[0], {**known, "sought": {"photo": "2026-01-02"}})
+        for wrong in ("ada.example.org", "javascript:alert(1)", 5, "https://scholar.google.com/citations?view_op=search_authors", "https://www.linkedin.com/in/ada", "https://nowhere.example.org/"):
+            with self.assertRaises(ValueError):
+                self.ask(page, known, link=wrong)
+        for names in ([], ["A", "B", "C", "D"]):
+            with self.assertRaises(ValueError):
+                server.photos(self.ctx, {"names": names})
+
+    def test_a_photo_stays_with_the_same_person_only(self):
+        photo = {"photo": self.FACE, "site": self.SITE}
+        for before, after, stays in (({"orcid": "1"}, {"orcid": "1", "scholar": "2"}, True), ({"scholar": "2"}, {"orcid": "1", "scholar": "2"}, True), ({}, {"orcid": "1"}, True), ({"orcid": "1"}, {"orcid": "3"}, False), ({"orcid": "1"}, {}, False)):
+            ctx = Context(storage={"people": {"dataVersion": 1, "people": {"Ada Li": {**before, **photo}}}})
+            self.assertEqual(server._link(ctx, {"Ada Li": after})["Ada Li"], {**(photo if stays else {}), **after})
+
+    def test_a_decision_model_chooses_by_number(self):
+        sites = {"https://north.edu/li": b'Ada Li <img src="/hall.jpg" alt="The hall"> <a href="/li/about">About Ada Li</a> <a href="/news">News</a>',
+                 "https://north.edu/li/about": b'Ada Li <img src="/f.jpg" alt="Dr Ada Li">', "https://north.edu/f.jpg": self.PICTURE}
+        person = {"state": "sure", "by": "ai", "orcid": "0000-0000-0000-0001", "site": "https://north.edu/li", "options": [{"orcid": "0000-0000-0000-0001"}, {"about": "South"}]}
+        model = TestIdentify.Decider([False, "0"], ["0"])
+        ctx = Context(fetch_metadata=Web(sites=sites).fetch, ai=model, storage={"people": {"dataVersion": 1, "people": {"Ada Li": person}}})
+        answer = server.photos(ctx, {"names": ["Ada Li"]})
+        self.assertEqual({key: answer["people"]["Ada Li"][key] for key in ("photo", "site", "options")}, {"photo": "https://north.edu/f.jpg", "site": "https://north.edu/li", "options": person["options"]})
+        (first, questions), (_, then) = model.asked
+        self.assertIn("Ada Li", first)
+        self.assertEqual([[(option["value"], option.get("description")) for option in question["choices"]] for question in questions], [
+            [("0", "https://north.edu/hall.jpg \u00b7 The hall \u00b7 Ada Li [picture] About Ada Li News"), (False, "None of them")],
+            [("0", "https://north.edu/li/about \u00b7 About Ada Li"), ("1", "https://north.edu/news \u00b7 News"), (False, "None of them, or a picture is the portrait")]])
+        self.assertEqual([question["name"] for question in questions], ["picture 1", "link 1"])   # so that Gamma refuses answers in another order
+        self.assertEqual([question["instructions"][:14] for question in then], ["Which picture "])   # the page has no links
+        # A reader's page keeps the options beside the model's choice too.
+        person, _ = self.ask(sites, person, link="https://north.edu/li/about")
+        self.assertEqual((person["photo"], person["options"]), ("https://north.edu/f.jpg", [{"orcid": "0000-0000-0000-0001"}, {"about": "South"}]))
+        # Without decisions, ai.json chooses. A failure is a problem, and the permission's absence a search without the model.
+        # Both times a picture named like the person counts.
+        reply = Model({"people": [{"id": 0, "picture": None, "links": [0]}]}, {"people": [{"id": 0, "picture": 0}]})
+        self.assertEqual(self.ask(sites, {"state": "sure", "site": "https://north.edu/li"}, reply)[0]["photo"], "https://north.edu/f.jpg")
+        self.assertEqual(len(reply.prompts), 2)
+        for model, problem, alone in ((TestIdentify.Decider(), "This extension has used its 200 AI requests for today.", False),
+                                      (type("Refused", (TestIdentify.Decider,), {"Error": type("Error", (ValueError,), {"kind": "permission"})})(), "", True)):
+            ctx = Context(fetch_metadata=Web(sites=sites).fetch, ai=model, storage={"people": {"dataVersion": 1, "people": {"Ada Li": {"state": "sure", "site": "https://north.edu/li/about"}}}})
+            answer = server.photos(ctx, {"names": ["Ada Li"]})
+            self.assertEqual((answer["problem"], answer["withoutModel"], len(model.asked)), (problem, alone, 1))
+            self.assertEqual(ctx.storage["people"]["people"]["Ada Li"].get("photo"), "https://north.edu/f.jpg")
+
+
+class TestQuestionsAboutPeople(unittest.TestCase):
+    """What the decision model is asked about photos and names fits what Gamma takes, and every answer goes by its question's name."""
+
+    def test_long_lists_of_pictures_and_links_are_cut_to_fit(self):
+        """Three people with long pictures and links take more than Gamma's 200,000 characters. Those that say most come first and stay."""
+        writing = portraits.writing
+        offers = {name: {"about": "North Lab", "pictures": [{"url": f"https://north.edu/{'p' * 280}{n}.jpg", "about": "a" * 150, "near": "n" * 200} for n in range(60)],
+                         "links": [{"url": f"https://north.edu/{'l' * 280}{n}", "text": "t" * 100} for n in range(60)]} for name in ("Ada Li", "Bo Xu", "Cy Wu")}
+        # Answers in another order, which Gamma refuses by the names, still go by name here.
+        model = Decider(lambda text, question: {"type": "choice", "name": question["name"], "choice": "19" if question["name"] == "picture 2" else False})
+        decide = model.decide
+        model.decide = lambda text, questions: decide(text, questions)[::-1]
+        self.assertEqual(writing.portraits(model, offers), {"Ada Li": (None, []), "Bo Xu": (19, []), "Cy Wu": (None, [])})
+        (_, questions), = model.calls
+        self.assertEqual([(question["name"], len(question["choices"])) for question in questions], [(f"{kind} {i}", 21) for i in (1, 2, 3) for kind in ("picture", "link")])
+        # Without decisions, ai.json gets the same cut.
+        model = Model({"people": [{"id": 1, "picture": 19, "links": [0, 20]}]})
+        self.assertEqual(writing.portraits(SimpleNamespace(json=model.json), offers), {"Bo Xu": (19, [0])})
+        self.assertLessEqual(len(model.prompts[0]) + len(writing.PORTRAIT), 200_000)
+        self.assertEqual([len(one["pictures"]) for one in json.loads(model.prompts[0].split("\n\n", 1)[1])], [20, 20, 20])
+
+    def test_a_long_lookup_is_cut_to_fit(self):
+        """The papers of each name are cut first, so that one request asks about all. Names whose options alone don't fit go in more requests."""
+        writing, paper = portraits.writing, {"title": "t" * 300, "coauthors": ["c" * 60] * 8}
+        answer = lambda text, question: {"type": "choice", "name": question["name"], "choice": "0"}
+        names = {f"Name{n} Li": {"papers": [paper] * 20, "options": [{"name": f"Name{n} Li", "about": "a" * 200}] * 8} for n in range(10)}
+        model = Decider(answer)
+        self.assertEqual(writing.matches(model, names), dict.fromkeys(names, 0))
+        (text, questions), = model.calls
+        self.assertEqual(([question["name"] for question in questions], {len(one["papers"]) for one in json.loads(text.split("\n\n", 1)[1])}),
+                         ([f"name {n}" for n in range(1, 11)], {10}))
+        many = {f"Name{n} Li": {"papers": [paper], "options": [{"name": f"Name{n} Li", "about": f"{m} " + "a" * 300} for m in range(254)]} for n in range(4)}
+        model = Decider(answer)
+        self.assertEqual(writing.matches(model, many), dict.fromkeys(many, 0))
+        self.assertEqual([[question["name"] for question in questions] for _, questions in model.calls], [["name 1"]] * 4)
+
+
+class TestMatch(unittest.TestCase):
+    """The background match of followed authors whom nobody looked up yet."""
+
+    HUB, ADA, BO = "HubHubHubHub", "AdaAdaAdaAda", "0000-0000-0000-0001"
+
+    def setUp(self):
+        scholar._asked.clear()
+        scholar._closed[0] = scholar._failed[0] = 0
+
+    tearDown = setUp
+
+    def web(self, **given):
+        """Ada Li wrote ten papers with Hugo Hub, whose profile Wikidata knows and whose page lists hers. Bo Xu's ORCID record claims his."""
+        papers = [(f"2601.{n:05}", ["Ada Li", "Hugo Hub"], "") for n in range(1, 11)] + [(f"2601.{n:05}", ["Bo Xu", "Zoe Yu"], f"10.1/{n}") for n in range(20, 28)]
+        return Web(papers, [(self.BO, "Bo Xu", ["10.1/20"], "North Lab")], [entity("Hugo Hub", scholar=self.HUB)],
+                   profiles={self.HUB: profile("Hugo Hub", ["Light"], [(self.ADA, "Ada M. Li", False)])}, **given)
+
+    def context(self, web, known=None, **settings):
+        ctx = Context(fetch_metadata=web.fetch, scheduled=True, settings={"authors": ["Ada Li", "Bo Xu", "Cy Wu", "Di Ma"], "matchDaily": True, **settings},
+                      storage={"people": {"dataVersion": 1, "people": known or {}}})
+        ctx.saved, save = [], ctx.save
+        ctx.save = lambda key, change: (ctx.saved.append((key, copy.deepcopy(ctx.storage.get("matching")))), save(key, change))[1]
+        return ctx
+
+    def test_only_when_the_reader_wants_it_daily(self):
+        web = self.web()
+        ctx = self.context(web, matchDaily=False)
+        self.assertEqual(server.match(ctx, {}), {"looked": 0, "scholar": 0, "left": []})
+        self.assertEqual((web.asked, ctx.saved), ([], []))
+        # The reader can start it without the setting.
+        ctx.scheduled = False
+        self.assertEqual(server.match(ctx, {})["looked"], 4)
+
+    def test_new_names_are_looked_up_and_then_found_on_google_scholar(self):
+        web = self.web()
+        # Cy Wu was looked up and sought on Google Scholar, and Di Ma has no papers. A photo search left a mark on Ada Li.
+        known = {"Ada Li": {"sought": {"photo": "2026-01-01"}}, "Cy Wu": {"state": "papers", "sought": {"scholar": "2026-01-01"}}, "Di Ma": {"state": "none"}}
+        ctx = self.context(web, known)
+        self.assertEqual(server.match(ctx, {}), {"looked": 2, "scholar": 1, "left": []})
+        self.assertFalse([query for host, query in web.asked if host == "export.arxiv.org" and re.search('au:"(?:cy wu|di ma|wu|ma)"', query)])
+        found = ctx.storage["people"]["people"]
+        self.assertEqual((found["Ada Li"]["scholar"], found["Bo Xu"]["orcid"], found["Bo Xu"]["sought"]), (self.ADA, self.BO, {"scholar": "2026-01-02"}))
+        self.assertEqual((found["Cy Wu"], found["Di Ma"]), (known["Cy Wu"], known["Di Ma"]))
+        # "matching" says what is going on from the first save until it goes at the end.
+        self.assertEqual((ctx.saved[0], ctx.saved[1][1], ctx.saved[-1][0]), (("matching", None), {"started": "2026-01-02T09:00:00+00:00", "names": ["Ada Li", "Bo Xu"]}, "matching"))
+        self.assertNotIn("matching", ctx.storage)
+        # Another run has nothing to do.
+        asked = len(web.asked)
+        self.assertEqual(server.match(ctx, {}), {"looked": 0, "scholar": 0, "left": []})
+        self.assertEqual(len(web.asked), asked)
+
+    def test_a_break_or_the_time_leaves_the_rest_for_the_next_run(self):
+        web = self.web()
+        fetch = web.fetch
+
+        def refuse(url, **options):
+            if url.startswith(scholar.PROFILE):
+                raise ValueError("Could not read scholar.google.com.") from status(url, 429)
+            return fetch(url, **options)
+        ctx = self.context(web, authors=["Ada Li"])
+        ctx.fetch_metadata = refuse
+        self.assertEqual(server.match(ctx, {}), {"looked": 1, "scholar": 0, "left": ["Ada Li"]})
+        self.assertEqual((ctx.storage["people"]["people"]["Ada Li"]["state"], "matching" in ctx.storage), ("papers", False))
+        # After eleven names the time is over. Who wasn't looked up is next time's.
+        names = [f"Name{chr(65 + n)} Li" for n in range(11)]
+        clock = iter(range(0, 10_000, 300))
+        with patch("server.monotonic", lambda: next(clock)):
+            answer = server.match(self.context(Web(), authors=names), {})
+        self.assertEqual(answer, {"looked": 10, "scholar": 0, "left": names[10:]})
+
+    def test_a_failure_takes_matching_away(self):
+        ctx = self.context(self.web(down="export.arxiv.org"), authors=["Ada Li"])
+        with self.assertRaises(ValueError):
+            server.match(ctx, {})
+        self.assertEqual((ctx.saved[0][0], ctx.saved[-1][0], "matching" in ctx.storage, ctx.storage["people"]["people"]), ("matching", "matching", False, {}))
+
+    def test_one_name_keeps_nobody_waiting(self):
+        identify, names = server._identify, [f"Name{chr(65 + n)} Li" for n in range(11)]
+
+        def spoilt(*bad):
+            def look(ctx, batch, *args):
+                if set(bad) & set(batch):
+                    raise ValueError("ORCID gave no usable answer. Try again later.")
+                return identify(ctx, batch, *args)
+            return patch.object(server, "_identify", look)
+        # A name that spoils its batch goes on alone, and the others get through.
+        with spoilt(names[0]):
+            self.assertEqual(server.match(self.context(Web(), authors=names), {}), {"looked": 10, "scholar": 0, "left": names[:1]})
+        # When two in a row fail alone, nobody answers, and the rest is the next run's.
+        with spoilt(names[1], names[2]):
+            self.assertEqual(server.match(self.context(Web(), authors=names), {}), {"looked": 1, "scholar": 0, "left": names[1:]})
+        # Ada Li was looked up before, and her Google Scholar search follows all the same.
+        ctx = self.context(self.web(), {"Ada Li": {"state": "papers"}}, authors=["Ada Li", "Bo Xu"])
+        with spoilt("Bo Xu"):
+            self.assertEqual(server.match(ctx, {}), {"looked": 0, "scholar": 1, "left": ["Bo Xu"]})
+        self.assertEqual(ctx.storage["people"]["people"]["Ada Li"]["scholar"], self.ADA)
+
+    def test_trouble_on_the_way_to_google_scholar_leaves_the_rest_for_the_next_run(self):
+        trouble = patch.object(server, "_scholars", side_effect=ValueError("arXiv's search gave no answer. Try again in a minute."))
+        ctx = self.context(self.web(), authors=["Ada Li", "Bo Xu"])
+        with trouble:
+            self.assertEqual(server.match(ctx, {}), {"looked": 2, "scholar": 0, "left": ["Ada Li", "Bo Xu"]})
+        # When nothing got through, the job fails, so that Gamma tries again.
+        with trouble, self.assertRaises(ValueError):
+            server.match(ctx, {})
+        self.assertNotIn("matching", ctx.storage)
+
+    def test_a_stopped_match_leaves_matching_to_the_next_background_action(self):
+        class Stopped(BaseException):   # Gamma's jobs.Cancelled
+            pass
+        web = self.web()
+        ctx, stopped = self.context(web, authors=["Ada Li"]), [False]
+        save, fetch = ctx.save, web.fetch
+
+        def progress():
+            if stopped[0]:
+                raise Stopped()
+
+        def gamma_save(key, change):   # Gamma's ctx.save and fetch_metadata report progress first
+            progress()
+            return save(key, change)
+
+        def gamma_fetch(url, **options):
+            progress()
+            stopped[0] = stopped[0] or "orcid.org" in url   # the reader presses Stop while ORCID answers
+            return fetch(url, **options)
+        ctx.progress, ctx.save, ctx.fetch_metadata = progress, gamma_save, gamma_fetch
+        with self.assertRaises(Stopped):
+            server.match(ctx, {})
+        self.assertEqual((ctx.storage["matching"]["names"], ctx.storage["people"]["people"]), (["Ada Li"], {}))
+        # Gamma runs one background action of a package at a time, so the next one takes it away.
+        stopped[0], ctx.settings["matchDaily"] = False, False
+
+        def offline(url, **options):
+            raise ValueError("Could not read rss.arxiv.org. Check your connection and try again.")
+        ctx.fetch_metadata = offline
+        for action in (server.refresh, server.summaries, server.match):
+            ctx.storage["matching"] = {"started": "2026-01-02T09:00:00+00:00", "names": ["Ada Li"]}
+            try:
+                action(ctx, {})
+            except ValueError:   # no list to get or to sum up here
+                pass
+            self.assertNotIn("matching", ctx.storage, action)
+
+    def test_the_ai_model_settles_matches_in_the_background_too(self):
+        ada, records = TestIdentify.common("Ada Li", 1, "0000-0000-0001")
+        model = TestIdentify.Decider(["1"])
+        ctx = self.context(Web(ada, records), authors=["Ada Li"], aiMatching=True)
+        ctx.ai = model
+        server.match(ctx, {})
+        found = ctx.storage["people"]["people"]["Ada Li"]
+        self.assertEqual((found["state"], found["by"], found["orcid"], len(found["options"]), len(model.asked)), ("sure", "ai", "0000-0000-0001-0002", 2, 1))
+        # A Google Scholar profile found later keeps the options beside the model's choice.
+        self.assertEqual(scholar._known("Ada Li", {**found, "partial": True}, self.ADA, {"name": "Ada Li"}),
+                         {**{key: value for key, value in found.items() if key != "sought"}, "scholar": self.ADA})
 
 
 if __name__ == "__main__":

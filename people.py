@@ -1,19 +1,22 @@
 """Who the followed authors are. A name alone can't tell, as many people share
 one. So the papers signed with it lead to the ORCID record that claims them, and
 its number to Wikidata, which knows Google Scholar profiles and other spellings.
-Google Scholar has no interface for programs, so nothing here asks it."""
+``scholar.py`` finds the profiles that Wikidata doesn't have."""
 
 import json
 import re
 from collections import Counter, defaultdict
 from difflib import SequenceMatcher
+from itertools import chain, islice
 from urllib.parse import urlencode
 from xml.etree import ElementTree as ET
 
 if __package__:
-    from .ranking import Follows, _bare, _fold, _name, distinct, follows
+    from . import writing
+    from .ranking import Follows, _bare, _fold, _matches, _name, distinct, follows
 else:
-    from ranking import Follows, _bare, _fold, _name, distinct, follows
+    import writing
+    from ranking import Follows, _bare, _fold, _matches, _name, distinct, follows
 
 BATCH = 10      # names in one look, about a minute
 RECENT = 100    # papers of each to ask arXiv for
@@ -26,6 +29,9 @@ ORCID = re.compile(r"(?:\d{4}-){3}\d{3}[\dX]")
 RECORDS = "https://pub.orcid.org/v3.0/"
 SEARCH = "{http://www.orcid.org/ns/expanded-search}"
 COMMON_NS = "{http://www.orcid.org/ns/common}"
+WEB = re.compile(r"https?://[^\s\"'<>\\]{4,2000}")
+PHOTO = re.compile(WEB.pattern + r"|data:image/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]{4,90000}")
+WIKIDATA = {"P496": "orcids", "P1960": "scholar", "P18": "photo", "P856": "site", "label": "label", "altLabel": "alias", "description": "about"}
 ASK = "Paste the link to a Google Scholar or ORCID profile."
 # Given names whose short form isn't their beginning.
 SHORT = {tuple(pair.split(":")) for pair in (
@@ -44,14 +50,17 @@ def _person(value):
         return {"scholar": value}
     if not isinstance(value, dict):
         raise ValueError(ASK)
-    names = value.get("names", [])
-    kept = {key: value.get(key) or "" for key in ("scholar", "orcid", "name", "about")}
+    names, wrong = value.get("names", []), value.get("not", [])   # ``not``: Google Scholar profiles that are somebody else's
+    kept = {key: value.get(key) or "" for key in ("scholar", "orcid", "name", "about", "photo", "site")}
     if (any(not isinstance(text, str) for text in kept.values()) or kept["scholar"] and not SCHOLAR.fullmatch(kept["scholar"])
             or kept["orcid"] and not ORCID.fullmatch(kept["orcid"])
-            or not isinstance(names, list) or any(not isinstance(name, str) for name in names)):
+            or kept["photo"] and not PHOTO.fullmatch(kept["photo"]) or kept["site"] and not WEB.fullmatch(kept["site"])
+            or not isinstance(names, list) or any(not isinstance(name, str) for name in names)
+            or not isinstance(wrong, list) or any(not isinstance(uid, str) or not SCHOLAR.fullmatch(uid) for uid in wrong)):
         raise ValueError(ASK)
-    kept |= {"name": kept["name"][:200], "about": kept["about"][:200], "names": [name[:200] for name in names[:50] if name.strip()]}
-    return {**{key: part for key, part in kept.items() if part}, "state": "reader"}
+    kept |= {"names": [name for name in names if name.strip()], "not": list(dict.fromkeys(wrong))}
+    # An empty photo says that Google Scholar has none.
+    return {**{key: part for key, part in kept.items() if part or key == "photo" and value.get(key) == ""}, "state": "reader"}
 
 
 def read(links):
@@ -166,38 +175,61 @@ def _records(web, query, rows):
         raise ValueError("ORCID gave no usable answer. Try again later.") from exc
 
 
-def _wikidata(web, query, language):
-    """People on Wikidata, with their ids, names and a short description."""
-    def ask(**args):
-        return json.loads(web.read("https://www.wikidata.org/w/api.php?" + urlencode({"format": "json", **args}), "wikidata.org", 2))
+def _wikidata(web, language, names=(), colleagues=(), retry=True, **ids):
+    """People on Wikidata, with their ids, names, a short description, a picture
+    and a website: those with these ``ids`` (as ``P496=[...]``), those called one
+    of these ``names``, and of the ``colleagues`` those with a Google Scholar
+    profile. All of it is one request to the query service. The other interface
+    takes ten a minute and needs four."""
+    called = lambda some: " ".join(json.dumps(name, ensure_ascii=False) + "@" + tag for name in some for tag in ("en", "mul"))
+    either = "?p rdfs:label|skos:altLabel ?key . FILTER EXISTS { ?p %s ?id }"
+    parts = [(" ".join(map(json.dumps, values)), f"?p wdt:{kind} ?key") for kind, values in ids.items()]
+    parts += [(called(names), either % "wdt:P496|wdt:P1960"), (called(colleagues), either % "wdt:P1960")]
+    if not (parts := ["{ VALUES ?key { " + values + " } " + rule + " }" for values, rule in parts if values]):
+        return []
+    tags = dict.fromkeys(["en", "mul", language.split("-")[0]])
+    query = ('SELECT DISTINCT ?p ?what ?value WHERE { hint:Query hint:optimizer "None" . ' + " UNION ".join(parts)
+             + " VALUES ?what { wdt:P496 wdt:P1960 wdt:P18 wdt:P856 rdfs:label skos:altLabel schema:description } ?p ?what ?value . "
+             + 'FILTER(!isLiteral(?value) || LANG(?value) IN ("", ' + ", ".join(map(json.dumps, tags)) + ")) }")
+    url = "https://query.wikidata.org/sparql?" + urlencode({"format": "json", "query": query})
     try:
-        hits = [hit["title"] for hit in ask(action="query", list="search", srlimit=50, srsearch=query)["query"]["search"]]
-        if not hits:
-            return []
-        languages = dict.fromkeys(["en", "mul", language.split("-")[0]])
-        entities = ask(action="wbgetentities", ids="|".join(hits), props="labels|aliases|descriptions|claims",
-                       languages="|".join(languages))["entities"]
-        texts = lambda group: [group[key] for key in languages if key in (group or {})]   # an empty one is a list
-        found = []
-        for person in (entities[hit] for hit in hits):
-            ids = {kind: [value for claim in (person.get("claims") or {}).get(kind, ()) if isinstance(
-                value := claim["mainsnak"].get("datavalue", {}).get("value"), str)] for kind in ("P496", "P1960")}
-            about = next((text["value"] for text in reversed(texts(person.get("descriptions")))), "")
-            found.append({
-                "orcids": list(filter(ORCID.fullmatch, ids["P496"])), "scholar": next(filter(SCHOLAR.fullmatch, ids["P1960"]), ""),
-                "about": "" if "ORCID" in about or about == "researcher" else about[:200],   # what a program wrote
-                "names": [label["value"] for label in texts(person.get("labels"))]
-                + [alias["value"] for group in texts(person.get("aliases")) for alias in group]})
-        return found
-    except (AttributeError, KeyError, TypeError, json.JSONDecodeError) as exc:
+        raw = web.read(url, "wikidata.org", 1.5)
+    except ValueError:
+        if not retry:
+            raise
+        raw = web.read(url, "wikidata.org", 15)   # one refusal would cost ten people their profile
+    try:
+        found = {}
+        for row in json.loads(raw)["results"]["bindings"]:
+            person = found.setdefault(row["p"]["value"], {part: [] for part in WIKIDATA.values()})
+            person[WIKIDATA[re.split("[/#]", row["what"]["value"])[-1]]].append((row["value"].get("xml:lang", ""), row["value"]["value"]))
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
         raise ValueError("Wikidata gave no usable answer. Try again later.") from exc
+    people = []
+    for person in found.values():
+        texts = lambda part: [text for tag in tags for at, text in person[part] if at == tag]
+        plain = lambda part, form: [text for _, text in person[part] if form.fullmatch(text)]
+        about = next(reversed(texts("about")), "")
+        people.append({
+            "orcids": plain("orcids", ORCID), "scholar": next(iter(plain("scholar", SCHOLAR)), ""), "site": next(iter(plain("site", WEB)), ""),
+            "photo": next((text.replace("http://", "https://", 1) + "?width=256" for text in plain("photo", WEB)), ""),
+            "about": "" if "ORCID" in about or about == "researcher" else about[:200],   # what a program wrote
+            "names": texts("label") + texts("alias")})
+    return people
+
+
+def _fits(one, two):
+    """Whether two names can be one person's. Someone who signs J. Ignacio Cirac is called Ignacio."""
+    one, two = _name(one), _name(two)
+    called = lambda parts: parts[1:] if len(parts) > 2 and len(parts[0]) == 1 < len(parts[1]) else parts
+    return any(_matches(a, b) for a, b in ((one, two), (two, one), (one, called(two)), (two, called(one))))
 
 
 def _same(name, names):
     """Whether somebody with these names can be ``name``. A record of Yan Zhong
     lists Y. Zhong too, which is no sign of Yuxiang. So full names decide where there are any."""
     full = [other for other in names if (parts := _name(other)) and (len(parts) == 1 or any(len(part) > 1 for part in parts[:-1]))]
-    return any(follows(name, other) or follows(other, name) for other in full or names)
+    return any(_fits(name, other) for other in full or names)
 
 
 def _at(place, texts):
@@ -269,11 +301,17 @@ def _described(name, record, entity, signed=()):
     return {key: value for key, value in person.items() if value}
 
 
+def _signatures(name, works):
+    """How a name is written, by the reader and on the papers. Wikidata compares every letter."""
+    signed = Counter(author for paper, _ in works for author in paper["authors"] if follows(name, author))
+    return list(dict.fromkeys(" ".join(_bare(other).split()) for other in (name, *(author for author, _ in signed.most_common(3)))))
+
+
 def _entity(record, entities):
     return next((entity for entity in entities if record["orcid"] in entity["orcids"]), {})
 
 
-def identify(names, web, categories, language):
+def identify(names, web, categories, language, ai=None, seen=None):
     """What can be found out about each name: ``{name: entry}``. Its ``state`` is
 
     - ``sure``: this person's ORCID record claims papers signed with the name,
@@ -282,27 +320,21 @@ def identify(names, web, categories, language):
     - ``none``: no paper on arXiv is signed like this.
 
     ORCID alone can tell who somebody is. Without an answer from Wikidata the
-    entry is ``partial``, as a Google Scholar profile may be missing."""
-    silent = False
-
-    def wikidata(query):
-        nonlocal silent
-        try:
-            return _wikidata(web, query, language)
-        except ValueError:
-            silent = True
-            return []
-
+    entry is ``partial``, as a Google Scholar profile may be missing. With the
+    reader's ``ai`` model, it chooses among the options where it can tell, and
+    ``seen`` are the Google Scholar profiles known so far."""
     works, near = _works(names, web, categories)
     signed = {name: {name: works[name]} if len(works[name]) >= FEW else
               {**_spellings(name, works[name], web, categories), **({name: works[name]} if works[name] else {})} for name in names}
     # Every signature on its own, as Chris Monroe and Christopher Monroe may be two people.
     proofs = {(name, other): _proof(other, papers, near.get(other, set()), web) for name in names for other, papers in signed[name].items()}
     claimed = dict.fromkeys(record["orcid"] for found, _ in proofs.values() for record in found)
-    entities = wikidata("haswbstatement:" + "|".join("P496=" + key for key in claimed)) if claimed else []
-    unknown = [other for (_, other), (found, _) in proofs.items() if not found]
-    namesakes = wikidata("(" + " OR ".join(f'"{" ".join(_bare(other).split())}"' for other in unknown)
-                         + ") haswbstatement:P496|P1960") if unknown else []
+    unknown = {other: _signatures(other, papers) for name in names for other, papers in signed[name].items() if not proofs[name, other][0]}
+    try:
+        entities, silent = _wikidata(web, language, names=dict.fromkeys(chain(*unknown.values())), P496=list(claimed)), False
+    except ValueError:
+        entities, silent = [], True
+    namesakes = [entity for entity in entities if any(_same(other, entity["names"]) for other in unknown)]
     ids = {person["orcids"][0] for person in namesakes if person["orcids"]}
     records = {record["orcid"]: record for record in _records(web, "orcid:(" + " OR ".join(sorted(ids)) + ")", 50)[0]} if ids else {}
 
@@ -333,7 +365,46 @@ def identify(names, web, categories, language):
         entries[name] = {**(sure or {}), "state": "sure" if sure else "check" if options else "papers" if works[name] else "none",
                          **({"partial": True} if silent and signed[name] else {}),
                          **({"options": options} if options and not sure else {}), **({"latest": latest} if latest else {})}
+    return _settle(entries, works, ai, seen or {}) if ai else entries
+
+
+def _settle(entries, works, ai, seen):
+    """Let the reader's AI model say who of the options somebody is, by the
+    papers signed with the name. The options stay, so that the reader can
+    choose another. Any trouble leaves the choice to the reader."""
+    asked = {name: entry for name, entry in entries.items() if entry["state"] == "check"}
+    if not asked:
+        return entries
+    material = {name: {"papers": [_paper(name, paper) for paper, _ in works[name][:20]], "options": [_facts(one, seen) for one in entry["options"]]}
+                for name, entry in asked.items()}
+    try:
+        chosen = writing.matches(ai, material)
+    except ValueError:   # ai.Error is one
+        return entries
+    for name, number in chosen.items():
+        entry = asked[name]
+        one = {key: value for key, value in entry["options"][number].items() if key not in ("claims", "papers", "signed")}
+        entries[name] = {**one, "state": "sure", "by": "ai", **{key: entry[key] for key in ("partial", "options", "latest") if key in entry}}
     return entries
+
+
+def _paper(name, paper):
+    """A paper as the model sees it. A huge collaboration would fill the request with names."""
+    others = list(islice((author for author in paper["authors"] if not follows(name, author)), 8))
+    return {"title": paper["title"][:300], "coauthors": others, **({"authors": len(paper["authors"])} if len(paper["authors"]) > len(others) + 1 else {})}
+
+
+def _facts(one, seen):
+    """What tells the model who one of the options is."""
+    claims, profile = one.get("claims"), seen.get(one.get("scholar") or "") or {}
+    if "signed" in one:
+        papers = f"Signs as {one['signed']}, with {one['papers']} papers on arXiv"
+        papers += f". Their ORCID record claims {claims[0]} of the newest {claims[1]} of them" if claims else ""
+    else:
+        papers = f"Their ORCID record claims {claims[0]} of the newest {claims[1]} papers signed with the name" if claims else "Only the name is known to be the same"
+    facts = {"name": one.get("name", ""), "about": one.get("about", ""), "other names": one.get("names", [])[:5], "papers": papers,
+             "Google Scholar": ", ".join(filter(None, (profile.get("name"), profile.get("about"))))}
+    return {key: value for key, value in facts.items() if value}
 
 
 def look_up(name, profile, web, language):
@@ -344,10 +415,10 @@ def look_up(name, profile, web, language):
 
 
 def _behind(name, profile, web, language):
-    def known(query):
+    def known(**ids):
         """What Wikidata adds. The link counts without it too."""
         try:
-            return next(iter(_wikidata(web, query, language)), {})
+            return next(iter(_wikidata(web, language, **ids)), {})
         except ValueError:
             return {}
 
@@ -356,8 +427,8 @@ def _behind(name, profile, web, language):
         if not found:
             raise ValueError("ORCID has no record with this number.")
         _employer(found[0], web)
-        return _described(name, found[0], {**known("haswbstatement:P496=" + profile), "orcids": [profile]})
-    entity = known("haswbstatement:P1960=" + profile)
+        return _described(name, found[0], {**known(P496=[profile]), "orcids": [profile]})
+    entity = known(P1960=[profile])
     found = _records(web, "orcid:" + entity["orcids"][0], 1)[0] if entity.get("orcids") else []
     for record in found:
         _employer(record, web)

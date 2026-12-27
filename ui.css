@@ -148,6 +148,7 @@
 .dailyArxiv .daPost .daWhy + h3 { margin-top: var(--space-2); }
 .dailyArxiv .daTag { padding: 0; border: 0; border-radius: var(--radius-xs); background: none; color: var(--accent-text); font: inherit; font-weight: 500; text-align: start; cursor: pointer; }
 .dailyArxiv .daTag:hover { text-decoration: underline; }
+.dailyArxiv .daTag svg { margin-inline-end: var(--space-1); vertical-align: -1px; }
 
 .dailyArxiv :is(sup, sub) { font-size: 0.75em; line-height: 0; }
 
@@ -322,6 +323,8 @@
 /* ---- Who the followed names are ---- */
 .dailyArxiv .daMatch strong { font-weight: 600; overflow-wrap: anywhere; }
 .dailyArxiv .daMatch small { display: block; margin-top: var(--space-1); overflow-wrap: anywhere; }
+.dailyArxiv .daMatch .daField { margin-top: var(--space-4); }
+.dailyArxiv .daMatch .daField p { margin-top: 0; }
 .dailyArxiv .daWhoRow .daTick { cursor: default; }
 .dailyArxiv .daWhoRow .daFace { --size: 32px; }
 .dailyArxiv .daWhoRow small a:hover { text-decoration: underline; }

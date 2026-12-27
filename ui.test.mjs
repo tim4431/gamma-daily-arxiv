@@ -1,7 +1,7 @@
 // node --test : how texts from arXiv are drawn, and what an export holds.
 import assert from "node:assert/strict";
 import test from "node:test";
-import DailyArxiv, { addWords, arxivNumber, collectData, comesOut, corresponding, covers, cslPapers, distinct, excerpt, explanation, follower, holdsFigure, keywords, libraryTitles, loadExport, lookUp, nextWeekday, orcidIn, plain, profileIn, profiles, quoted, readExport, same, signers, standing, typeset } from "./ui.js";
+import DailyArxiv, { addWords, arxivNumber, collectData, comesOut, corresponding, covers, cslPapers, distinct, excerpt, explanation, follower, holdsFigure, keywords, libraryTitles, loadExport, lookUp, nextWeekday, orcidIn, plain, profileIn, profiles, quoted, readExport, same, schedulesFor, signers, standing, typeset } from "./ui.js";
 
 const h = (type, props, ...children) => ({ type, props: { children: children.length > 1 ? children : children[0] } });
 // Marks superscripts, subscripts and letters in a formula, e.g. ^{2} and /x/.
@@ -79,6 +79,26 @@ test("recommendation explanations identify the signal and shared words or author
   const topic = { source: "topic", topic: "quantum error correction", terms: ["syndrome decoding"] };
   assert.equal(explanation(en, topic), "Related to “quantum error correction” · syndrome decoding");
   assert.equal(explanation(zh, topic), "与「quantum error correction」相关 · syndrome decoding");
+  assert.equal(explanation(en, { source: "ai" }), "Your AI model rates it close to what you follow and read");
+  assert.equal(explanation(zh, { source: "ai" }), "你的 AI 模型认为它与你的关注和阅读密切相关");
+  assert.equal(explanation(en, { source: "ai", topic: "ions" }), "Your AI model relates it to “ions”");
+  assert.equal(explanation(zh, { source: "ai", topic: "ions" }), "你的 AI 模型认为它与「ions」相关");
+});
+
+test("the matching follows the daily check a minute later, also at the end of an hour and a day", async () => {
+  assert.deepEqual(schedulesFor("08:05", true), { refresh: "5 8 * * *", match: "6 8 * * *" });
+  assert.deepEqual(schedulesFor("08:59", true), { refresh: "59 8 * * *", match: "0 9 * * *" });
+  assert.deepEqual(schedulesFor("23:59", true), { refresh: "59 23 * * *", match: "0 0 * * *" });
+  assert.deepEqual(schedulesFor("23:59", false), { refresh: "59 23 * * *" });
+  assert.deepEqual(schedulesFor("", true), {}, "no reminder, no matching");
+  // A file keeps the matching, along with the check it follows.
+  const configured = [];
+  const gamma = { getState: async () => ({ settings: {} }), storage: { get: async () => undefined }, configure: async (value) => configured.push(value), backend: { call: async () => [] } };
+  const preferences = { categories: ["quant-ph"], authors: [], topics: [], matchDaily: true, zone: "UTC" };
+  for (const schedules of [{ refresh: "59 23 * * *", match: "0 0 * * *" }, { match: "0 0 * * *" }]) {
+    await loadExport(gamma, readExport(JSON.stringify({ format: "daily-arxiv-export", formatVersion: 2, papers: [], preferences: { ...preferences, schedules } })), false, "en");
+  }
+  assert.deepEqual(configured.map(({ schedules }) => schedules), [{ refresh: "59 23 * * *", match: "0 0 * * *" }, {}]);
 });
 
 test("the export holds the choices of the reader and nothing arXiv has", async () => {
@@ -97,8 +117,9 @@ test("the export holds the choices of the reader and nothing arXiv has", async (
   });
   const ada = { scholar: "AbCdEfGhIjKl", orcid: "0000-0002-1825-0097", name: "Ada M. Li", about: "Lab", names: ["Adaline Li"] };
   values.people = { dataVersion: 1, people: { "Ada Li": { ...ada, state: "sure", latest: { id: "2612.00001", title: "Kept" } }, "Bo Yu": { scholar: "AbCdEfGhIjKl" },
-    "Cy Wu": { state: "check", options: [ada] }, "Di Xu": { state: "none" }, "Ed Ma": { state: "reader" } } };
-  // Only who somebody is, not what is still open.
+    "Cy Wu": { state: "check", options: [ada] }, "Di Xu": { state: "none" }, "Ed Ma": { state: "reader" },
+    "Fay Hu": { ...ada, state: "sure", by: "ai", options: [ada] }, "Gus Ng": { state: "papers", site: "https://guess.example.edu/gus" } } };
+  // Only who somebody is, not what is still open. What the AI model chose or found would come back as the reader's choice.
   assert.deepEqual(JSON.parse(JSON.stringify((await collectData(gamma)).people)), { "Ada Li": ada, "Bo Yu": { scholar: "AbCdEfGhIjKl" } });
   values.people.dataVersion = 2;
   await assert.rejects(collectData(gamma), /newer Daily arXiv/);
@@ -138,8 +159,12 @@ test("a file loads in parts, the first format too, and replaces the preferences 
   calls.length = 0;
   await loadExport(gamma, readExport(JSON.stringify({ ...data, profiles: { "Ada Li": "AbCdEfGhIjKl", "Bo Yu": "AbCdEfGhIjKl", "Cy Wu": "CCCCCCCCCCCJ" } })), false, "zh");
   assert.deepEqual(calls[0], ["link", { people: { "Ada Li": { ...kept, scholar: "AbCdEfGhIjKl" }, "Bo Yu": "AbCdEfGhIjKl" } }]);
-  const file = readExport(JSON.stringify({ ...current, people: { "Ada Li": { orcid: "0000-0002-1825-0097", names: ["Adaline Li", 5], about: "Lab" }, "Bo Yu": { orcid: "1" }, "Cy Wu": null, " ": { names: ["Cy"] } } }));
-  assert.deepEqual(file.people, { "Ada Li": person({ orcid: "0000-0002-1825-0097", names: ["Adaline Li"], about: "Lab" }) });
+  const file = readExport(JSON.stringify({ ...current, people: { "Ada Li": { orcid: "0000-0002-1825-0097", names: ["Adaline Li", 5], about: "Lab" }, "Bo Yu": { orcid: "1" }, "Cy Wu": null, " ": { names: ["Cy"] }, "Di Ma": { site: "https://ma.edu/", photo: "javascript:alert(1)" }, "Ed Fu": { scholar: "AbCdEfGhIjKl", photo: "" } } }));
+  assert.deepEqual(file.people, { "Ada Li": person({ orcid: "0000-0002-1825-0097", names: ["Adaline Li"], about: "Lab" }), "Di Ma": person({ site: "https://ma.edu/" }), "Ed Fu": person({ scholar: "AbCdEfGhIjKl", photo: "" }) });
+  // The name and photo from a Google Scholar profile come along, for somebody known with it too.
+  calls.length = 0;
+  await loadExport(gamma, readExport(JSON.stringify({ ...current, people: { "Bo Yu": { scholar: "BBBBBBBBBBBJ", name: "Bo Yu", about: "Lab", photo: "https://bo.edu/b.jpg" }, "Di Ma": { site: "https://ma.edu/" }, "Ed Fu": { scholar: "AbCdEfGhIjKl", photo: "" } } })), false, "zh");
+  assert.deepEqual(calls[0], ["link", { people: { "Bo Yu": { ...kept, scholar: "BBBBBBBBBBBJ", name: "Bo Yu", about: "Lab", photo: "https://bo.edu/b.jpg" }, "Di Ma": person({ site: "https://ma.edu/" }), "Ed Fu": person({ scholar: "AbCdEfGhIjKl", photo: "" }) } }]);
   // Titles that version 0.6 kept among the settings make room there.
   calls.length = 0;
   gamma.getState = async () => ({ settings: { libraryTitles: ["Mine"] } });
@@ -228,8 +253,12 @@ test("a profile is read from its link, and its photo never goes to a mere namesa
   assert.equal(profileIn("https://scholar.google.com/citations?hl=en&user=AbCd-fGh_jKl&view_op=list_works"), "AbCd-fGh_jKl");
   assert.equal(profileIn(" AbCd-fGh_jKl "), "AbCd-fGh_jKl");
   for (const value of ["", "https://scholar.google.com/citations?user=short", "https://scholar.google.com/citations?user=AbCdEfGhIjKlM", "Ada Lovelace"]) assert.equal(profileIn(value), "", value);
-  const { linked } = profiles({ "Ada M. Li": { scholar: "ada", names: ["Adaline Li"] }, "J. Ye": { scholar: "ye" }, "Cy Wu": { state: "check", options: [{ scholar: "wu" }] } });
-  assert.deepEqual(["Ada M. Li", "Ada Li", "Adaline Li", "J. Ye", "Jun Ye", "A. Li", "Bo Li", "Cy Wu", "constructor"].map(linked), ["ada", "ada", "ada", "ye", "", "", "", "", ""]);
+  const { linked, photo } = profiles({ "Ada M. Li": { scholar: "ada", names: ["Adaline Li"] }, "J. Ye": { site: "https://ye.edu/", photo: "https://ye.edu/ye.jpg" }, "Cy Wu": { state: "check", options: [{ scholar: "wu" }] }, "Di Ma": { scholar: "ma", photo: "" } });
+  const found = ["Ada M. Li", "Ada Li", "Adaline Li", "J. Ye", "Jun Ye", "A. Li", "Bo Li", "Cy Wu", "Di Ma", "constructor"], ada = "https://scholar.google.com/citations?user=ada";
+  assert.deepEqual(found.map(linked), [ada, ada, ada, "https://ye.edu/", "", "", "", "", "https://scholar.google.com/citations?user=ma", ""]);
+  // Google has a grey figure for those without a photo. An empty one keeps the initials.
+  const face = "https://scholar.googleusercontent.com/citations?view_op=medium_photo&user=ada";
+  assert.deepEqual(found.map(photo), [face, face, face, "https://ye.edu/ye.jpg", "", "", "", "", "", ""]);
   for (const value of ["0000-0002-1825-009X", " https://orcid.org/0000-0002-1825-009x ", "orcid.org/0000-0002-1825-009X/"]) assert.equal(orcidIn(value), "0000-0002-1825-009X", value);
   for (const value of ["", "0000-0002-1825", "https://example.org/0000-0002-1825-0097", "Ada Li"]) assert.equal(orcidIn(value), "", value);
 });
@@ -310,7 +339,14 @@ function screen(props) {
   const hook = (first) => { const hooks = at, i = turn++; if (!(i in hooks)) hooks[i] = first(); return [hooks, i]; };
   const same = (a, b) => !!a && !!b && a.every((one, i) => Object.is(one, b[i]));
   const useMemo = (make, deps) => { const [hooks, i] = hook(() => ({})); if (!same(hooks[i].deps, deps)) hooks[i] = { deps, value: make() }; return hooks[i].value; };
-  const useEffect = (run, deps) => { const [hooks, i] = hook(() => ({})); if (!same(hooks[i].deps, deps)) { hooks[i] = { deps }; effects.push(run); } };
+  // An effect undoes what it did before it runs again, as a cleared timer.
+  const useEffect = (run, deps) => {
+    const [hooks, i] = hook(() => ({}));
+    if (same(hooks[i].deps, deps)) return;
+    const { undo } = hooks[i];
+    hooks[i] = { deps };
+    effects.push(() => { if (typeof undo === "function") undo(); hooks[i].undo = run(); });
+  };
   const useReducer = (reduce, first) => { const [hooks, i] = hook(() => first); return [hooks[i], (act) => { const next = reduce(hooks[i], act); stale ||= !Object.is(next, hooks[i]); hooks[i] = next; }]; };
   const React = { Fragment: "fragment", createElement: (type, props, ...children) => ({ type, props: { ...props, children } }), useMemo, useEffect, useLayoutEffect: useEffect, useReducer,
     useState: (first) => useReducer((old, next) => typeof next === "function" ? next(old) : next, typeof first === "function" ? first() : first),
@@ -347,6 +383,23 @@ function screen(props) {
     assert.ok(button, "no button " + label);
     button.props.onClick({ currentTarget: anything(), target: anything() });
     await open();
+  }, type: async (label, value) => {
+    const field = all(page).find((node) => node.type === "input" && node.props["aria-label"]?.includes(label));
+    assert.ok(field, "no field " + label);
+    field.props.onChange({ target: { value } });
+    await open();
+  }, nodes: () => all(page),
+  // A switch of the preferences, undefined while it isn't there.
+  checked: (label) => all(all(page).filter((node) => node.props.className === "daSwitch" && words(node).includes(label))).find((node) => node.type === "input")?.props.checked,
+  toggle: async (label, checked = true) => {
+    const box = all(page).find((node) => node.props.className === "daSwitch" && words(node).includes(label));
+    assert.ok(box, "no switch " + label);
+    await all([box]).find((node) => node.type === "input").props.onChange({ target: { checked } });
+    await open();
+  }, submit: async () => {
+    await all(page).find((node) => node.type === "form").props.onSubmit({ preventDefault() {} });
+    for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve));
+    await open();
   } };
 }
 
@@ -379,21 +432,278 @@ test("matching goes on without a name that fails, and stops when nobody answers"
   const list = { papers: [], picks: 0, left: 0, scanned: 3, categories: ["quant-ph"], checked: "2026-01-02T08:00:00+08:00" };
   const page = screen({ locale: "en-US", state: { settings: { categories: ["quant-ph"], authors: names, topics: [], exclude: [] }, schedules: {}, zone: "UTC", permissions: {}, storageVersion: 1 },
     gamma: { chat: {}, workspace: {}, storage: { list: async () => [{ key: "2026-01-02", updated: "2026-01-02T09:00:00Z" }], get: async () => list },
-      backend: { call: async (_, args) => {
+      backend: { call: async (name, args) => {
         asked.push(args.names.length);
         if (down || args.names.includes("Ada Lib")) throw new Error("Too large.");
-        return Object.fromEntries(args.names.map((name) => [name, { state: "sure", orcid: "1" }]));
+        return name === "scholars" ? { people: {}, left: [], wait: 0 } : Object.fromEntries(args.names.map((one) => [one, { state: "sure", orcid: "1" }]));
       } } } });
   const press = async (label) => { await page.press(label); for (let i = 0; i < 40; i++) await new Promise((resolve) => setImmediate(resolve)); await page.open(); };
   await page.open();
   await page.press("Followed");
   await page.press("Match people…");
   await press("Match 12 names");
-  assert.deepEqual(asked, [5, 1, 1, 1, 1, 1, 5, 2]);
+  assert.deepEqual(asked, [5, 1, 1, 1, 1, 1, 5, 2, 11], "Google Scholar follows for the others");
   assert.match(page.text(), /11 of 12 matched to a person.*Couldn’t look up Ada Lib\. Too large\./s);
   down = true;
   asked.length = 0;
   await press("Match 1 name");
   assert.deepEqual(asked, [1]);
   assert.match(page.text(), /11 of 12/);
+});
+
+test("after the matching, Google Scholar follows with its breaks, and then the photos", async () => {
+  const calls = [], people = {}, later = [];
+  let allowed = 0, refusal = "";
+  const list = { papers: [], picks: 0, left: 0, scanned: 3, categories: ["quant-ph"], checked: "2026-01-02T08:00:00+08:00" };
+  const answers = {
+    identify: ({ names }) => Object.fromEntries(names.map((name) => [name, { "Ada Li": { state: "sure", orcid: "1", scholar: "AAAAAAAAAAAJ" }, "Cy Wu": { state: "none" } }[name] || { state: "sure", orcid: "2" }])),
+    // Bo is found at once, Di after a break, Ed never.
+    scholars: ({ names }) => names.length === 3 ? { people: { "Bo Xu": { state: "sure", orcid: "2", scholar: "BBBBBBBBBBBJ", photo: "" } }, left: ["Di Ma", "Ed Fu"], wait: 0 }
+      : !later.length ? { people: {}, left: names, wait: 1200 } : { people: { "Di Ma": { state: "sure", by: "scholar", scholar: "CCCCCCCCCCCJ" }, "Ed Fu": { state: "sure", orcid: "2", sought: { scholar: "2026-01-02" } } }, left: [], wait: 0 },
+    photos: ({ names, link }) => ({ people: Object.fromEntries(names.map((name) => [name, { ...people[name], photo: link ?? (name === "Bo Xu" ? "https://bo.edu/bo.jpg" : ""), sought: { ...people[name].sought, photo: "2026-01-02" } }])), problem: refusal }),
+  };
+  const page = screen({ locale: "en-US", state: { settings: { categories: ["quant-ph"], authors: ["Ada Li", "Bo Xu", "Cy Wu", "Di Ma", "Ed Fu"], topics: [], exclude: [] }, schedules: {}, zone: "UTC", permissions: {}, storageVersion: 1 },
+    gamma: { chat: {}, workspace: {}, permissions: { request: async () => { ++allowed; return true; } }, storage: { list: async () => [{ key: "2026-01-02", updated: "2026-01-02T09:00:00Z" }], get: async () => list },
+      backend: { call: async (name, args) => {
+        calls.push([name, args.names.join(), ...(args.again ? ["again"] : []), ...(args.link !== undefined ? [args.link] : [])]);
+        const answer = answers[name](JSON.parse(JSON.stringify(args)));
+        Object.assign(people, answer.people || answer);
+        return answer;
+      } } } });
+  const settle = async () => { for (let i = 0; i < 60; i++) await new Promise((resolve) => setImmediate(resolve)); await page.open(); };
+  const press = async (label) => { await page.press(label); await settle(); };
+  const { setTimeout: wait, clearTimeout: stop } = globalThis;
+  globalThis.setTimeout = (run, time, ...more) => time > 1000000 ? later.push(run) : wait(run, time, ...more);
+  try {
+    await page.open();
+    await page.press("Followed");
+    await page.press("Match people…");
+    await press("Match 5 names");
+    assert.deepEqual(calls, [["identify", "Ada Li,Bo Xu,Cy Wu,Di Ma,Ed Fu"], ["scholars", "Bo Xu,Di Ma,Ed Fu"], ["scholars", "Di Ma,Ed Fu"]]);
+    assert.match(page.text(), /4 of 5 matched to a person, 2 on Google Scholar, 1 with a photo\..*The search for 2 more goes on at \d\d:\d\d/s);
+    calls.length = 0;
+    // During the break the next search is on offer, and the break ends by itself.
+    await press("Find 3 photos");
+    assert.deepEqual([calls, allowed], [[["photos", "Bo Xu,Di Ma,Ed Fu"]], 1]);
+    assert.match(page.text(), /2 with a photo/);
+    calls.length = 0;
+    later.at(-1)();
+    await settle();
+    assert.deepEqual(calls, [["scholars", "Di Ma,Ed Fu"]]);
+    assert.match(page.text(), /4 of 5 matched to a person, 3 on Google Scholar, 3 with a photo\..*Same papers on Google Scholar.*No Google Scholar profile found/s);
+    assert.doesNotMatch(page.text(), /goes on at/);
+    calls.length = 0;
+    refusal = "Today’s limit is reached.";
+    await press("Find photo: Ed Fu");
+    assert.deepEqual(calls, [["photos", "Ed Fu"]]);
+    assert.match(page.text(), /Today’s limit is reached\./);
+    // The same photo again is nothing new. A link the reader pastes is used, and an empty one removes the photo.
+    refusal = "";
+    calls.length = 0;
+    await press("Change: Bo Xu");
+    await press("Look for a photo on the web: Bo Xu");
+    assert.match(page.text(), /No photo found\./);
+    await page.type("Link to a profile, website or photo", "https://bo.edu/");
+    await press("Use");
+    await press("Change: Bo Xu");
+    await press("Remove photo: Bo Xu");
+    assert.deepEqual(calls, [["photos", "Bo Xu"], ["photos", "Bo Xu", "https://bo.edu/"], ["photos", "Bo Xu", ""]]);
+  } finally { Object.assign(globalThis, { setTimeout: wait, clearTimeout: stop }); }
+});
+
+const day = (papers, more) => ({ papers, picks: papers.length, left: 0, scanned: 3, categories: ["quant-ph"], checked: "2026-01-02T08:00:00+08:00", ...more });
+const reader = (more) => ({ settings: { categories: ["quant-ph"], authors: ["Ada Li"], topics: [], exclude: [], personalized: true, ...more }, schedules: {}, zone: "UTC", permissions: {}, storageVersion: 1 });
+const kept = (stored, more) => ({ chat: {}, workspace: {}, storage: { list: async () => Object.keys(stored).map((key) => ({ key, updated: "2026-01-02T09:00:00Z" })), get: async (key) => stored[key] }, ...more });
+
+test("a switch for the AI model asks for it on its click and stays off when refused, and the matching is scheduled after the check", async () => {
+  const configured = [], calls = [];
+  let allow = true, asked = 0;
+  const page = screen({ locale: "en-US", state: { ...reader(), schedules: { refresh: "59 23 * * *" }, revision: 3 },
+    gamma: kept({ "2026-01-02": day([]) }, { permissions: { request: async () => { ++asked; return allow; } }, configure: async (...args) => configured.push(args),
+      backend: { call: async (name) => { calls.push(name); return {}; } } }) });
+  await page.open();
+  await page.press("Preferences");
+  const [ranking, matching, daily] = ["Rank with your AI model", "Your AI model settles uncertain matches", "Match new authors after each daily check"];
+  assert.deepEqual([ranking, matching, daily].map(page.checked), [false, false, false]);
+  // Each one only where it can work.
+  await page.toggle("Personalized recommendations", false);
+  assert.equal(page.checked(ranking), undefined);
+  await page.toggle("Personalized recommendations");
+  await page.toggle("Daily Inbox reminder", false);
+  assert.equal(page.checked(daily), undefined);
+  await page.toggle("Daily Inbox reminder");
+  await page.toggle(ranking);
+  assert.deepEqual([page.checked(ranking), asked], [true, 1]);
+  allow = false;
+  await page.toggle(matching);
+  assert.deepEqual([page.checked(matching), asked], [false, 2], "refused, it stays off");
+  await page.toggle(daily);
+  assert.deepEqual([page.checked(daily), asked], [true, 2], "the matching itself needs no AI");
+  await page.submit();
+  const [[{ settings, zone, schedules }, expected]] = configured;
+  assert.deepEqual([settings.aiRanking, settings.aiMatching, settings.matchDaily, zone, schedules, expected], [true, false, true, "UTC", { refresh: "59 23 * * *", match: "0 0 * * *" }, { revision: 3 }]);
+  assert.deepEqual(calls, ["refresh"]);
+});
+
+test("what the AI model rated and sorted shows on the cards while the keyword is followed and the model ranks, and so does why it couldn't", async () => {
+  const paper = (id, more) => ({ id, title: "Paper " + id, abstract: "On light.", authors: ["Bo Xu"], authorCount: 1, categories: ["quant-ph"], followed: [], matches: [], ...more });
+  const list = day([paper("2601.00001", { matches: ["cold atoms"], sorted: ["Cold atoms"] }), paper("2601.00002", { recommendation: { source: "ai" } }),
+    paper("2601.00003", { matches: ["ions"], sorted: ["ions"], recommendation: { source: "ai", topic: "ions" } })], { rankProblem: "Update Gamma to rank papers with your AI model." });
+  for (const [aiRanking, personalized] of [[true, true], [false, true], [true, false]]) {
+    const page = screen({ locale: "en-US", state: reader({ topics: ["cold atoms"], aiRanking, personalized }), gamma: kept({ "2026-01-02": list }, { backend: {} }) });
+    await page.open();
+    const ranks = aiRanking && personalized;
+    assert.equal(/Update Gamma to rank papers/.test(page.text()), ranks);
+    const tags = page.nodes().filter((node) => node.props.className === "daTag");
+    // Without the model's ranking, its keywords go: the tag, the count below the date and the Followed tab.
+    assert.deepEqual(tags.map((node) => [node.children.filter((child) => typeof child === "string").join(""), node.props.title.startsWith("Sorted here by your AI model")]), ranks ? [["#cold atoms", true]] : []);
+    assert.equal(/1 from what you follow/.test(page.text()), ranks);
+    if (ranks) assert.match(page.text(), /Your AI model rates it close to what you follow and read.*Your AI model relates it to “ions”/s);
+    await page.press("Followed");
+    assert.equal(/Paper 2601.00001/.test(page.text()), ranks);
+    assert.doesNotMatch(page.text(), /Paper 2601.0000[23]/);
+  }
+});
+
+test("a person the AI model chose counts as matched, and the reader can keep them or choose another", async () => {
+  const person = (name, about, orcid) => ({ name, about, orcid, names: [] });
+  const ada = person("Ada Li", "Cold Lab", "0000-0002-1825-0097"), namesake = person("Ada Li", "Hot Lab", "0000-0001-5109-3700"), cy = person("Cy Wu", "Ion Lab", "0000-0003-1415-9269");
+  const stored = { "2026-01-02": day([]), people: { dataVersion: 1, people: {
+    "Ada Li": { ...ada, state: "sure", by: "ai", options: [{ ...ada, claims: [3, 5] }, { ...namesake, claims: [0, 5] }] },
+    "Bo Xu": { state: "check", options: [person("Bo Xu", "Warm Lab", "0000-0002-9079-593X")] }, "Cy Wu": { ...cy, state: "sure", by: "ai", options: [cy] } } } };
+  const calls = [];
+  const page = screen({ locale: "en-US", state: reader({ authors: ["Ada Li", "Bo Xu", "Cy Wu"] }), gamma: kept(stored, { backend: { call: async (name, args) => {
+    calls.push([name, JSON.parse(JSON.stringify(args))]);
+    return Object.fromEntries(Object.entries(args.people).map(([one, { name: full, about, orcid }]) => [one, { name: full, about, orcid, state: "reader" }]));
+  } } }) });
+  await page.open();
+  await page.press("Followed");
+  assert.match(page.text(), /1 name needs a look/);
+  await page.press("Check…");
+  assert.match(page.text(), /2 of 3 matched to a person/);
+  assert.match(page.text(), /To check 1/);
+  assert.match(page.text(), /Ada Li.*Has 3 of the 5 latest papers with this name.*Chosen by your AI model.*Or is it one of these\?.*Hot Lab/s);
+  assert.doesNotMatch(page.text(), /Cy Wu.*Or is it one of these/s, "nobody else to choose");
+  await page.press("It’s them: Ada Li, Hot Lab");
+  await page.press("Keep: Cy Wu");
+  assert.deepEqual(calls.map(([name, { people }]) => [name, Object.keys(people)[0], Object.values(people)[0].orcid]), [["link", "Ada Li", namesake.orcid], ["link", "Cy Wu", cy.orcid]]);
+  assert.doesNotMatch(page.text(), /Chosen by your AI model/);
+});
+
+const settle = async (page) => { for (let i = 0; i < 60; i++) await new Promise((resolve) => setImmediate(resolve)); await page.open(); };
+
+test("while the authors are matched in the background, the page says so rather than that it checks arXiv, and leaves their names to it", async () => {
+  const paper = { id: "2601.00001", title: "Paper", abstract: "On light.", authors: ["Cy Wu"], authorCount: 1, categories: ["quant-ph"], followed: [], matches: [] };
+  for (const [started, said] of [[new Date().toISOString(), /Matching followed authors in the background…/], [new Date(Date.now() - 7200000).toISOString(), /Checking arXiv…/]]) {
+    const calls = [];
+    const page = screen({ locale: "en-US", state: { ...reader({ authors: ["Ada Li", "Bo Xu"] }), running: true },
+      gamma: kept({ "2026-01-02": day([paper]), matching: { started, names: ["Bo Xu"] } }, { backend: { call: async (name, args) => { calls.push([name, ...args.names || args.authors || []]); return {}; } } }) });
+    await page.open();
+    assert.match(page.text(), said);
+    // New preferences stop the job. A check starts again, the matching by itself.
+    await page.press("Follow Cy Wu");
+    await settle(page);
+    assert.deepEqual(calls.map(([name]) => name), said.source.startsWith("Checking") ? ["follow", "refresh"] : ["follow"]);
+    if (said.source.startsWith("Checking")) continue;
+    await page.press("Followed");
+    assert.match(page.text(), /Gamma is matching the authors you follow in the background\./);
+    await page.press("Show");
+    assert.match(page.text(), /Who do you follow\?.*Gamma is matching.*Bo Xu.*Looking…/s);
+    // The job looks up Bo Xu. The reader can match only the other name meanwhile.
+    calls.length = 0;
+    await page.press("Match 1 name");
+    await settle(page);
+    assert.deepEqual(calls, [["identify", "Ada Li"]]);
+  }
+});
+
+test("while the AI model rates a new list, the page says so rather than that it writes summaries", async () => {
+  const paper = { id: "2601.00001", title: "Paper", abstract: "On light.", authors: ["Cy Wu"], authorCount: 1, categories: ["quant-ph"], followed: [], matches: [] };
+  for (const [ranking, said] of [[true, /Your AI model is ranking the papers…/], [false, /Writing summaries…/]]) {
+    const page = screen({ locale: "en-US", state: { ...reader({ summaries: true, aiRanking: true }), running: true },
+      gamma: { ...kept({ "2026-01-02": day([paper], { ranking }) }, { backend: {} }), storage: { list: async () => [{ key: "2026-01-02", updated: new Date().toISOString() }], get: async () => day([paper], { ranking }) } } });
+    await page.open();
+    assert.match(page.text(), said);
+  }
+});
+
+test("photos found one by one say when the time ran out or the model wasn't used, and so does a search for several", async () => {
+  const calls = [], answers = [];
+  const person = { state: "sure", orcid: "0000-0002-1825-0097", sought: { scholar: "2026-01-02" } };
+  const page = screen({ locale: "en-US", state: { ...reader({ authors: ["Bo Xu", "Cy Wu"] }), permissions: { ai: true } },
+    gamma: kept({ "2026-01-02": day([]), people: { dataVersion: 1, people: { "Bo Xu": person, "Cy Wu": person } } }, { backend: { call: async (name, args) => {
+      calls.push([name, args.names.join()]);
+      return { people: {}, problem: "", missed: [], withoutModel: false, ...answers.shift() };
+    } } }) });
+  await page.open();
+  await page.press("Preferences");
+  await page.press("See who they are…");
+  answers.push({ missed: ["Bo Xu"] });
+  await page.press("Find photo: Bo Xu");
+  await settle(page);
+  assert.match(page.text(), /The search ran out of time\. Try again\./);
+  assert.doesNotMatch(page.text(), /No photo found/);
+  answers.push({ withoutModel: true });
+  await page.press("Find photo: Bo Xu");
+  await settle(page);
+  assert.match(page.text(), /No photo found\. Without your AI model, only a picture counts that is named like the person\./);
+  // Whom the server had no time for comes once more, at the end.
+  calls.length = 0;
+  answers.push({ missed: ["Cy Wu"] }, { missed: ["Cy Wu"], withoutModel: true });
+  await page.press("Find 2 photos");
+  await settle(page);
+  assert.deepEqual(calls, [["photos", "Bo Xu,Cy Wu"], ["photos", "Cy Wu"]]);
+  // The row of Bo Xu says it still, and now the search for both.
+  assert.equal(page.text().match(/Without your AI model, only a picture counts that is named like the person\./g).length, 2);
+});
+
+test("a Google Scholar search for one person can be stopped, and after Google's break the search goes on only for those still followed", async () => {
+  const calls = [], timers = new Map(), names = ["Bo Xu", "Di Ma", "Ed Fu"];
+  let ids = 0, gate = null, open;
+  const person = { state: "sure", orcid: "0000-0002-1825-0097" };
+  const props = { locale: "en-US", state: reader({ authors: names }),
+    gamma: kept({ "2026-01-02": day([]), people: { dataVersion: 1, people: Object.fromEntries(names.map((name) => [name, person])) } }, { backend: { call: async (name, args) => {
+      calls.push([name, args.names.join()]);
+      if (gate) await gate;
+      return { people: {}, left: args.names, wait: 1800 };
+    } } }) };
+  const page = screen(props);
+  const { setTimeout: wait, clearTimeout: stop } = globalThis;
+  globalThis.setTimeout = (run, time, ...more) => { if (time < 1000000) return wait(run, time, ...more); const id = "t" + ++ids; timers.set(id, run); return id; };
+  globalThis.clearTimeout = (id) => typeof id === "string" ? timers.delete(id) : stop(id);
+  const ring = async () => { const runs = [...timers.values()]; timers.clear(); runs.forEach((run) => run()); await settle(page); };
+  const buttons = () => page.nodes().filter((node) => node.type === "button").map((node) => node.children.filter((child) => typeof child === "string").join(""));
+  try {
+    await page.open();
+    await page.press("Preferences");
+    await page.press("See who they are…");
+    await page.press("Find 3 on Google Scholar");
+    await settle(page);
+    assert.match(page.text(), /The search for 3 more goes on at \d\d:\d\d/);
+    // Ed Fu is unfollowed elsewhere meanwhile.
+    props.state = { ...props.state, settings: { ...props.state.settings, authors: ["Bo Xu", "Di Ma"] }, revision: 2 };
+    await settle(page);
+    assert.match(page.text(), /The search for 2 more goes on at/);
+    calls.length = 0;
+    await ring();
+    assert.deepEqual(calls, [["scholars", "Bo Xu,Di Ma"]]);
+    // One person's search is the one on show. Who waits for the break waits along.
+    calls.length = 0;
+    await page.press("Find Google Scholar: Bo Xu");
+    await settle(page);
+    assert.deepEqual(calls, [["scholars", "Bo Xu"]]);
+    assert.match(page.text(), /The search for 2 more goes on at.*Google Scholar allows only a few pages at a time\. The search goes on at \d\d:\d\d[^,]*, while this tab is open\./s);
+    gate = new Promise((resolve) => { open = resolve; });
+    await page.press("Find Google Scholar: Di Ma");
+    await settle(page);
+    assert.ok(buttons().includes("Stop") && !buttons().some((label) => /on Google Scholar/.test(label)), buttons().join(" | "));
+    assert.match(page.text(), /Looking for Google Scholar profiles/);
+    await page.press("Stop");
+    open();
+    await settle(page);
+    assert.doesNotMatch(page.text(), /The search for \d+ more goes on at|Looking for Google Scholar profiles/);
+    calls.length = 0;
+    await ring();
+    assert.deepEqual(calls, [], "Stop ends the wait for the break too");
+  } finally { Object.assign(globalThis, { setTimeout: wait, clearTimeout: stop }); }
 });

@@ -2,11 +2,11 @@
   "id": "daily-arxiv",
   "name": "Daily arXiv",
   "description": "Follow authors and topics on arXiv, in a daily feed that recommends papers and shows their figures. Like, save and search papers, and ask the AI chat to do it for you.",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "apiVersion": "^2.1.0",
   "icon": "book",
   "permissions": {
-    "ai": "Write short summaries of papers and choose their most telling figure, once you turn that on in its preferences."
+    "ai": "Summarize, rate and sort papers, choose their most telling figure, settle uncertain matches of the authors you follow and find their photos, each once you turn it on or ask for it."
   },
   "views": [{ "id": "feed", "location": "tab" }],
   "actions": [
@@ -74,6 +74,9 @@
     { "id": "save", "title": "Save several papers" },
     { "id": "titles", "title": "Keep library titles" },
     { "id": "link", "title": "Keep who an author is" },
-    { "id": "identify", "title": "Find out who authors are" }
+    { "id": "identify", "title": "Find out who authors are" },
+    { "id": "scholars", "title": "Find Google Scholar profiles" },
+    { "id": "photos", "title": "Find photos of people" },
+    { "id": "match", "title": "Match followed authors", "background": true, "schedule": true }
   ]
 }

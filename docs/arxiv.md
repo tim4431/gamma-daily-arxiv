@@ -62,9 +62,11 @@ arXiv has names and no persons. `people.py` goes from the papers to a person:
    half of the published ones, a quarter of all, and twice as many as anybody else. Many records are empty or
    list only what a journal deposited.
 3. **Wikidata** holds the Google Scholar id of many researchers (`P1960`) beside their ORCID number
-   (`P496`), other spellings and a short description, under a free license. It refuses (429) after about
-   ten quick requests, so there are two seconds between two and one request covers a batch.
-   It answers 403 to a program that doesn't say its name. Gamma does so since extension API 2.2.
+   (`P496`), other spellings, a short description, a picture and a website, under a free license.
+   `_wikidata` asks its query service (`query.wikidata.org`), where one request covers a batch. The
+   other interface (`www.wikidata.org/w/api.php`) takes about ten requests a minute from a program that names
+   no contact, and a batch needed two to four. One refusal there cost ten people their profile, so there is a second
+   try after 15 seconds. Both answer 403 to a program that doesn't say its name. Gamma does so since extension API 2.2.
    Without an answer from Wikidata, ORCID alone decides, and the entry is marked `partial`.
 
 What is not proven is a suggestion for the reader. The institutions in ORCID's search mix employers
@@ -78,9 +80,83 @@ is mostly a namesake.
 An answer for a member of a huge collaboration can be too large for Gamma (12 MiB), as each paper lists
 thousands of authors. `_works` then asks for fewer names and papers at a time.
 
-**Google Scholar** has no interface for programs, and its `robots.txt` keeps them off its search and the profile
-photos. So the server never asks Scholar. The reader's browser shows the photo from
-Google's address like any picture on a page.
+## Google Scholar profiles
+
+Scholar has no interface for programs. Its `robots.txt` keeps them off its search (`/scholar` and
+`/citations?` with anything else) but has `Allow: /citations?user=`, so `scholar.py` reads single profiles, with
+`user` first in the address. Such a page has the name, the affiliation, a homepage, the newest 100 papers
+and up to 20 colleagues with their profiles, and says who has a photo.
+
+From the profiles Wikidata knows, a walk leads to the others (`Walk`):
+
+- A **trail** is what the papers of a missing person say: the coauthors with the number of shared papers, and the
+  titles. Papers with more than 30 authors don't count.
+- The next page is the one of the person with most papers shared with those who are missing. A profile
+  with a missing name comes first.
+- A profile is proven when somebody with at least two shared papers lists it under the person's name, up to
+  initials (`_alike`), or when its own page has the papers: three of the latest and 15 %, or half of them. With
+  fewer, it is a suggestion for the reader. A list with another given name, such as Yu Chen for Yu-Ao Chen,
+  only makes the page worth reading. A name that starts with an initial goes by its first full given name, so
+  J. Ignacio Cirac is Ignacio Cirac. The other names someone signs with count everywhere in the walk.
+
+With 60 physicists from the reader's fields (December 2026), Wikidata knew 26 profiles and the walk found 52, after 98 pages.
+When Wikidata's are known, 34 are there after 5 pages, 40 after 25 and 48 after 50. The two proofs never disagreed.
+That test took six minutes, and then Google refused every page of that network with 429 for hours. Hence at most
+40 pages an hour with five seconds between two, and an hour's break when two in a row fail (`PAGES`, `PACE`, `rest`).
+The count and the break are kept in each account's `scholar` value (`pace`, `recall`). After a restart, an account
+knows only its own pages until the others search again.
+
+About 27 % of the profiles have no photo. Google then answers with a grey figure that a browser can't tell from
+a photo. An empty `photo` in the entry says so.
+
+## Photos from websites
+
+`portraits.py` reads the homepage from ORCID (`/person`), Google Scholar and Wikidata, or up to three pages the AI model names. The
+model gets a list of the pictures with their address, description and the text around them, and answers with a
+number, so it can't make one up. Otherwise it chooses links to open next, up to three times. So there are up to four rounds (`range(TURNS + 1)`), and
+each can cost one AI request for the choice, besides the one that suggests websites. A page counts only
+if it has the surname, and a picture only if it is a JPEG, PNG or WebP of more than 1.5 KB. Lazy pictures
+(`data-src`, `srcset`, `<picture>`) count too. A photo on `scholar.googleusercontent.com` is kept unread, as
+the browser loads it, and no other page there is read.
+
+Without the model (no permission, or none set up), a picture counts only if its description or file name
+has the surname and no other given name or initial right before it, and names no group or lab (`_alone`).
+Dr Li and `a-li.jpg` count for Ada Li, Bo Li and `li-lab.jpg` don't.
+
+Of 12 physicists without a photo on Google Scholar, 11 got the right portrait this way. Some sites write addresses that
+expire after a day, so a small picture from such an address is kept itself. Wikidata's picture (`P18`) isn't always
+a portrait: one was an atomic clock. So the model has to choose it as well.
+
+## Questions for the AI model
+
+Ranking, matching and the choice of a figure or a photo ask the reader's AI model through
+`ctx.ai.decide` (extension API 2.4.0), which Gamma sends to the account's Decisions model, or to the
+model the reader chose for the extension. Before 2.4.0, the figure and photo choices go to the chat
+model as JSON (`ctx.ai.json`), and ranking and AI matching are off.
+
+- **Typed answers.** Each question is a `choice` among listed values or a `score` on listed levels,
+  and Gamma checks the answer. So the model answers with the number of a figure, a picture, a link or
+  a person it was shown, and can't make one up. `False` stands for none of them. A refusal is an
+  answer too: a refused rating counts as unrelated and isn't asked again, a refused match leaves the
+  choice to the reader.
+- **One request, many questions.** Up to 400 questions in one call count as one request, which
+  before API 2.5.0 is one of the 200 an extension has a day. A rating asks a score from unrelated to
+  central and which keyword is the subject, one question for each 254 keywords, as a choice takes
+  255 values with `False`. The first keyword chosen counts. So a day of 1,000 papers takes 10
+  requests instead of 1,000, and a check rates them all.
+- **Limits.** The input and the questions as compact JSON take at most 200,000 characters, a choice
+  2 to 255 values, a score 2 to 10 levels, and no description may be blank. `writing._size` measures
+  a request as Gamma does, and every request is cut to fit before it is sent.
+
+| Request | One request holds | Cut to fit |
+|---|---|---|
+| Ratings (`rating_requests`) | Up to 100 papers (`RATE_BATCH`), each with title, four authors and 500 characters of abstract | Fewer papers above 150,000 characters (`RATE_ROOM`) or 400 questions. Every keyword is offered, one longer than 1,024 characters cut for the question and mapped back. Only a profile that leaves no room for one paper within 190,000 characters (`ASKING`) is cut: its lists and the keywords offered, until one fits |
+| Matches (`matches`) | Every name of one lookup that is still to check: 5 from the page, 10 (`people.BATCH`) in the background | The papers per name go from all 20 to 10, 4 and none, until it fits 190,000 characters (`ASKING`) and 400 questions. Names whose options alone don't fit go in more requests |
+| Photos (`_portraits`) | A picture and a link question for each of up to 3 people (`portraits.BATCH`) | The lists of pictures and links go from all to 20, 8 and 2 |
+| Figures (`_figures`) | One question for each of up to 5 papers, with captions cut to 400 characters | A paper with one figure isn't asked |
+
+The websites to look at for a photo are addresses the model has to name, which no choice can offer,
+so `websites` still asks for JSON.
 
 ## Figures
 

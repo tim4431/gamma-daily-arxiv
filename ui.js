@@ -13,6 +13,7 @@ const DAY = /^\d{4}-\d{2}-\d{2}$/;
 const SHELF = "library/";
 const PEOPLE = "people";
 const TITLES = "titles";
+const MATCHING = "matching";   // there while the background job looks people up
 const LAYOUT = "daily-arxiv.layout";
 
 // Days are plain YYYY-MM-DD texts, compared and stored as such.
@@ -60,7 +61,8 @@ function toolkit({ React, icons, locale }) {
     strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true }, ...paths[name].map((d) => h("path", { d, key: d })));
   const date = (value, options = { month: "long", day: "numeric", year: "numeric" }) =>
     new Date(DAY.test(value) ? value + "T12:00:00" : value).toLocaleDateString(locale, options);
-  return { React, h, icons, locale, text, glyph, date };
+  const clock = (value) => new Date(value).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" });
+  return { React, h, icons, locale, text, glyph, date, clock };
 }
 
 // --------------------------------------------------------------------- TeX
@@ -204,7 +206,7 @@ function pageFigures(doc, id) {
     const caption = figure.querySelector(":scope > figcaption")?.cloneNode(true);
     const label = squash(caption?.querySelector(".ltx_tag")?.textContent || "").replace(/[:.]$/, "");
     caption?.querySelectorAll(".ltx_tag").forEach((tag) => tag.remove());
-    return [{ url: files.reduce((a, b) => b.area > a.area ? b : a).url, label: label.slice(0, 80), caption: caption ? reading(caption).slice(0, 900) : "" }];
+    return [{ url: files.reduce((a, b) => b.area > a.area ? b : a).url, label, caption: caption ? reading(caption) : "" }];
   });
 }
 
@@ -232,6 +234,7 @@ function corresponding(authors, creators, footnotes) {
 }
 
 // The introduction and the end say more about a result than its abstract.
+// The server gives the model 20,000 characters, so a long paper sends both ends.
 function pageText(doc) {
   const text = [...doc.querySelectorAll(".ltx_p")].filter((node) => !node.closest("figure, .ltx_abstract, .ltx_authors, .ltx_note, .ltx_appendix, .ltx_bibliography"))
     .map(reading).join("\n");
@@ -295,8 +298,9 @@ async function collectData(gamma) {
   const keys = (await gamma.storage.list()).map(({ key }) => key).filter((key) => key.startsWith(SHELF));
   const shelves = (await Promise.all(keys.map((key) => gamma.storage.get(key)))).filter(Boolean);
   const linked = await gamma.storage.get(PEOPLE);
-  const people = Object.entries(linked?.people || {}).filter(([, person]) => known(person))
-    .map(([name, { scholar, orcid, name: full, about, names }]) => [name, { scholar, orcid, name: full, about, names }]);
+  // What the AI model chose or found isn't confirmed. A file would make it the reader's choice, so the matching finds it again.
+  const people = Object.entries(linked?.people || {}).filter(([, person]) => known(person) && person.by !== "ai" && person.state !== "papers")
+    .map(([name, { scholar, orcid, name: full, about, names, photo, site }]) => [name, { scholar, orcid, name: full, about, names, photo, site }]);
   if ([...shelves, ...(linked ? [linked] : [])].some((shelf) => shelf.dataVersion !== 1)) throw new Error("A newer Daily arXiv wrote this data. Update the extension to export it.");
   return {
     format: "daily-arxiv-export",
@@ -347,8 +351,9 @@ function readExport(content) {
   // put a whole address there by hand. Leave out what names nobody.
   const people = Object.entries(data.people || data.profiles || {}).map(([name, value]) => {
     const text = (part) => typeof part === "string" ? part : "";
-    const { scholar, orcid, name: full, about, names } = typeof value === "string" ? { scholar: value } : value || {};
-    return [name, { scholar: profileIn(text(scholar)), orcid: orcidIn(text(orcid)), name: text(full), about: text(about), names: Array.isArray(names) ? names.filter((other) => text(other).trim()) : [] }];
+    const { scholar, orcid, name: full, about, names, photo, site } = typeof value === "string" ? { scholar: value } : value || {};
+    return [name, { scholar: profileIn(text(scholar)), orcid: orcidIn(text(orcid)), name: text(full), about: text(about), names: Array.isArray(names) ? names.filter((other) => text(other).trim()) : [],
+      ...((photo === "" || WEB.test(photo) || PHOTO.test(photo)) && { photo }), ...(WEB.test(site) && { site }) }];
   });
   return { ...data, people: Object.fromEntries(people.filter(([name, person]) => known(person) && name.trim())) };
 }
@@ -368,13 +373,15 @@ async function loadExport(gamma, data, everything, language) {
   const settings = { ...preferences, language };
   await moveTitles(gamma, (await gamma.getState()).settings);
   // A file from before version 0.7 knows only a Google Scholar profile. That
-  // joins what is known here, unless it is somebody else's.
+  // joins what is known here, unless it is somebody else's. A newer one can
+  // add the name and photo from that profile.
   const here = (await gamma.storage.get(PEOPLE))?.people || {};
   const people = Object.entries(data.people).flatMap(([name, person]) => {
     const kept = here[name];
-    if (person.orcid || person.names.length) return [[name, person]];
-    if (!known(kept) || kept.scholar && kept.scholar !== person.scholar) return [[name, person.scholar]];
-    return kept.scholar ? [] : [[name, { ...kept, scholar: person.scholar }]];
+    if (person.orcid || person.names.length || person.site) return [[name, person]];
+    const more = { ...(person.name && { name: person.name, about: person.about }), ...(person.photo !== undefined && { photo: person.photo }) }, bare = !Object.keys(more).length;
+    if (!known(kept) || kept.scholar && kept.scholar !== person.scholar) return [[name, bare ? person.scholar : person]];
+    return bare && kept.scholar ? [] : [[name, { ...kept, ...more, scholar: person.scholar }]];
   });
   if (people.length) await gamma.backend.call("link", { people: Object.fromEntries(people) });
   // The server asks arXiv for the papers of one call at once. The cards
@@ -383,7 +390,7 @@ async function loadExport(gamma, data, everything, language) {
     const papers = data.papers.slice(i, i + 100).map((paper) => ({ id: paper?.id, liked: paper?.liked, saved: paper?.saved }));
     unknown.push(...await gamma.backend.call("restore", { papers, settings }));
   }
-  await gamma.configure({ settings, zone, schedules: schedules?.refresh ? { refresh: schedules.refresh } : {} });
+  await gamma.configure({ settings, zone, schedules: schedules?.refresh ? { refresh: schedules.refresh, ...(schedules.match && { match: schedules.match }) } : {} });
   return unknown;
 }
 
@@ -444,7 +451,7 @@ function YourData({ ui, first, checking, collect, restore }) {
     found && h("div", { ref: offer, className: "daLoad", role: "group", "aria-label": text("Load this file", "载入此文件") },
       h("p", null, summary(found), " ", found.exported && text("Exported ", "导出于 ") + ui.date(found.exported) + text(".", "。")),
       h("p", { className: "daHint" }, text("The papers are added to yours, with their abstracts from arXiv. Your preferences are replaced.", "论文会添加到现有数据中，摘要取自 arXiv。偏好设置会被替换。"),
-        Object.values(found.people).some(({ scholar }) => scholar) && text(" Both buttons add the Google Scholar profiles of the authors. Your browser then loads their photos from Google.", "两个按钮都会添加作者的 Google 学术主页，浏览器随后会从 Google 加载照片。")),
+        Object.values(found.people).some(({ scholar, photo }) => scholar || photo) && text(" Both buttons add the profiles of the authors. Your browser then loads their photos from Google Scholar and their websites.", "两个按钮都会添加作者的主页信息，浏览器随后会从 Google 学术及其个人网站加载照片。")),
       h("div", { className: "daDataActions" },
         h("button", { type: "button", className: "uiBtn primary", disabled: busy, onClick: () => load(true) }, loading ? text("Loading…", "正在载入…") : text("Load everything", "全部载入")),
         h("button", { type: "button", className: "uiBtn", disabled: busy, onClick: () => load(false) }, text("Only preferences", "仅偏好设置")),
@@ -459,18 +466,39 @@ const libraryTitles = (records) => [...new Set((Array.isArray(records) ? records
 
 // ------------------------------------------------------------------ People
 // Who the followed names are. The papers signed with a name lead to an ORCID
-// record, and Wikidata knows more about it. What isn't certain is for the
-// reader to say, who can also paste the link to a profile.
+// record and a Google Scholar profile. What isn't certain is for the reader to
+// say, who can also paste the link to a profile, a website or a photo.
 
 const SCHOLAR = "https://scholar.google.com/citations";
 const RECORD = "https://orcid.org/";
 const profileUrl = (profile) => SCHOLAR + "?user=" + profile;
 const profileIn = (value) => /^[\w-]{12}$/.exec(value.trim())?.[0] || /[?&]user=([\w-]{12})(?![\w-])/.exec(value)?.[1] || "";
 const orcidIn = (value) => /(?:^|orcid\.org\/)((?:\d{4}-){3}\d{3}[\dX])\/?$/i.exec(value.trim())?.[1].toUpperCase() || "";
-const known = (person) => !!person && person.state !== "check" && !!(person.scholar || person.orcid || person.names?.length);
+// A website and a photo as the server takes them, for a file that someone may have changed by hand.
+const WEB = /^https?:\/\/[^\s"'<>\\]{4,2000}$/;
+const PHOTO = /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]{4,90000}$/;
+const known = (person) => !!person && person.state !== "check" && !!(person.scholar || person.orcid || person.names?.length || person.site);
+const homeOf = (person) => person?.scholar ? profileUrl(person.scholar) : person?.site || "";
+// Google shows a grey figure for those who have no photo there. An empty one says so.
+const photoOf = (person) => person?.photo ?? (person?.scholar ? "https://scholar.googleusercontent.com/citations?view_op=medium_photo&user=" + person.scholar : "");
 // "new" was never looked up, as a profile linked before version 0.7. "alone" is
 // what the reader left without a person.
 const standing = (person) => !person?.state ? "new" : known(person) ? "known" : person.state === "check" ? "check" : person.state === "reader" ? "alone" : "missing";
+
+// Whom to look for on Google Scholar. Someone without papers leaves no trail.
+const unlisted = (person) => ["known", "check", "missing"].includes(standing(person)) && !person.scholar && person.state !== "none";
+const faceless = (person) => (known(person) || person?.state === "papers") && !photoOf(person);
+
+// What the job after the daily check does, which isn't a check of arXiv.
+const inBackground = ({ text }) => text("Gamma is matching the authors you follow in the background.", "Gamma 正在后台匹配你关注的作者。");
+
+// What a search is at, in one line.
+function progress({ text }, { stage, names, done, total }) {
+  const called = names.map((name) => squash(bareName(plain(name)))), of = text(": " + done + " of " + total + " done.", "，已完成 " + done + " / " + total + "。");
+  return stage === "scholar" ? text("Looking for Google Scholar profiles, a few pages at a time", "正在查找 Google 学术主页，每次读取少量页面") + of
+    : stage === "photo" ? text("Looking for photos of " + called.join(", "), "正在查找照片：" + called.join("、")) + of
+    : text("Looking up " + called.join(", "), "正在查找 " + called.join("、")) + of;
+}
 
 // The person behind one name, and what the reader can do about it.
 function Who({ ui, name, person, act, looking }) {
@@ -481,11 +509,17 @@ function Who({ ui, name, person, act, looking }) {
   const [problem, setProblem] = React.useState("");
   const box = React.useRef(null);
   const kind = standing(person), waiting = busy || looking;
+  // The AI model's choice counts until the reader keeps it or chooses another. Its ORCID record or profile stays, while a search may add to the rest.
+  const chosen = kind === "known" && person.by === "ai", choices = chosen && Array.isArray(person.options) ? person.options : [];
+  const picked = choices.find((one) => one.orcid ? one.orcid === person.orcid : one.scholar ? one.scholar === person.scholar : one.name === person.name && one.about === person.about);
+  const others = choices.filter((one) => one !== picked);
   const run = async (work) => {
     const pressed = document.activeElement;
+    act.hold?.(name);
     setBusy(true);
     setProblem("");
-    try { await work(); setAsking(false); setTyped(""); } catch (err) { setProblem(err.message); }
+    // A sentence it gives back stays on show, as an error would.
+    try { const said = await work(); setAsking(false); setTyped(""); if (typeof said === "string") setProblem(said); } catch (err) { setProblem(err.message); }
     setBusy(false);
     // What was pressed is disabled meanwhile, or gone after it, and so is the focus.
     requestAnimationFrame(() => {
@@ -496,48 +530,73 @@ function Who({ ui, name, person, act, looking }) {
   const press = (label, work, more = {}) => h("button", { type: "button", className: "daText", disabled: waiting, "aria-label": label + ": " + name, onClick: work, ...more }, label);
   const search = away(SCHOLAR + "?view_op=search_authors&mauthors=" + encodeURIComponent(squash(bareName(plain(name)))), text("Search Google Scholar", "在 Google 学术中搜索"));
   // Another spelling shows the reader why papers signed like that turn up.
-  const about = (one) => h(React.Fragment, null, h("strong", null, one.name || name), one.about && h("small", null, one.about),
+  const about = (one, option) => h(React.Fragment, null, h("strong", null, one.name || name), one.about && h("small", null, one.about),
     one.signed ? h("small", null, text(one.papers + (one.papers === 1 ? " paper is signed " : " papers are signed ") + plain(one.signed), one.papers + " 篇论文署名为 " + plain(one.signed)))
     : one.names?.length > 0 && h("small", null, text("Also signs as ", "也署名为 ") + one.names.map(plain).join(", ")),
     one.claims && h("small", null, text(one.claims[1] === 1 ? (one.claims[0] ? "Has the only paper with this name" : "Doesn’t have the only paper with this name") : "Has " + one.claims[0] + " of the " + one.claims[1] + " latest papers with this name", "该署名最近 " + one.claims[1] + " 篇论文中，其记录包含 " + one.claims[0] + " 篇")),
-    one.partial && h("small", null, text("Wikidata didn’t answer, so a Google Scholar profile may be missing.", "Wikidata 没有响应，可能缺少 Google 学术主页。")),
-    kind === "check" && !one.claims && !one.signed && h("small", null, text("Has the same name. No papers tell.", "姓名相同，但没有论文可供佐证")));
-  const links = (one) => [one.scholar && away(profileUrl(one.scholar), text("Google Scholar", "Google 学术")), one.orcid && away(RECORD + one.orcid, "ORCID")];
+    option && !one.claims && !one.signed && h("small", null, text("Has the same name. No papers tell.", "姓名相同，但没有论文可供佐证")));
+  const links = (one) => [one.scholar && away(profileUrl(one.scholar), text("Google Scholar", "Google 学术")), one.orcid && away(RECORD + one.orcid, "ORCID"), one.site && away(one.site, text("Website", "个人网站"))];
+  const options = (list) => h("ul", { className: "daOptions" }, ...list.map((one, i) => h("li", { key: i }, h("div", null, about(one, true), h("p", null, ...links(one))),
+    h("button", { type: "button", className: "uiBtn sm", disabled: waiting, "aria-label": text("It’s them: ", "就是此人：") + (one.name || name) + (one.about ? ", " + one.about : ""), onClick: () => run(() => act.link(name, one)) }, text("It’s them", "就是此人")))));
   const enter = () => {
-    const profile = orcidIn(typed) || profileIn(typed);
+    const value = typed.trim(), profile = orcidIn(value) || profileIn(value);
     // J.W. Pan is a name, and orcid.org isn't.
-    if (!profile && /[/@]|\.[a-z]{2}/.test(typed)) setProblem(text("Paste the link to an ORCID or Google Scholar profile, or type a name.", "请粘贴 ORCID 或 Google 学术主页的链接，或输入姓名。"));
-    else run(() => profile ? act.look([name], { profile }) : act.link(name, { ...(known(person) ? person : {}), names: [...person?.names || [], squash(typed)] }));
+    if (!profile && !WEB.test(value) && /[/@]|\.[a-z]{2}/.test(value)) setProblem(text("Paste a whole link, starting with https, or type a name.", "请粘贴以 https 开头的完整链接，或输入姓名。"));
+    else run(() => profile ? act.look([name], { profile }) : WEB.test(value) ? pictured(value)
+      : act.link(name, { ...(known(person) ? person : {}), names: [...person?.names || [], squash(value)] }));
   };
   const says = {
     new: looking ? text("Looking…", "正在查找…") : text("Not looked up yet", "尚未查找"),
     check: text("Is it one of these?", "是其中一位吗？"),
-    known: person?.state === "sure" ? text("Same papers on ORCID", "ORCID 上的论文相同") : text("Your choice", "你的选择"),
+    known: person?.state === "papers" ? text("Website your AI model found", "你的 AI 模型找到的网站") : chosen ? text("Chosen by your AI model", "由你的 AI 模型选择")
+      : person?.state !== "sure" ? text("Your choice", "你的选择")
+      : person.by === "scholar" ? text("Same papers on Google Scholar", "Google 学术上的论文相同") : text("Same papers on ORCID", "ORCID 上的论文相同"),
     alone: text("Left without a profile", "未关联主页"),
     missing: person?.state === "none" ? text("No paper on arXiv is signed like this. Check the spelling.", "arXiv 上没有这样署名的论文，请检查拼写。") : text("No profile found for the author of these papers", "未找到这些论文作者的主页"),
   }[kind];
-  const label = h("span", { className: "daKind " + ({ known: "sure", check: "check" }[kind] || (person?.state === "none" ? "check" : "")) }, kind === "known" && h(icons.Check, { size: 14 }), says);
+  // What the AI model found isn't confirmed.
+  const sure = kind === "known" && person.state !== "papers" && !chosen;
+  const label = h("span", { className: "daKind " + (sure ? "sure" : kind === "check" || person?.state === "none" ? "check" : "") }, sure && h(icons.Check, { size: 14 }), says);
+  const told = (one) => faceless(one) && one.sought?.photo;
+  const without = [kind === "known" && !person.scholar && person.sought?.scholar && text("No Google Scholar profile found.", "未找到 Google 学术主页。"), told(person) && text("No photo.", "没有照片。")].filter(Boolean).join(text(" ", ""));
+  // A search that finds nothing new says so, unless "No photo." has just appeared. The reader's ``link`` is kept anyway.
+  // Whom the time didn't suffice for wasn't searched, and without the model only a picture named like the person counts.
+  const pictured = async (link) => {
+    const { people: found = {}, missed = [], withoutModel } = await act.photo(name, link);
+    if (missed.includes(name)) throw new Error(text("The search ran out of time. Try again.", "查找超时，请重试。"));
+    const bare = withoutModel ? text("Without your AI model, only a picture counts that is named like the person.", "未使用 AI 模型时，只能识别以作者姓名命名的图片。") : "";
+    if (link === undefined && photoOf(found[name] || person) === photoOf(person) && (!told(found[name]) || told(person))) throw new Error([text("No photo found.", "未找到照片。"), bare].filter(Boolean).join(text(" ", "")));
+    return bare;
+  };
+  const photo = (words) => press(words, () => run(() => pictured()));
   return h("div", { ref: box, className: "daMatch", onKeyDown: (event) => { if (asking && event.key === "Escape") { event.stopPropagation(); setAsking(false); } } },
-    kind === "known" ? about(person) : kind === "check" ? h(React.Fragment, null, label, h("ul", { className: "daOptions" }, ...person.options.map((one, i) => h("li", { key: i }, h("div", null, about(one), h("p", null, ...links(one))),
-      h("button", { type: "button", className: "uiBtn sm", disabled: waiting, "aria-label": text("It’s them: ", "就是此人：") + (one.name || name) + (one.about ? ", " + one.about : ""), onClick: () => run(() => act.link(name, one)) }, text("It’s them", "就是此人")))))) : null,
+    // What the papers say of the AI model's choice helps to judge it.
+    kind === "known" ? about(picked ? { ...person, claims: picked.claims, signed: picked.signed, papers: picked.papers } : person) : kind === "check" ? h(React.Fragment, null, label, options(person.options)) : null,
+    without && h("small", null, without),
+    person?.partial && h("small", null, text("Wikidata didn’t answer, so a profile may be missing.", "Wikidata 没有响应，可能缺少主页信息。")),
     asking ? h("div", { className: "daField" }, h("div", { className: "daJoin" },
-      h("input", { autoFocus: true, value: typed, readOnly: busy, placeholder: RECORD + "0000-…", spellCheck: false, autoComplete: "off", "aria-label": text("Link to an ORCID or Google Scholar profile, or another spelling, for ", "ORCID 或 Google 学术主页链接，或其他署名：") + name,
+      h("input", { autoFocus: true, value: typed, readOnly: busy, placeholder: "https://…", spellCheck: false, autoComplete: "off", "aria-label": text("Link to a profile, website or photo, or another spelling, for ", "主页、网站或照片的链接，或其他署名：") + name,
         onChange: (event) => setTyped(event.target.value), onKeyDown: (event) => { if (event.key === "Enter" && !event.nativeEvent.isComposing) { event.preventDefault(); if (typed.trim() && !busy) enter(); } } }),
       h("button", { type: "button", className: "uiBtn", disabled: busy || !typed.trim(), onClick: enter }, busy ? text("Looking…", "正在查找…") : text("Use", "使用")),
       h("button", { type: "button", className: "uiBtn ghost", disabled: busy, onClick: () => setAsking(false) }, text("Cancel", "取消"))),
-      h("small", null, text("Paste the link to an ORCID or Google Scholar profile, or type another name they sign with.", "粘贴 ORCID 或 Google 学术主页的链接，或输入此人的其他署名。")))
+      h("small", null, text("Paste the link to an ORCID or Google Scholar profile, to their website or to a photo, or type another name they sign with.", "粘贴 ORCID 或 Google 学术主页、个人网站或照片的链接，或输入此人的其他署名。")),
+      (kind === "known" || person?.state === "papers" || person?.photo) && h("p", null, photo(text("Look for a photo on the web", "在网上查找照片")), photoOf(person) && press(text("Remove photo", "移除照片"), () => run(() => act.photo(name, "")))))
     : h("p", null, kind !== "check" && label, ...(kind === "known" || kind === "new" ? links(person || {}) : []),
       kind === "check" && press(text("None of these", "都不是"), () => run(() => act.link(name, {}))),
-      kind !== "check" && (kind !== "known" || person.partial) && !looking && press(busy ? text("Looking…", "正在查找…") : kind === "new" ? text("Look up", "查找") : text("Look again", "重新查找"),
-        () => run(() => act.look([name], { again: kind !== "new" }))),
+      chosen && press(text("Keep", "保留"), () => run(() => act.link(name, person))),
+      ["new", "missing", "alone"].includes(kind) && !looking && press(busy ? text("Looking…", "正在查找…") : kind === "new" ? text("Look up", "查找") : text("Look again", "重新查找"), () => run(() => act.find(name, kind !== "new"))),
+      kind === "known" && unlisted(person) && (person.sought?.scholar ? search : press(text("Find Google Scholar", "查找 Google 学术主页"), () => run(() => act.scholar(name)))),
+      faceless(person) && !person.sought?.photo && photo(text("Find photo", "查找照片")),
       !looking && press(kind === "known" ? text("Change", "更改") : text("Enter it", "手动输入"), () => { act.hold?.(name); setAsking(true); }),
       kind === "known" && press(text("Remove", "移除"), () => run(() => act.link(name, {}))),
       (kind === "missing" || kind === "alone") && search),
+    chosen && others.length > 0 && !asking && h(React.Fragment, null, h("small", null, text("Or is it one of these?", "还是其中一位？")), options(others)),
+    kind === "known" && busy && !asking && h("small", { role: "status" }, text("Looking…", "正在查找…")),
     problem && h("small", { role: "alert" }, problem));
 }
 
 // All followed names on one page, looked up a few at a time.
-function People({ ui, names, people, matching, problem, act, close }) {
+function People({ ui, names, people, matching, background, later, problem, act, close }) {
   const { React, h, icons, text } = ui;
   const [show, setShow] = React.useState("all");
   const [depth, setDepth] = React.useState(1);
@@ -546,48 +605,59 @@ function People({ ui, names, people, matching, problem, act, close }) {
   // A row keeps its place when the reader settles it, or is about to.
   const [settled, settle] = React.useState(() => new Set());
   React.useEffect(() => { head.current.focus(); }, []);
-  // Match gives way to Stop, and back. The focus goes along.
+  // The search gives way to Stop, and back. The focus goes along.
   React.useEffect(() => { if (document.activeElement === document.body) foot.current.querySelector("button:last-of-type").focus(); }, [!!matching]);
-  const kind = (name) => standing(people[name]);
-  const groups = { check: names.filter((name) => kind(name) === "check"), missing: names.filter((name) => kind(name) === "missing"), new: names.filter((name) => kind(name) === "new") };
-  const wanted = show === "all" ? names : names.filter((name) => kind(name) === show || settled.has(name));
+  const kind = (name) => standing(people[name]), those = (test) => names.filter((name) => test(people[name]));
+  const groups = { check: those((one) => standing(one) === "check"), missing: those((one) => standing(one) === "missing"), new: those((one) => standing(one) === "new"), scholar: those(unlisted), photo: those(faceless) };
+  const labels = { check: text("To check ", "待确认 "), missing: text("Not found ", "未找到 "), new: text("Not looked up ", "未查找 "), scholar: text("No Google Scholar ", "无 Google 学术 "), photo: text("No photo ", "无照片 ") };
+  const wanted = show === "all" ? names : names.filter((name) => groups[show].includes(name) || settled.has(name));
   const hold = (name) => settle((now) => new Set(now).add(name));
-  const own = { hold, look: async (names, more) => { hold(names[0]); await act.look(names, more); }, link: async (name, person) => { hold(name); await act.link(name, person); } };
   const choice = (value, label) => h("label", { key: value }, h("input", { type: "radio", name: "daWhoShow", checked: show === value, onChange: () => { setShow(value); setDepth(1); settle(new Set()); } }), h("span", null, label));
   const single = groups.check.filter((name) => people[name].options.length === 1);
   const all = async () => {
     setBusy(true);
-    try { for (const name of single) await own.link(name, people[name].options[0]); } catch { /* The row that failed is still there to see. */ }
+    try { for (const name of single) { hold(name); await act.link(name, people[name].options[0]); } } catch { /* The row that failed is still there to see. */ }
     setBusy(false);
     head.current?.focus({ preventScroll: true });
   };
-  const matched = names.filter((name) => kind(name) === "known").length;
+  // The next search, or the one for the names on show. That one looks again for those it didn't find.
+  // Whom the background job looks up and searches on Google Scholar now is its own. Photos aren't part of it.
+  const theirs = new Set(background?.names || []), free = (list) => list.filter((name) => !theirs.has(name));
+  const open = (group) => groups[group].filter((name) => show === group || !people[name].sought?.[group]);
+  const fresh = free(groups.new), scholar = later && show !== "scholar" ? [] : free(open("scholar")), photo = open("photo");
+  const anew = (group, list) => list.every((name) => people[name].sought?.[group]);
+  const step = fresh.length && (show === "all" || show === "new") ? { names: fresh, start: act.match, en: "Match " + (fresh.length === 1 ? "1 name" : fresh.length + " names"), zh: "匹配 " + fresh.length + " 个姓名" }
+    : scholar.length && show !== "photo" ? { names: scholar, start: act.scholars, en: (anew("scholar", scholar) ? "Look again for " : "Find ") + scholar.length + " on Google Scholar", zh: "在 Google 学术中" + (anew("scholar", scholar) ? "重新" : "") + "查找 " + scholar.length + " 人" }
+    : photo.length ? { names: photo, start: act.photos, en: (anew("photo", photo) ? "Look again for " : "Find ") + (photo.length === 1 ? "1 photo" : photo.length + " photos"), zh: (anew("photo", photo) ? "重新" : "") + "查找 " + photo.length + " 张照片" } : null;
+  const count = (test) => those(test).length;
   return h("div", { className: "daPreferences daLibraryPage" },
     h("div", { className: "daScroll" }, h("div", { className: "daColumn daForm" },
       h("header", null, h("h2", { ref: head, tabIndex: -1 }, text("Who do you follow?", "你关注的是谁？")),
-        h("p", { className: "daHint" }, text("Papers signed with a name lead to its ORCID record, and that to other spellings, a Google Scholar profile and a photo. arXiv, ORCID and Wikidata get these names. Google Scholar allows no such search, so its links come from Wikidata or from you. Your browser then loads the photos from Google.",
-          "通过署名的论文找到作者的 ORCID 记录，再得到其他署名、Google 学术主页和照片。arXiv、ORCID 和 Wikidata 会收到这些姓名。Google 学术不允许此类检索，其链接来自 Wikidata 或由你提供。随后，浏览器会从 Google 加载照片。"))),
+        h("p", { className: "daHint" }, text("Papers signed with a name lead to its ORCID record, Google Scholar profile and photo. Your AI model can find more photos on websites. arXiv, ORCID, Wikidata and this model get the names. Your browser loads the photos from their sites.",
+          "通过署名的论文找到作者的 ORCID 记录、Google 学术主页和照片。你的 AI 模型可以在网站上查找更多照片。arXiv、ORCID、Wikidata 和该模型会收到这些姓名。照片由浏览器从所在网站加载。"))),
       h("section", { className: "daCheck" },
         h("div", { className: "daPickHead" },
-          h("small", { role: "status" }, matching ? text("Looking up " + matching.names.map((name) => squash(bareName(plain(name)))).join(", ") + ": " + matching.done + " of " + matching.total + " done.", "正在查找 " + matching.names.map((name) => squash(bareName(plain(name)))).join("、") + "，已完成 " + matching.done + " / " + matching.total + "。")
-            : text(matched + " of " + names.length + " matched to a person.", names.length + " 个姓名中有 " + matched + " 个已确认身份。")),
-          (groups.check.length > 0 || groups.missing.length > 0 || groups.new.length > 0 || show !== "all") && h("fieldset", { className: "daChoice" }, h("legend", { className: "daQuiet" }, text("Show", "显示")), choice("all", text("All ", "全部 ") + names.length),
-            (groups.check.length > 0 || show === "check") && choice("check", text("To check ", "待确认 ") + groups.check.length), (groups.missing.length > 0 || show === "missing") && choice("missing", text("Not found ", "未找到 ") + groups.missing.length),
-            (groups.new.length > 0 && groups.new.length < names.length || show === "new") && choice("new", text("Not looked up ", "未查找 ") + groups.new.length))),
+          h("small", { role: "status" }, matching ? progress(ui, matching)
+            : text(count(known) + " of " + names.length + " matched to a person, " + count((one) => one?.scholar) + " on Google Scholar, " + count(photoOf) + " with a photo.", names.length + " 个姓名中，" + count(known) + " 个已确认身份，" + count((one) => one?.scholar) + " 个有 Google 学术主页，" + count(photoOf) + " 个有照片。"),
+            background && !matching && " " + inBackground(ui),
+            later?.names.length > 0 && matching?.stage !== "scholar" && " " + text("Google Scholar allows only a few pages at a time. The search for " + later.names.length + " more goes on at " + ui.clock(later.at) + ", while this tab is open.", "Google 学术每次只允许读取少量页面。保持此标签页打开，将于 " + ui.clock(later.at) + " 继续查找其余 " + later.names.length + " 人。")),
+          (Object.values(groups).some((group) => group.length) || show !== "all") && h("fieldset", { className: "daChoice" }, h("legend", { className: "daQuiet" }, text("Show", "显示")), choice("all", text("All ", "全部 ") + names.length),
+            ...Object.keys(groups).filter((group) => show === group || groups[group].length && (group !== "new" || groups.new.length < names.length)).map((group) => choice(group, labels[group] + groups[group].length)))),
         show === "check" && single.length > 1 && h("p", null, h("button", { type: "button", className: "daText", disabled: busy, onClick: all }, text("Confirm all " + single.length + " with a single suggestion after you looked at them", "核对后全部确认（" + single.length + " 个仅有一条建议）"))),
         h("ul", { className: "daPairs" }, ...wanted.slice(0, depth * 100).map((name) => h("li", { key: name, className: "daTwo daWhoRow" },
           h("div", { className: "daTick" }, face(ui, name), h("span", null, h("strong", null, name),
             people[name]?.latest && h("small", null, text("Latest: ", "最新论文："), h("a", { href: "https://arxiv.org/abs/" + people[name].latest.id, target: "_blank", rel: "noopener noreferrer" }, ...typeset(h, people[name].latest.title))))),
           h("span", { className: "daArrow", "aria-hidden": true }, ui.glyph("Arrow")),
-          h(Who, { ui, name, person: people[name], act: own, looking: !!matching?.names.includes(name) && kind(name) === "new" || busy && kind(name) === "check" })))),
+          h(Who, { ui, name, person: people[name], act: { ...act, hold }, looking: !!matching?.names.includes(name) && { who: kind(name) === "new", photo: true }[matching.stage] || busy && kind(name) === "check"
+            || !!background?.names.includes(name) && kind(name) === "new" })))),
         wanted.length > depth * 100 && h("button", { type: "button", className: "uiBtn", onClick: () => setDepth(depth + 1) }, text("Show more", "显示更多"))))),
     h("footer", { ref: foot, className: "daSave" }, h("div", { className: "daColumn" },
       problem && h("span", { role: "alert" }, problem),
-      h("button", { type: "button", className: "uiBtn" + (groups.new.length || matching ? "" : " primary"), onClick: close }, text("Done", "完成")),
+      h("button", { type: "button", className: "uiBtn" + (step || matching ? "" : " primary"), onClick: close }, text("Done", "完成")),
       matching ? h("button", { key: "stop", type: "button", className: "uiBtn", onClick: act.stop }, text("Stop", "停止"))
-        : groups.new.length > 0 && h("button", { key: "match", type: "button", className: "uiBtn primary", onClick: () => act.match(groups.new) }, h(icons.Search, null),
-          text("Match " + (groups.new.length === 1 ? "1 name" : groups.new.length + " names"), "匹配 " + groups.new.length + " 个姓名")))));
+        : step && h("button", { key: "start", type: "button", className: "uiBtn primary", onClick: () => step.start(step.names) }, h(icons.Search, null), text(step.en, step.zh)))));
 }
+
 
 // One list of the preferences, a chip for each entry. ``field`` holds the
 // entries, what is typed so far, and whether all of it is edited as text.
@@ -683,9 +753,21 @@ function Terms({ ui, label, hint, placeholder, people, act, required, disabled, 
     people && !field.asText && field.list.includes(open) && h("div", { key: open, className: "daPerson", role: "group", "aria-label": open, onKeyDown: (event) => { if (event.key === "Escape") { event.stopPropagation(); shut(); } } },
       h("header", null, face(ui, open), h("strong", null, open), h("button", { type: "button", className: "uiClose uiCloseSm", autoFocus: true, "aria-label": text("Close", "关闭"), onClick: shut }, glyph("Cross", { size: 14 }))),
       h(Who, { ui, name: open, person: people[open], act }),
-      ["new", "missing"].includes(standing(people[open])) && h("small", null, text("This asks arXiv, ORCID and Wikidata. Your browser loads a photo from Google.", "查找时会询问 arXiv、ORCID 和 Wikidata。照片由浏览器从 Google 加载。"))),
+      !photoOf(people[open]) && h("small", null, text("Looking someone up sends the name to arXiv, ORCID and Wikidata, and asks Google Scholar for single profiles, without a name. Finding a photo asks ORCID, Wikidata and Google Scholar by their numbers, opens their websites and those your AI model suggests, and asks your AI model.",
+        "查找身份时会把姓名发给 arXiv、ORCID 和 Wikidata，并向 Google 学术询问单个主页，不附姓名。查找照片时会按编号询问 ORCID、Wikidata 和 Google 学术，打开其个人网站及 AI 模型建议的网站，并询问你的 AI 模型。"))),
     h("small", { id: id + "hint" }, hint));
 }
+
+// The daily check at ``daily``, as HH:MM. The matching comes a minute later, so
+// that it starts once the check is done, as Gamma runs one job at a time.
+function schedulesFor(daily, matchDaily) {
+  if (!daily) return {};
+  const [hour, minute] = daily.split(":").map(Number), next = (hour * 60 + minute + 1) % 1440;
+  return { refresh: [minute, hour, "*", "*", "*"].join(" "), ...(matchDaily && { match: [next % 60, Math.floor(next / 60), "*", "*", "*"].join(" ") }) };
+}
+
+// Switches that send something to the reader's AI model. Gamma asks for it on the click that turns one on.
+const AI = ["summaries", "aiRanking", "aiMatching"];
 
 function Preferences({ ui, state, titles, checking, first, save, allowAi, collect, restore, addPapers, people, within, openPeople, onReload, onCancel, onDone }) {
   const { React, h, icons, text, glyph } = ui;
@@ -697,6 +779,7 @@ function Preferences({ ui, state, titles, checking, first, save, allowAi, collec
     ...Object.fromEntries(fields.map((key) => [key, { list: state.settings[key], typed: "", asText: false }])),
     personalized: state.settings.personalized ?? true, titles: null,
     figures: state.settings.figures || "first", summaries: !!state.settings.summaries, saveOnAdd: !!state.settings.saveOnAdd,
+    aiRanking: !!state.settings.aiRanking, aiMatching: !!state.settings.aiMatching, matchDaily: !!state.settings.matchDaily,
     notify: !!state.daily, daily: state.daily || "08:00", zone: state.zone,
   });
   const [draft, edit] = React.useState(current);
@@ -736,7 +819,7 @@ function Preferences({ ui, state, titles, checking, first, save, allowAi, collec
     h("span", null, label),
     h("span", { className: "switch" },
       h("input", { type: "checkbox", checked: draft[key], disabled: checking || reading,
-        onChange: (event) => key === "summaries" && event.target.checked ? withAi(key, true) : set(key, event.target.checked) }),
+        onChange: (event) => AI.includes(key) && event.target.checked ? withAi(key, true) : set(key, event.target.checked) }),
       h("span", { className: "switchTrack" })));
   // Gamma asks once whether this extension may use the AI.
   const withAi = async (key, value) => { if (await allowAi()) set(key, value); };
@@ -747,7 +830,7 @@ function Preferences({ ui, state, titles, checking, first, save, allowAi, collec
     if (changed || checking || reading) return;
     const settings = Object.fromEntries(fields.map((key) => [key, entries(draft[key])]));
     settings.personalized = draft.personalized;
-    for (const key of ["figures", "summaries", "saveOnAdd"]) settings[key] = draft[key];
+    for (const key of ["figures", "summaries", "saveOnAdd", "aiRanking", "aiMatching", "matchDaily"]) settings[key] = draft[key];
     settings.language = ui.locale;   // of the summaries
     if (await save({ settings, zone: draft.zone.trim(), daily: draft.notify ? draft.daily : "", revision: state.revision, titles: draft.titles })) onDone();
   };
@@ -769,11 +852,17 @@ function Preferences({ ui, state, titles, checking, first, save, allowAi, collec
           authors.length > 0 && h("div", { className: "daMatched" }, h("small", { role: "status" }, unmatched ? text((authors.length - unmatched) + " of " + authors.length + " matched to a person.", authors.length + " 位作者中有 " + (authors.length - unmatched) + " 位已确认身份。")
             : text("All matched to a person.", "均已确认身份。")),
             h("button", { type: "button", className: "daText", disabled: checking, onClick: () => openPeople(authors, categories) }, unmatched ? text("Match people…", "匹配作者…") : text("See who they are…", "查看身份…"))),
+          authors.length > 0 && toggle("aiMatching", glyph("Sparkle"), text("Your AI model settles uncertain matches", "由你的 AI 模型确认不确定的匹配")),
+          authors.length > 0 && h("small", null, text("When a name could be one of several people, your model gets the titles and coauthors of its papers on arXiv and what ORCID, Wikidata and Google Scholar say of each person, and chooses one only if they clearly fit. Each lookup with such a name takes one request. It needs a Gamma with decision models, extension API 2.4.0 or later.",
+            "当一个姓名可能对应多人时，模型会收到该姓名在 arXiv 上论文的标题和合作者，以及 ORCID、Wikidata 和 Google 学术上每个人的信息，只在明确吻合时才会选择。每次查找中有这类姓名时需一次请求。需要支持决策模型的 Gamma（扩展 API 2.4.0 或更高版本）。")),
           terms("exclude", text("Muted phrases", "屏蔽短语"), "review, survey",
             text("Skip papers containing these phrases.", "忽略包含这些短语的论文。")),
           toggle("personalized", glyph("Heart"), text("Personalized recommendations", "个性化推荐")),
           h("small", null, text("Your feed ranks each day’s papers by what you follow, like and save, and goes on with others worth a look. Turn off to see exact matches only.",
             "动态会根据你的关注、喜欢和收藏为每天的论文排序，并推荐其他值得一看的论文。关闭后仅显示精确匹配。")),
+          draft.personalized && toggle("aiRanking", glyph("Sparkle"), text("Rank with your AI model", "用你的 AI 模型排序")),
+          draft.personalized && h("small", null, text("Your model rates each day’s new papers by what you follow and read, and can sort them under your keywords. It gets their titles, the start of their abstracts and first authors, with your keywords, authors and muted phrases and the titles of papers you liked, saved or have in your library. About 100 papers take one request. It needs a Gamma with decision models, extension API 2.4.0 or later.",
+            "由你的 AI 模型根据你的关注和阅读为每天的新论文评分，并可将论文归入你的关键词。模型会收到论文的标题、摘要开头和前几位作者，以及你的关键词、作者、屏蔽短语和你喜欢、收藏或文库中论文的标题。约每 100 篇论文需一次请求。需要支持决策模型的 Gamma（扩展 API 2.4.0 或更高版本）。")),
           (draft.personalized || imported.length > 0) && h("div", { className: "daLibrary" },
             draft.personalized && h("small", null, text("Start with papers you already have. Add them to your Saved list, or import only the titles of a folder you exported as Bibliography → CSL JSON.",
               "从已有的论文开始：把它们加入收藏，或将文件夹导出为书目 → CSL JSON，只导入标题。")),
@@ -814,7 +903,10 @@ function Preferences({ ui, state, titles, checking, first, save, allowAi, collec
             h("label", { className: "daField" }, h("span", null, text("Time zone", "时区")),
               h("input", { value: draft.zone, placeholder: "America/Los_Angeles", disabled: checking, spellCheck: false,
                 onChange: (event) => set("zone", event.target.value) }))),
-          draft.notify && turnsAt() && h("small", null, text("arXiv’s list changes at " + turnsAt() + " in this time zone, from Monday to Friday in New York. A check before that gets the list of the day before.", "arXiv 的列表在此时区的 " + turnsAt() + " 更新（纽约时间周一至周五）。在此之前检查，得到的是前一天的列表。"))),
+          draft.notify && turnsAt() && h("small", null, text("arXiv’s list changes at " + turnsAt() + " in this time zone, from Monday to Friday in New York. A check before that gets the list of the day before.", "arXiv 的列表在此时区的 " + turnsAt() + " 更新（纽约时间周一至周五）。在此之前检查，得到的是前一天的列表。")),
+          draft.notify && toggle("matchDaily", glyph("Person"), text("Match new authors after each daily check", "每次每日检查后匹配新作者")),
+          draft.notify && h("small", null, text("A minute later, Gamma looks up the authors you follow whom nobody looked up yet, then the Google Scholar profiles of those without one, for up to about eight minutes. arXiv, ORCID and Wikidata get their names. Google Scholar is only asked for single profiles and gets no name. Your AI model gets the names if it settles uncertain matches.",
+            "一分钟后，Gamma 会查找尚未查找过的关注作者，再查找没有 Google 学术主页者的主页，最多约八分钟。arXiv、ORCID 和 Wikidata 会收到这些姓名。Google 学术只会被询问单个主页，不会收到姓名。若由 AI 模型确认不确定的匹配，模型也会收到这些姓名。"))),
         h(YourData, { ui, first, checking, collect, restore }))),
     h("footer", { className: "daSave" },
       h("div", { className: "daColumn" },
@@ -865,6 +957,7 @@ const cslPapers = (records) => (Array.isArray(records) ? records : []).flatMap((
 // when a number turns out to be wrong. ``ask`` answers {key: pair}.
 async function lookUp(papers, ask, tell) {
   const rest = papers.filter((paper) => !paper.arxiv), known = papers.filter((paper) => paper.arxiv);
+  // The server compares a large collaboration by its first 199 authors and the last one, so the rest stays here.
   const send = async (batch) => {
     const found = await ask(batch.map(({ key, title, authors, doi, arxiv }) => ({ key, title: FILE.test(title) ? "" : title, authors: [...authors.slice(0, 199), ...authors.slice(199).slice(-1)], doi, arxiv })));
     return batch.map((paper) => [paper, found[paper.key] || null]);
@@ -1170,18 +1263,19 @@ function covers({ made, categories = [] }, settings, people) {
 
 // Eight collaborator colours come with the host. A name keeps its colour.
 const tone = (name) => "peer-" + [...name].reduce((sum, c) => (sum * 31 + c.codePointAt(0)) >>> 0, 7) % 8;
-// The photo of a linked profile covers the initials. Without one they stay.
-const face = ({ h, linked }, name) => {
-  const profile = linked(name);
-  return h("span", { className: "daFace " + tone(name), "aria-hidden": true }, initials(name), profile && h("img", { key: profile, alt: "", loading: "lazy", decoding: "async", referrerPolicy: "no-referrer",
-    src: "https://scholar.googleusercontent.com/citations?view_op=medium_photo&user=" + profile, onError: (event) => { event.currentTarget.hidden = true; } }));
+// The photo covers the initials. Without one they stay.
+const face = ({ h, photo }, name) => {
+  const src = photo(name);
+  return h("span", { className: "daFace " + tone(name), "aria-hidden": true }, initials(name), src && h("img", { key: src, alt: "", loading: "lazy", decoding: "async", referrerPolicy: "no-referrer",
+    src, onError: (event) => { event.currentTarget.hidden = true; } }));
 };
 // A photo of somebody else would be worse than none. So a name with only an
 // initial, as in W. Zhang, stands for nobody but itself.
 function profiles(people) {
   const full = (name) => nameParts(name).length > 1 && nameParts(name)[0].length > 1;
   const find = follower(Object.keys(people).filter(full), people);
-  return { linked: (name) => people[Object.hasOwn(people, name) ? name : full(name) && find(name)]?.scholar || "" };
+  const who = (name) => people[Object.hasOwn(people, name) ? name : full(name) && find(name)];
+  return { photo: (name) => photoOf(who(name)), linked: (name) => homeOf(who(name)) };
 }
 
 // A late keyword deserves a visible preview too. Prefer a sentence boundary
@@ -1311,6 +1405,10 @@ function Figure({ ui, picture }) {
 // Only explicit follows and keywords are filters. Show the strongest
 // shared phrase or author separately, in the reader's current language.
 function explanation(text, reason) {
+  if (reason.source === "ai") {
+    return reason.topic ? text("Your AI model relates it to “" + reason.topic + "”", "你的 AI 模型认为它与「" + reason.topic + "」相关")
+      : text("Your AI model rates it close to what you follow and read", "你的 AI 模型认为它与你的关注和阅读密切相关");
+  }
   if (reason.source === "topic") {
     return text("Related to “" + reason.topic + "”", "与「" + reason.topic + "」相关") + " · " + reason.terms.join(" · ");
   }
@@ -1331,8 +1429,8 @@ function explanation(text, reason) {
 
 // Why a paper is here, right below who wrote it.
 function Selected({ ui, paper, feed, pick }) {
-  const { h, text } = ui;
-  const { followed, matches, recommendation } = paper;
+  const { h, text, glyph } = ui;
+  const { followed, matches, recommendation, sorted = [] } = paper;
   if (!followed.length && !matches.length) {
     return recommendation ? h("p", { className: "daWhy" }, explanation(text, recommendation)) : feed ? h("p", { className: "daWhy" }, text("New in " + paper.categories[0], paper.categories[0] + " 新论文")) : null;
   }
@@ -1340,7 +1438,8 @@ function Selected({ ui, paper, feed, pick }) {
     ...followed.map((name) => h("button", { key: "a" + name, type: "button", className: "daTag",
       title: text("Show papers by this author", "只看这位作者"), onClick: () => pick(name) }, name)),
     ...matches.map((name) => h("button", { key: "t" + name, type: "button", className: "daTag",
-      title: text("Show papers on this topic", "只看这个主题"), onClick: () => pick(name) }, "#" + name)));
+      title: sorted.includes(name) ? text("Sorted here by your AI model. Show papers on this topic", "由你的 AI 模型归入此主题。只看这个主题") : text("Show papers on this topic", "只看这个主题"),
+      onClick: () => pick(name) }, sorted.includes(name) && glyph("Sparkle", { size: 12 }), "#" + name)));
 }
 
 // Readers know the head of a group rather than the first author. That is the
@@ -1367,7 +1466,7 @@ function Post(props) {
   const marked = contacts.said ? text("Corresponding author", "通讯作者") : text("Corresponding author, as only few authors give an email address", "通讯作者（仅少数作者提供了邮箱）");
   const role = (name, of = (label) => h("small", null, label)) => mail.includes(name) ? h("span", { role: "img", "aria-label": marked, title: marked }, glyph("Mail", { size: 14 }))
     : name === last && others > 0 && of(text("last author", "末位作者"));
-  const called = (name) => ui.linked(name) ? h("a", { href: profileUrl(ui.linked(name)), target: "_blank", rel: "noopener noreferrer", title: text("Google Scholar profile", "Google 学术主页") }, name) : name;
+  const called = (name) => ui.linked(name) ? h("a", { href: ui.linked(name), target: "_blank", rel: "noopener noreferrer", title: text("Their page", "个人主页") }, name) : name;
   return h("article", { className: "daPost", "aria-labelledby": heading, ref: card },
     h("header", { className: "daHead" }, face(ui, lead),
       h("div", { className: "daWho" },
@@ -1443,7 +1542,7 @@ function Stories({ ui, papers, term, pick }) {
 // The feed recommends, and Followed has everything by the people and on the
 // keywords of this reader. Then come the saved and the liked papers. All of
 // them show as posts or as lines.
-function Papers({ ui, view, depth, place, attempt, visible, checking, library, kept, dropped, settings, about, matching, failed, tab, setTab, addPapers, openPeople, layout, setLayout, query, setQuery, run, edit, selectDay, older, summarizeDay, ...card }) {
+function Papers({ ui, view, depth, place, attempt, visible, checking, library, kept, dropped, settings, about, matching, background, failed, tab, setTab, addPapers, openPeople, layout, setLayout, query, setQuery, run, edit, selectDay, older, summarizeDay, ...card }) {
   const { React, h, icons, text, glyph, date, locale } = ui;
   const { days, daily, zone } = view;
   const people = view.people || {};
@@ -1451,7 +1550,12 @@ function Papers({ ui, view, depth, place, attempt, visible, checking, library, k
   const [chosen, setKind] = React.useState("all");
   const kind = authors.length && topics.length ? chosen : "all";   // else there is nothing to choose
   // A list knows who and what was followed when it was made. The cards show it as it is now.
-  const current = (paper) => ({ ...paper, followed: [...new Set(paper.authors.map(card.following).filter(Boolean))], matches: about(paper) });
+  // The AI model can sort a paper under a keyword that its words lack. That counts while the keyword is followed and the model ranks.
+  const ranked = settings.aiRanking && settings.personalized !== false;
+  const current = (paper) => {
+    const found = about(paper), sorted = ranked ? topics.filter((topic) => !found.includes(topic) && paper.sorted?.some((term) => fold(term) === fold(topic))) : [];
+    return { ...paper, followed: [...new Set(paper.authors.map(card.following).filter(Boolean))], matches: [...found, ...sorted], sorted };
+  };
   // The papers after the picks are only in the list because the reader follows them.
   const editions = view.editions.map((edition) => ({ ...edition, data: { ...edition.data, followed: edition.data.papers.map(current).filter(({ followed, matches }) => followed.length || matches.length).length,
     papers: edition.data.papers.slice(0, edition.data.picks).map(current) } }));
@@ -1559,6 +1663,8 @@ function Papers({ ui, view, depth, place, attempt, visible, checking, library, k
             total > 0 && followed > 0 && h(React.Fragment, null, h("button", { type: "button", className: "daText", onClick: () => setTab("followed") }, text(followed + " from what you follow", "来自关注 " + followed + " 篇")), " · "),
             text("checked ", "更新于 ") + checked.toLocaleString(locale, { ...(!sameDay && { month: "short", day: "numeric" }), hour: "numeric", minute: "2-digit" }), " · ", again(text("Check again", "重新检查"), day)),
           data.capped && text("arXiv cut off this list, so a few papers may be missing.", "arXiv 截断了此列表，可能缺少少量论文。"),
+          // Why the AI model didn't rate this day. The list is ranked without it.
+          settings.aiRanking && settings.personalized !== false && data.rankProblem,
           unwritten && h(React.Fragment, null, data.problem ? data.problem + " " : text("Some papers have no AI summary yet. ", "部分论文还没有 AI 摘要。"),
             h("button", { type: "button", className: "daText", onClick: () => summarizeDay(day) }, text("Write summaries", "生成摘要")))),
         !total ? nothing(day, data)
@@ -1595,7 +1701,8 @@ function Papers({ ui, view, depth, place, attempt, visible, checking, library, k
     const state = (name) => standing(people[name]), counted = (test) => authors.filter(test).length;
     const fresh = counted((name) => state(name) === "new"), unsure = counted((name) => state(name) === "check"), absent = counted((name) => people[name]?.state === "none");
     const to = (label) => h("button", { type: "button", className: "daText", onClick: () => openPeople(authors) }, label);
-    const who = tab !== "followed" ? null : matching ? h(React.Fragment, null, text("Matching people: " + matching.done + " of " + matching.total + ". ", "正在匹配作者：" + matching.done + " / " + matching.total + "。"), to(text("Show", "查看")))
+    const who = tab !== "followed" ? null : matching ? h(React.Fragment, null, progress(ui, matching), " ", to(text("Show", "查看")))
+      : background ? h(React.Fragment, null, inBackground(ui), " ", to(text("Show", "查看")))
       : fresh ? h(React.Fragment, null, text((fresh === 1 ? "1 name isn’t matched to a person yet, who" : fresh + " names aren’t matched to people yet, who") + " may sign in other ways too. ", fresh + " 个姓名尚未确认身份，可能还有其他署名。"), to(text("Match people…", "匹配作者…")))
       : unsure ? h(React.Fragment, null, text((unsure === 1 ? "1 name needs" : unsure + " names need") + " a look: it could be one of several people, or is spelled in another way. ", unsure + " 个姓名需要确认：可能对应多人，或有其他拼写。"), to(text("Check…", "确认…")))
       : absent ? h(React.Fragment, null, text("No paper on arXiv is signed with " + (absent === 1 ? "1 name" : absent + " names") + " you follow. ", "arXiv 上没有以你关注的 " + absent + " 个姓名署名的论文。"), to(text("Check the spelling…", "检查拼写…"))) : null;
@@ -1649,7 +1756,7 @@ function rememberedLayout() {
 }
 
 // For ui.test.mjs.
-export { addWords, arxivNumber, collectData, comesOut, corresponding, covers, cslPapers, distinct, excerpt, explanation, follower, holdsFigure, keywords, libraryTitles, loadExport, lookUp, nextWeekday, orcidIn, plain, profileIn, profiles, quoted, readExport, same, signers, standing, typeset };
+export { addWords, arxivNumber, collectData, comesOut, corresponding, covers, cslPapers, distinct, excerpt, explanation, follower, holdsFigure, keywords, libraryTitles, loadExport, lookUp, nextWeekday, orcidIn, plain, profileIn, profiles, quoted, readExport, same, schedulesFor, signers, standing, typeset, unlisted };
 
 export default function DailyArxiv({ React, gamma, state: given, navigation, locale, icons, visible }) {
   // Older versions kept one author in two spellings. The server counts them once.
@@ -1668,6 +1775,7 @@ export default function DailyArxiv({ React, gamma, state: given, navigation, loc
   const [over, setOver] = React.useState(null);   // the screen that covers this one: the library, or people by their names and categories
   const [matching, setMatching] = React.useState(null);
   const [unmatched, setUnmatched] = React.useState("");   // why the matching stopped
+  const [later, setLater] = React.useState(null);   // whom to look for once Google Scholar gives pages again, and when
   const [selected, select] = React.useState(navigation?.target || "");
   const [depth, setDepth] = React.useState(1);
   const [tab, setTab] = React.useState("feed");
@@ -1689,6 +1797,9 @@ export default function DailyArxiv({ React, gamma, state: given, navigation, loc
   const cache = React.useRef(new Map());
   const tail = React.useRef(Promise.resolve());
   const checking = refreshing || state.running;
+  // While the job that matches people runs, it keeps their names. One that Gamma stopped can leave them behind
+  // until the next job of Daily arXiv starts, which takes them away. An hour after ``started``, none runs anyway.
+  const background = state.running && view?.behind && Date.now() - Date.parse(view.behind.started) < 3600000 ? view.behind : null;
 
   // Choosing the same tab or day again starts at its top and repeats a read that failed.
   const openTab = (name) => { setTab(name); setDepth(1); setKept(new Map()); setDropped([]); reload(); };
@@ -1738,12 +1849,12 @@ export default function DailyArxiv({ React, gamma, state: given, navigation, loc
         if (data.papers.length) ++filled;
       }
       const shelves = await Promise.all(entries.filter(({ key }) => key.startsWith(SHELF)).map(read));
-      const [linked, titles] = await Promise.all([PEOPLE, TITLES].map((name) => entries.find(({ key }) => key === name)).map((entry) => entry && read(entry)));
+      const [linked, titles, behind] = await Promise.all([PEOPLE, TITLES, MATCHING].map((name) => entries.find(({ key }) => key === name)).map((entry) => entry && read(entry)));
       const lists = tab === "followed" ? (await Promise.all(days.map(async (entry) => ({ day: entry.key, data: await read(entry) })))).filter(({ data }) => data) : null;
       if (!current) return;
       const papers = shelves.flatMap((shelf) => shelf?.dataVersion === 1 ? Object.values(shelf.papers) : []);
       setView({ days: days.map(({ key }) => key).filter((day) => !empty.has(day)), editions, papers, lists, people: linked?.dataVersion === 1 ? linked.people : undefined,
-        titles: titles?.dataVersion === 1 ? titles.titles : undefined });
+        titles: titles?.dataVersion === 1 ? titles.titles : undefined, behind: behind?.started ? { started: behind.started, names: Array.isArray(behind.names) ? behind.names : [] } : null });
       setNotice("");
     }
     load().catch((err) => { if (current) setNotice(err.message); });
@@ -1784,8 +1895,9 @@ export default function DailyArxiv({ React, gamma, state: given, navigation, loc
     setChanges((list) => list.filter((other) => other !== change));
   }
 
-  // Finds out who some names are, a few at a time, while the reader does something else.
-  const matcher = React.useRef(0);
+  // Three searches: who somebody is, their Google Scholar profile, their photo.
+  // Each goes on, a few names at a time, while the reader does something else.
+  const matcher = React.useRef(0);   // Stop, or closing the tab, ends the search
   const stopMatching = () => { ++matcher.current; setMatching(null); };
   React.useEffect(() => stopMatching, []);
   const keepPeople = (found) => setView((prev) => {
@@ -1793,55 +1905,147 @@ export default function DailyArxiv({ React, gamma, state: given, navigation, loc
     for (const name of Object.keys(found)) if (!found[name]) delete people[name];
     return { ...prev, people };
   });
-  // ``more``: a ``profile`` the reader names, whether they ask ``again``, and ``categories`` that aren't saved yet.
-  async function look(names, { profile, again, categories } = {}) {
-    const send = () => gamma.backend.call("identify", { names, ...(profile && { profile }), ...(again && { again }), ...(categories?.length && { categories }), language: locale });
-    keepPeople(await send().catch((err) => { if (err.status !== 409) throw err; return send(); }));
+  // A follow or a like meanwhile makes the server start over, which is no reason to stop.
+  async function ask(name, args, going = () => true) {
+    for (let tries = 0; ; ++tries) {
+      try { return await gamma.backend.call(name, { ...args, language: locale }); } catch (err) { if (err.status !== 409 || tries > 4 || !going()) throw err; }
+    }
   }
-  const spoilt = React.useRef(new Set());   // names that stopped the search. They go last
-  async function match(all, categories) {
-    const mine = ++matcher.current, failed = [], names = [...all.filter((name) => !spoilt.current.has(name)), ...all.filter((name) => spoilt.current.has(name))];
+  // ``more``: a ``profile`` the reader names, whether they ask ``again``, and ``categories`` that aren't saved yet.
+  async function look(names, more, going) {
+    const found = await ask("identify", { names, ...more }, going);
+    keepPeople(found);
+    return found;
+  }
+  // Goes on until nobody is ``left``, or until Google wants a break of ``wait`` seconds.
+  async function scholars(names, { again, ...more }, going = () => true, tell = () => {}) {
+    let left = names, wait = 0;
+    for (let first = true; left.length && !wait && going(); first = false) {
+      tell(left, names.length - left.length);
+      const found = await ask("scholars", { names: left, ...more, ...(first && again && { again }) }, going);
+      keepPeople(found.people);
+      ({ left, wait } = found);
+    }
+    return { left, wait };
+  }
+  // Runs a search. The next one, or Stop, ends it. Gives back why it failed, "" if it got through, or null once it was ended.
+  // ``said`` stays on show: why the search before left names out, or what ``work`` gives back. ``own`` leaves the failure to the caller.
+  async function search(stage, total, work, said = "", own = false) {
+    const mine = ++matcher.current, going = () => matcher.current === mine;
     let reason = "";
-    // A follow or a like meanwhile makes this start over, which is no reason to stop.
-    const ask = async (batch, done) => {
-      setMatching({ names: batch, done, total: names.length });
-      for (let tries = 0; ; ++tries) {
-        try { return await look(batch, { categories }); } catch (err) { if (err.status !== 409 || tries > 4 || matcher.current !== mine) throw err; }
-      }
-    };
-    setUnmatched("");
-    try {
-      for (let done = 0; done < names.length && matcher.current === mine; done += 5) {
+    setUnmatched(said);
+    try { said = await work(going, (names, done) => { if (going()) setMatching({ stage, names, done, total }); }) || said; } catch (err) { reason = err.message; }
+    if (!going()) return null;
+    setUnmatched([said, !own && reason].filter(Boolean).join(" "));
+    setMatching(null);
+    return reason;
+  }
+  // The followed names as they are now, also in a timer set before.
+  const followedNow = React.useRef(state.settings.authors);
+  followedNow.current = state.settings.authors;
+  // Who waits for Google's break, unless the reader stopped following them meanwhile, here or elsewhere. Names not saved yet stay.
+  const waiting = (plan) => plan ? plan.names.filter((name) => followedNow.current.includes(name) || !plan.followed.includes(name)) : [];
+  // Gives back why it failed, and the plan for after Google's break. ``own``: the walk for one person, which those waiting already join after it.
+  async function searchScholar(names, more = {}, said = "", own = false) {
+    if (!own) setLater(null);
+    let rest = null;
+    const reason = await search("scholar", names.length, async (going, tell) => {
+      const { left, wait } = await scholars(names, more, going, tell);
+      if (!wait || !left.length || !going()) return;
+      rest = { names: left, more: { ...more, again: false }, at: Date.now() + wait * 1000, followed: state.settings.authors };
+      setLater((before) => own && before ? { ...before, names: [...new Set([...before.names, ...left])], at: rest.at, followed: [...new Set([...before.followed, ...rest.followed])] } : rest);
+    }, said, own);
+    return { reason, rest };
+  }
+  React.useEffect(() => {
+    if (!later || matching) return undefined;
+    const timer = setTimeout(() => {
+      const names = waiting(later);
+      if (names.length) searchScholar(names, later.more);
+      else setLater(null);
+    }, Math.max(0, later.at - Date.now()));
+    return () => clearTimeout(timer);
+  }, [later, !!matching]);
+  const spoilt = React.useRef(new Set());   // names that stopped the search. They go last
+  async function match(all, more) {
+    const names = [...all.filter((name) => !spoilt.current.has(name)), ...all.filter((name) => spoilt.current.has(name))], now = {}, failed = [];
+    let reason = "";
+    const why = () => reason && (failed.length ? text("Couldn’t look up " + failed.join(", ") + ". ", "无法查找 " + failed.join("、") + "。") : "") + reason;
+    const done = "" === await search("who", names.length, async (going, tell) => {
+      const one = async (batch, done) => { tell(batch, done); Object.assign(now, await look(batch, more, going)); };
+      for (let done = 0; done < names.length && going(); done += 5) {
         const batch = names.slice(done, done + 5);
-        try { await ask(batch, done); } catch (err) {
+        try { await one(batch, done); } catch (err) {
           // One name can spoil it for the others. When two in a row fail, nobody answers.
           let found = 0, lost = 0;
           for (const name of batch.length > 1 ? batch : []) {
-            if (matcher.current !== mine || !found && lost > 1) break;
-            try { await ask([name], done); ++found; } catch { ++lost; failed.push(name); spoilt.current.add(name); }
+            if (!going() || !found && lost > 1) break;
+            try { await one([name], done); ++found; } catch { ++lost; failed.push(name); spoilt.current.add(name); }
           }
           reason = err.message;
-          if (!found) break;
+          // A last name alone may fail by itself. Nobody answering stops what follows too.
+          if (batch.length === 1) failed.push(...batch);
+          else if (!found) throw new Error(why());
         }
       }
-    } finally {
-      if (matcher.current === mine) {
-        setUnmatched(reason && (failed.length ? text("Couldn’t look up " + failed.join(", ") + ". ", "无法查找 " + failed.join("、") + "。") : "") + reason);
-        setMatching(null);
-      }
-    }
+      return why();
+    });
+    const rest = names.filter((name) => now[name] && unlisted(now[name]));
+    // Those promised for after Google's break come along, and the names that failed stay on show.
+    if (done && rest.length) await searchScholar([...new Set([...rest, ...waiting(later)])], more, why());
   }
-  const act = { look, match, stop: stopMatching, link: async (name, person) => keepPeople(await call("link", { people: { [name]: person } })) };
-  const within = (categories) => ({ ...act, look: (names, more) => look(names, { ...more, categories }), match: (names) => match(names, categories) });
+  async function photos(names) {
+    await search("photo", names.length, async (going, tell) => {
+      // Stop shows at once, so a second press doesn't start another search while Gamma asks for the AI.
+      tell(names.slice(0, 3), 0);
+      await allowAi();
+      // Whom the server had no time for comes again at the end, once.
+      const left = [...names], late = new Set();
+      let bare = false;
+      for (let done = 0; left.length && going(); ) {
+        const batch = left.splice(0, 3);
+        tell(batch, done);
+        const { missed = [], withoutModel } = await photo(batch, {}, going);
+        const again = missed.filter((name) => !late.has(name));
+        again.forEach((name) => late.add(name));
+        left.push(...again);
+        done += batch.length - again.length;
+        bare ||= withoutModel;
+      }
+      return bare && text("Without your AI model, only a picture counts that is named like the person.", "未使用 AI 模型时，只能识别以作者姓名命名的图片。");
+    });
+  }
+  async function photo(names, more, going) {
+    const answer = await ask("photos", { names, ...more }, going);
+    keepPeople(answer.people);
+    if (answer.problem) throw new Error(answer.problem);
+    return answer;
+  }
+  const act = { stop: () => { stopMatching(); setLater(null); }, link: async (name, person) => keepPeople(await call("link", { people: { [name]: person } })), photos,
+    // ``link`` is a picture or website the reader names. An empty one removes the photo. Gives the whole answer, with ``missed`` and ``withoutModel``.
+    photo: async (name, link) => { if (link === undefined) await allowAi(); return photo([name], link === undefined ? {} : { link }); } };
+  const within = (categories) => {
+    const more = categories?.length ? { categories } : {};
+    // Pages for one person, as the search on show, with its Stop. The row says what stopped it.
+    const scholar = async (name) => {
+      const { reason, rest } = await searchScholar([name], { ...more, again: true }, "", true);
+      if (reason) throw new Error(reason);
+      if (rest) throw new Error(text("Google Scholar allows only a few pages at a time. The search goes on at " + ui.clock(rest.at) + ", while this tab is open.", "Google 学术每次只允许读取少量页面。保持此标签页打开，将于 " + ui.clock(rest.at) + " 继续查找。"));
+    };
+    return { ...act, scholar, look: (names, profile) => look(names, { ...more, ...profile }), match: (names) => match(names, more),
+      scholars: (names) => searchScholar(names, { ...more, again: names.every((name) => people?.[name]?.sought?.scholar) }),
+      // A search started meanwhile, or Stop, goes before the pages for this one.
+      find: async (name, again) => { const mine = matcher.current; if (unlisted((await look([name], { ...more, ...(again && { again }) }))[name]) && matcher.current === mine) await scholar(name); } };
+  };
 
   async function follow(name, remove) {
-    const running = state.running;
+    // New preferences stop a check that is on its way, which starts again. The background matching tries again by itself.
+    const restart = state.running && !background;
     setProblem("");
     if (remove && tab === "followed") setDropped((names) => [...names, name]);
     try {
       await queue(() => gamma.backend.call("follow", { authors: [name], remove }));
-      // New preferences stop a check that is on its way.
-      if (running) await refresh(null, "", true);
+      if (restart) await refresh(null, "", true);
     } catch (err) { setProblem(err.message); }
   }
 
@@ -1876,7 +2080,9 @@ export default function DailyArxiv({ React, gamma, state: given, navigation, loc
     const { asked, waiting } = choices.current;
     if (!ai || asked.has(paper.id)) return;
     asked.add(paper.id);
-    waiting.push({ day, paper, figures: figures.slice(0, 12) });
+    // The server takes 1,000 characters of each text into the day's list. The card shows a figure of the page whole.
+    const short = (value) => value.length > 1000 ? value.slice(0, 999) + "…" : value;
+    waiting.push({ day, paper, figures: figures.map(({ url, label, caption }) => ({ url, label: short(label), caption: short(caption) })) });
     clearTimeout(choices.current.timer);
     choices.current.timer = setTimeout(send, 1500);
   }
@@ -1901,8 +2107,8 @@ export default function DailyArxiv({ React, gamma, state: given, navigation, loc
   async function restore(data, everything) {
     setProblem("");
     try {
-      const { summaries, figures } = data.preferences;
-      if (summaries || figures === "ai") await allowAi();
+      const { summaries, figures, aiRanking, aiMatching } = data.preferences;
+      if (summaries || figures === "ai" || aiRanking || aiMatching) await allowAi();
       const unknown = await queue(() => loadExport(gamma, data, everything, locale));
       edit(false);
       reload();
@@ -1926,10 +2132,8 @@ export default function DailyArxiv({ React, gamma, state: given, navigation, loc
       await queue(async () => {
         if (config) {
           const { settings, daily, zone, revision, titles } = config;
-          const [hour, minute] = daily.split(":").map(Number);
-          const schedules = daily ? { refresh: [minute, hour, "*", "*", "*"].join(" ") } : {};
           await moveTitles(gamma, state.settings);
-          await gamma.configure({ settings, zone, schedules }, { revision });
+          await gamma.configure({ settings, zone, schedules: schedulesFor(daily, settings.matchDaily) }, { revision });
           // Only now, as the settings can be refused.
           if (titles) await gamma.backend.call("titles", { titles });
           saved = true;
@@ -1957,8 +2161,9 @@ export default function DailyArxiv({ React, gamma, state: given, navigation, loc
   const [minute, hour] = (state.schedules.refresh || "").split(" ");
   const daily = hour ? hour.padStart(2, "0") + ":" + minute.padStart(2, "0") : "";
   const first = !view?.editions.length;
-  // A new list is there before its summaries are.
-  const writing = !refreshing && state.settings.summaries && view?.editions.some(({ data }) => data.papers.some((paper) => !paper.summary))
+  // A new list is there before its summaries are. While the AI model rates its papers, the newest list says so.
+  const ranking = checking && !!view?.editions[0]?.data.ranking;
+  const writing = !refreshing && !ranking && state.settings.summaries && view?.editions.some(({ data }) => data.papers.some((paper) => !paper.summary))
     && Date.now() - Math.max(...view.editions.map(({ updated }) => Date.parse(updated) || 0)) < 60000;
   const openedTab = () => root.current.querySelector(".daTabs [aria-current]");
   const cover = (screen) => {
@@ -1980,7 +2185,7 @@ export default function DailyArxiv({ React, gamma, state: given, navigation, loc
       addPapers, people: people || {}, within, openPeople,
       onReload: () => setProblem(""), onDone: () => { edit(false); reload(); }, onCancel: first ? null : () => edit(false) });
   } else if (!first) {
-    body = h(Papers, { ui: cards, view: { ...view, daily, zone: state.zone }, depth, place, attempt, visible: visible && !over, checking, library, kept, dropped, settings: state.settings, about, matching, failed: !!notice, tab, setTab: openTab, addPapers, openPeople, layout, setLayout: chooseLayout,
+    body = h(Papers, { ui: cards, view: { ...view, daily, zone: state.zone }, depth, place, attempt, visible: visible && !over, checking, library, kept, dropped, settings: state.settings, about, matching, background, failed: !!notice, tab, setTab: openTab, addPapers, openPeople, layout, setLayout: chooseLayout,
       query, setQuery, mark, run: (day, stay, more) => refresh(null, day, stay, more), edit: () => edit(true), selectDay: openDay, older: () => setDepth(depth + 1),
       quote: gamma.chat.quote, importPdf: gamma.workspace.importPdf, saveOnAdd: state.settings.saveOnAdd, figures: state.settings.figures || "first", following, follow, choose,
       summarize: ai && summarize, summarizeDay: state.settings.summaries && summarizeDay });
@@ -1989,8 +2194,11 @@ export default function DailyArxiv({ React, gamma, state: given, navigation, loc
     (problem || notice) && h("div", { className: "daNote", role: "alert" }, problem || notice,
       (!view || notice && tab === "followed" && !view.lists) && h("button", { type: "button", className: "uiBtn sm", onClick: () => { setNotice(""); reload(); } }, text("Try again", "重试"))),
     (checking || (!view && !notice)) && h("div", { className: "daWorking", role: "status" }, h(icons.Refresh, { size: 14 }),
-      !checking ? text("Loading your papers…", "正在加载论文…") : writing ? text("Writing summaries…", "正在生成摘要…") : text("Checking arXiv…", "正在检查 arXiv…")),
-    over?.names && view && h(People, { ui, names: over.names, people: people || {}, matching, problem: unmatched, act: within(over.categories), close: () => setOver(null) }),
+      // Gamma runs one job at a time, so the matching is all that runs while it is on.
+      !checking ? text("Loading your papers…", "正在加载论文…") : background && !refreshing ? text("Matching followed authors in the background…", "正在后台匹配关注的作者…")
+      : ranking ? text("Your AI model is ranking the papers…", "你的 AI 模型正在为论文排序…")
+      : writing ? text("Writing summaries…", "正在生成摘要…") : text("Checking arXiv…", "正在检查 arXiv…")),
+    over?.names && view && h(People, { ui, names: over.names, people: people || {}, matching, background, later: later && { ...later, names: waiting(later) }, problem: unmatched, act: within(over.categories), close: () => setOver(null) }),
     over === "library" && view && h(Library, { ui, gamma, library, tried: tried.current, call, close: () => setOver(null), done: (count) => {
       gamma.showMessage(text(count === 1 ? "Saved 1 paper" : "Saved " + count + " papers", "已收藏 " + count + " 篇论文"));
       setOver(null);
