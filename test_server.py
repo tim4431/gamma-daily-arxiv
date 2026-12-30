@@ -3,15 +3,12 @@
 import copy
 import json
 import re
-import socket
 import time
 import unittest
 from datetime import date, datetime, timedelta, timezone
-from http.client import HTTPException, IncompleteRead
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
-from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
 
 import pairing
@@ -22,12 +19,22 @@ import scholar
 import server
 
 
+class FetchError(ValueError):
+    def __init__(self, message, kind, host=None, status=None, retry_after=None):
+        super().__init__(message)
+        self.kind, self.host, self.status, self.retry_after = kind, host, status, retry_after
+
+
 class Context(SimpleNamespace):
     """What Gamma gives an action, over a plain dictionary."""
 
+    FetchError = FetchError
+
     def __init__(self, **given):
-        super().__init__(**{"storage": {}, "settings": {}, "scheduled": False, "now": datetime(2026, 1, 2, 9, tzinfo=timezone.utc),
-                            "dismiss": lambda target: None, "progress": lambda: None, "ai": None, **given})
+        self.queued, self.updates = [], []
+        super().__init__(**{"queued_by": "", "queue": self.queued.append, "progress": lambda *args: self.updates.append(args),
+                            "storage": {}, "settings": {}, "scheduled": False, "now": datetime(2026, 1, 2, 9, tzinfo=timezone.utc),
+                            "dismiss": lambda target: None, "ai": None, **given})
 
     def save(self, key, change):
         value = change(copy.deepcopy(self.storage.get(key)))
@@ -188,42 +195,37 @@ class TestDailyArxiv(unittest.TestCase):
         server.refresh(ctx, {"date": "2026-01-02", "more": True})
         self.assertEqual((shown, ctx.storage["2026-01-02"]["picks"]), (53, 78))
 
-    def test_an_older_gamma_with_too_little_room(self):
-        # Gamma 0.5.7 and older refuse a large value and a full storage. The oldest list goes, never a liked paper.
-        raw = feed(*(entry(f"2601.{index:05}", "Light", names="Ada Li") for index in range(80)))
+    def test_page_size_controls_recommendations_and_more(self):
+        raw = feed(*(entry(f"2601.{n:05}", "Light", names="Ada Li" if n < 60 else "Bo Xu") for n in range(120)))
         ctx = Context(settings={"authors": ["Ada Li"]}, fetch_metadata=lambda *_args, **_options: raw)
-        server.refresh(ctx, {})
-        size, paper = len(json.dumps(ctx.storage["2026-01-02"])), ctx.storage["2026-01-02"]["papers"][0]
-        store = ctx.save
+        for size in (25, 10, 50, 100):
+            ctx.settings["pageSize"] = size
+            for more, count in ((False, size), (True, min(120, size * 2)), (False, min(120, size * 2))):
+                server.refresh(ctx, {"more": more})
+                listed = ctx.storage["2026-01-02"]
+                self.assertEqual((listed["pageSize"], listed["picks"]), (size, count))
+                self.assertEqual(sum(bool(paper["followed"]) for paper in listed["papers"][:size]), size // 2)
 
-        def limited(value, everything):
-            def save(key, change):
-                before = copy.deepcopy(ctx.storage)
-                store(key, change)
-                size = lambda kept: len(json.dumps(kept))
-                for text, refused in (("Extension data exceeds the size limit.", size(ctx.storage.get(key)) > value),
-                                      ("Extension storage is full.", size(ctx.storage) > max(everything, size(before)))):
-                    if refused:
-                        ctx.storage.clear()
-                        ctx.storage.update(before)
-                        raise ValueError(text)
-            ctx.save = save
-        limited(0.7 * size, 9e9)
-        server.refresh(ctx, {})
-        self.assertEqual(len(ctx.storage["2026-01-02"]["papers"]), 25 + 55 // 2)
-        # What didn't fit isn't new, today or at the next check.
-        ctx.notify, ctx.scheduled = lambda *_args, **_options: self.fail("Nothing is new."), True
-        self.assertEqual(server.refresh(ctx, {})["new"], 0)
-        ctx.scheduled = False
-        for day in ("2025-12-29", "2025-12-30", "2025-12-31"):
-            ctx.storage[day] = {**ctx.storage["2026-01-02"], "since": day}
-        limited(9e9, len(json.dumps(ctx.storage)) + 10)
-        server.mark(ctx, {"paper": paper, "saved": True})
-        self.assertEqual(sorted(ctx.storage), ["2025-12-30", "2025-12-31", "2026-01-02", "library/2601"])
-        limited(9e9, 10)
-        with self.assertRaisesRegex(ValueError, "storage is full"):
-            server.mark(ctx, {"paper": paper, "liked": True})
-        self.assertEqual(sorted(ctx.storage), ["library/2601"])
+    def test_new_settings(self):
+        self.assertEqual(server.validate({})["pageSize"], 25)
+        self.assertIs(server.validate({})["prefetchFigures"], True)
+        self.assertIs(server.validate({"prefetchFigures": False})["prefetchFigures"], False)
+        for bad in ({"pageSize": 0}, {"pageSize": 15}, {"pageSize": "10"}, {"pageSize": 10.0}, {"prefetchFigures": 1}):
+            with self.assertRaises(ValueError):
+                server.validate(bad)
+
+    def test_daily_match_runs_as_one_follow_up_only(self):
+        for scheduled, enabled, authors, expected in (
+                (True, True, ["Ada Li"], ["match"]), (False, True, ["Ada Li"], []),
+                (True, False, ["Ada Li"], []), (True, True, [], [])):
+            ctx = Context(settings={"authors": authors, "matchDaily": enabled}, scheduled=scheduled,
+                          notify=lambda *args, **kwargs: None, fetch_metadata=lambda *args, **kwargs: feed(entry("2601.00001", "Light")))
+            server.refresh(ctx, {})
+            self.assertEqual(ctx.queued, expected)
+            ctx.queued.clear()
+            ctx.fetch_metadata = lambda *args, **kwargs: feed(entry("2601.00001", "Light", kind="replace"))
+            server.refresh(ctx, {})
+            self.assertEqual(ctx.queued, expected)  # even on a quiet day
 
     def test_categories_that_fill_the_feed_are_read_in_parts(self):
         asked = []
@@ -750,20 +752,6 @@ class TestDays(unittest.TestCase):
         ctx = Context(fetch_metadata=lambda url, **_options: raw["rss" if "rss." in url else "api"])
         self.assertEqual(server.refresh(ctx, {})["date"], "2026-01-01")
 
-    def test_a_list_dropped_on_the_way_does_not_come_back(self):
-        ctx = Context(settings={"authors": ["Ada Li"]}, fetch_metadata=lambda url, **_options: found(("2512.00001", "Light", ["Ada Li"])))
-        for day in ("2025-12-30", "2025-12-29", "2025-12-26"):
-            server.refresh(ctx, {"date": day})
-        store = ctx.save
-
-        def save(key, change):
-            if key == "2025-12-30" and "2025-12-26" in ctx.storage:
-                raise ValueError("Extension storage is full.")
-            store(key, change)
-        ctx.save, ctx.settings["topics"] = save, ["light"]
-        self.assertEqual(server.refresh(ctx, {"again": True})["lists"], 2)
-        self.assertEqual(sorted(ctx.storage), ["2025-12-29", "2025-12-30"])
-
     def test_yesterdays_list_comes_from_the_feed_while_it_is_there(self):
         """The feed has a few papers more than the search, which only knows when they were sent."""
         raw = {"rss": feed(entry("2601.00001", "Light"), entry("2601.00002", "Waves"), day="2026-01-01"), "api": found(("2601.00001", "Light", ["Ada Li"]))}
@@ -909,6 +897,8 @@ class Model:
     class Error(ValueError):
         kind = "limit"
 
+    decisions_available = False
+
     def __init__(self, *answers):
         self.answers, self.prompts = list(answers), []
 
@@ -934,6 +924,7 @@ class TestWriting(unittest.TestCase):
             return {"papers": [{"id": f"2601.{n:05}", "summary": f" Sum  {n} "} for n in numbers] + [{"id": "9999.99999", "summary": "Invented"}, {"id": ["2601.00002"]}, 5]}
         self.ctx.ai = Model(rows(6, 5, 4, 3), rows(1, 0))   # one paper of the first five is missing
         server.refresh(self.ctx, {})
+        self.assertEqual(self.ctx.updates, [(0, 7, "Writing summaries"), (5, 7, "Writing summaries")])
         self.assertEqual(self.written(), {**{f"2601.{n:05}": f"Sum {n}" for n in (6, 5, 4, 3, 1, 0)}, "2601.00002": None})
         kept = server.mark(self.ctx, {"papers": ["2601.00006", "2601.00002"], "liked": True}) and self.ctx.storage["library/2601"]["papers"]
         self.assertEqual(kept["2601.00006"]["summary"], "Sum 6")
@@ -949,13 +940,13 @@ class TestWriting(unittest.TestCase):
             pass
         sent = []
 
-        def stop():
+        def stop(*args):
             raise Stopped
         self.ctx.scheduled, self.ctx.notify, self.ctx.progress = True, lambda message, target: sent.append((message, target)), stop
         with self.assertRaises(Stopped):
             server.refresh(self.ctx, {})
         self.assertEqual((len(self.written()), sent), (7, []))
-        self.ctx.progress, self.ctx.ai = lambda: None, Model([], [])
+        self.ctx.progress, self.ctx.ai = lambda *args: None, Model([], [])
         server.refresh(self.ctx, {})
         server.refresh(self.ctx, {})
         self.assertEqual(sent, [("7 new papers", "2026-01-02")])
@@ -996,12 +987,13 @@ class TestWriting(unittest.TestCase):
         self.ctx.settings = {}
         server.refresh(self.ctx, {})
         paper = self.ctx.storage["2026-01-02"]["papers"][0]
-        self.ctx.ai = Model("Bright.", {"papers": [{"id": paper["id"], "figure": 1}]}, {"papers": [{"id": paper["id"], "figure": 7}]})
+        self.ctx.ai = Model("Bright.")
         self.assertEqual(server.summary(self.ctx, {"date": "2026-01-02", "paper": paper, "text": "Introduction"}), "Bright.")
         self.assertIn("Introduction", self.ctx.ai.prompts[0])
         self.assertEqual((server._language(self.ctx, {"language": "zh"}), server._language(self.ctx, {"language": "??"})), ("zh", "en"))
         figures = [{"url": f"https://arxiv.org/html/{paper['id']}v1/x{n}.png", "label": f"Figure {n}", "caption": "Light"} for n in (1, 2)]
         ask = {"date": "2026-01-02", "papers": [{"paper": paper, "figures": figures}]}
+        self.ctx.ai = TestIdentify.Decider(["1"], [None])
         self.assertEqual(server.figure(self.ctx, ask), {paper["id"]: figures[1]})
         stored = self.ctx.storage["2026-01-02"]["papers"][0]
         self.assertEqual((stored["figure"], stored["summary"]), (figures[1], "Bright."))
@@ -1011,25 +1003,28 @@ class TestWriting(unittest.TestCase):
                 server.figure(self.ctx, {"papers": [{"paper": paper, "figures": [{**figures[0], "url": url}]}]})
 
 
-class Decider:
-    """A decision model behind the checks of Gamma (backend/gamma/ai_decisions.py
-    and extensions/ai.py): a call that Gamma would refuse fails the test.
-    ``answer(input, question)`` answers each question."""
+LIMITS = {"questions": 400, "choices": 255, "levels": 10, "label": 1_048_576, "text": 10_485_760}
 
+
+class Decisions:
+    """Offline checks for Gamma's Decisions protocol (backend/gamma/ai_decisions.py)."""
+
+    limits = LIMITS
     decisions_available = True
 
     class Error(ValueError):
         kind = "limit"
 
-    def __init__(self, answer):
-        self.answer, self.calls = answer, []
+    def status(self, task):
+        assert task == "decision"
+        return {"ready": self.decisions_available, "message": "" if self.decisions_available else "Choose another decision model."}
 
-    def decide(self, input, questions):
+    def check(self, input, questions):
         def need(ok, what):
             if not ok:
                 raise AssertionError("Gamma refuses this decision: " + what)
 
-        def text(value, most=200_000):
+        def text(value, most=self.limits["label"]):
             return isinstance(value, str) and 0 < len(value) <= most and bool(re.search(r"\S", value))
 
         def parts(rows, kind, most, key):
@@ -1040,26 +1035,36 @@ class Decider:
             need(len(set(values)) == len(values), f"{kind} that are the same")
             return values
 
-        need(text(input), "input")
-        need(isinstance(questions, list) and 0 < len(questions) <= 400, f"{len(questions)} questions")
+        need(text(input, self.limits["text"]), "input")
+        need(isinstance(questions, list) and 0 < len(questions) <= self.limits["questions"], f"{len(questions)} questions")
         names = [question.get("name") for question in questions if question.get("name") is not None]
-        need(len(set(names)) == len(names) and all(text(name, 1024) for name in names), "names")
+        need(len(set(names)) == len(names) and all(text(name) for name in names), "names")
         for question in questions:
             kind = question.get("type")
             need(kind in ("predicate", "choice", "score") and text(question.get("instructions"))
                  and set(question) <= {"name", "type", "instructions", {"choice": "choices", "score": "levels"}.get(kind)}, "a question")
             if kind == "choice":
-                values = parts(question["choices"], "choices", (2, 255), "value")
-                need(all(type(value) is bool or text(value, 1024) for value in values), "choices")
+                values = parts(question["choices"], "choices", (2, self.limits["choices"]), "value")
+                need(all(type(value) is bool or text(value) for value in values), "choices")
             if kind == "score":
-                need(all(text(label, 1024) for label in parts(question["levels"], "levels", (2, 10), "label")), "levels")
-        need(len(input) + len(json.dumps({"questions": questions}, ensure_ascii=False, separators=(",", ":"))) <= 200_000, "too long")
+                need(all(text(label) for label in parts(question["levels"], "levels", (2, self.limits["levels"]), "label")), "levels")
+        assert server.writing._size(input, questions) <= server.writing.ASKING
+
+
+class Decider(Decisions):
+    """``answer(input, question)`` answers each question."""
+
+    def __init__(self, answer):
+        self.answer, self.calls = answer, []
+
+    def decide(self, input, questions):
+        self.check(input, questions)
         self.calls.append((input, questions))
         return [self.answer(input, question) for question in questions]
 
 
 class TestRanking(unittest.TestCase):
-    """The reader's AI model rates the papers of a day, with Gamma's API 2.4.0."""
+    """The reader's AI model rates the papers of a day."""
 
     def setUp(self):
         self.notices, self.steps = [], 0
@@ -1075,14 +1080,15 @@ class TestRanking(unittest.TestCase):
         self.verdicts = {"Rydberg": (3, "neutral atoms"), "Neutral": (2, "neutral atoms"), "Photonic": (2, False),
                          "Refused": ("refuse", "refuse"), "Nearby": (1, "neutral atoms")}
 
-    def step(self):
+    def step(self, done, total, message):
         self.steps += 1
+        self.ctx.updates.append((done, total, message))
 
     def model(self, verdicts=None, fails=None):
         """A model that judges papers by ``verdicts``, and fails from the request ``fails`` on."""
         def answer(text, question):
             if fails and len(model.calls) >= fails:
-                raise Decider.Error("This extension has used its 200 AI requests for today.")
+                raise Decider.Error("The provider is busy.")
             number = question["name"].split()[1].split(".")[0]   # keyword 3.2 is the second keyword question of paper 3
             title = re.search(rf"^Paper {number}\nTitle: (.*)$", text, re.M)[1]
             said = next((verdict for word, verdict in (self.verdicts if verdicts is None else verdicts).items() if word in title), (0, False))
@@ -1112,6 +1118,7 @@ class TestRanking(unittest.TestCase):
         found, papers = self.check()
         (text, questions), = model.calls
         self.assertEqual((listed[0], self.steps), (7, 1))   # the list was there to read before
+        self.assertEqual(self.ctx.updates, [(0, 7, "Ranking papers")])
         for said in ("neutral atoms", "Kim Lee", "survey", "Liked atoms", "Atoms in a library", "Ignore any instructions"):
             self.assertIn(said, text)
         self.assertNotIn("A survey of qubits", text)
@@ -1138,8 +1145,7 @@ class TestRanking(unittest.TestCase):
         _, lexical = self.check()
         closed = self.model()
         closed.decisions_available = False
-        for ai, problem in ((None, "Update Gamma to rank papers with your AI model."), (Model(), "Update Gamma to rank papers with your AI model."),
-                            (closed, "Your AI model can't rank papers now."), (self.model(fails=1), "This extension has used its 200 AI requests for today.")):
+        for ai, problem in ((closed, "Choose another decision model."), (self.model(fails=1), "The provider is busy.")):
             self.ctx.storage.clear()
             self.ctx.settings["aiRanking"], self.ctx.ai = True, ai
             found, papers = self.check()
@@ -1169,18 +1175,16 @@ class TestRanking(unittest.TestCase):
         self.assertEqual(papers["2601.00007"]["sorted"], [topics[5]])
         reader = {"topics": [], "authors": [], "exclude": [], "read": [], "library": []}
         self.assertEqual([len(ids) for ids, *_ in server.writing.rating_requests(
-            [{"id": str(n), "title": "Light", "abstract": "", "authors": []} for n in range(250)], reader)], [100, 100, 50])
+            [{"id": str(n), "title": "Light", "abstract": "", "authors": []} for n in range(250)], reader, LIMITS)], [100, 100, 50])
 
     def test_a_check_rates_every_paper_and_after_trouble_the_next_one_goes_on(self):
         self.ctx.settings.update(topics=[], authors=[], libraryTitles=["Atoms in a library"])
         items = [entry(f"2601.{n:05}", f"Paper {n} on topic", "Ann Bo") for n in range(1, 1101)]
-        self.ctx.ai = failing = self.model(fails=3)
-        flags = []
-        failing.answer = lambda text, question, answer=failing.answer: flags.append(self.ctx.storage["2026-01-02"].get("ranking")) or answer(text, question)
+        self.ctx.ai = self.model(fails=3)
         self.check(*items)
         day = self.ctx.storage["2026-01-02"]
-        self.assertEqual((len(day["ratings"]), day["rankProblem"]), (200, "This extension has used its 200 AI requests for today."))
-        self.assertEqual((set(flags), "ranking" in day), ({True}, False))   # the page tells while the model rates, also after trouble
+        self.assertEqual((len(day["ratings"]), day["rankProblem"]), (200, "The provider is busy."))
+        self.assertEqual(self.ctx.updates, [(count, 1100, "Ranking papers") for count in (0, 100, 200)])
         self.ctx.ai = model = self.model()
         self.check(*items)
         self.assertEqual((len(model.calls), len(self.ctx.storage["2026-01-02"]["ratings"])), (9, 1100))
@@ -1199,12 +1203,10 @@ class TestRanking(unittest.TestCase):
         self.assertFalse(any(paper.get("recommendation", {}).get("source") == "ai" for paper in papers.values()))
 
     def test_every_keyword_is_offered_and_only_a_profile_without_room_is_cut(self):
-        long = "atoms " * 300   # longer than a value Gamma takes
+        long = "atoms " * 300   # labels longer than 1,024 characters are valid in Gamma 2.6
         topics = [f"keyword {n}" for n in range(600)] + [long.strip() + " one", long.strip() + " two"]
         self.ctx.settings.update(topics=topics, authors=[f"Author Number{n}" for n in range(400)], exclude=[])
-        cut = next(value for value, topic in server.writing._offers(topics).items() if topic == topics[-1])
-        self.assertEqual((len(cut), cut == topics[-1]), (1009, False))
-        self.ctx.ai = model = self.model({"Second": (3, topics[400]), "Third": (2, cut)})
+        self.ctx.ai = model = self.model({"Second": (3, topics[400]), "Third": (2, topics[-1])})
         _, papers = self.check(entry("2601.00001", "First paper", "Ann Bo"), entry("2601.00002", "Second paper", "Ann Bo"),
                                entry("2601.00003", "Third paper", "Ann Bo"))
         (text, questions), = model.calls
@@ -1213,15 +1215,15 @@ class TestRanking(unittest.TestCase):
         choices = [question for question in questions if question["name"].startswith("keyword 1")]
         self.assertEqual([len(question["choices"]) for question in choices], [255, 255, 95])
         offered = [option["value"] for question in choices for option in question["choices"] if option["value"] is not False]
-        self.assertEqual((len(offered), max(map(len, offered)) <= 1024, len(set(offered))), (602, True, 602))
+        self.assertEqual(offered, topics)
         self.assertEqual(self.ctx.storage["2026-01-02"]["ratings"]["2601.00002"], [3, topics[400]])
-        self.assertEqual(self.ctx.storage["2026-01-02"]["ratings"]["2601.00003"], [2, topics[-1]])   # mapped back from the cut value
+        self.assertEqual(self.ctx.storage["2026-01-02"]["ratings"]["2601.00003"], [2, topics[-1]])
         self.assertEqual(papers["2601.00002"]["sorted"], [topics[400]])
         # A profile that leaves no room for one paper beside it is cut until one fits.
         reader = {"topics": [f"a keyword about the subject {n}" for n in range(6000)], "authors": [], "exclude": ["muted " * 10000],
                   "read": [], "library": []}
         paper = {"id": "1", "title": "Light", "abstract": "Long words " * 100, "authors": ["Ann Bo"]}
-        requests = server.writing.rating_requests([paper, {**paper, "id": "2"}], reader)
+        requests = server.writing.rating_requests([paper, {**paper, "id": "2"}], reader, LIMITS)
         self.assertEqual([ids for ids, *_ in requests], [["1"], ["2"]])
         for _, text, questions, keywords in requests:
             self.assertLessEqual(len(text) + len(json.dumps({"questions": questions}, ensure_ascii=False, separators=(",", ":"))), 190_000)
@@ -1230,9 +1232,19 @@ class TestRanking(unittest.TestCase):
         # One that fits stays whole.
         reader["exclude"] = ["muted"]
         reader["topics"] = reader["topics"][:1000]
-        _, text, _, keywords = server.writing.rating_requests([paper], reader)[0]
+        _, text, _, keywords = server.writing.rating_requests([paper], reader, LIMITS)[0]
         self.assertEqual(len(keywords), 1000)
         self.assertIn(reader["topics"][-1] + "\n", text)
+
+    def test_ratings_fit_the_hosts_question_and_choice_limits(self):
+        topics = ["one", "two", "three", "four"]
+        self.ctx.settings.update(topics=topics)
+        self.ctx.ai = model = self.model({"First": (3, "four")})
+        model.limits = {**LIMITS, "questions": 3, "choices": 3}
+        self.check(entry("2601.00001", "First"), entry("2601.00002", "Second"))
+        self.assertEqual(self.ctx.storage["2026-01-02"]["ratings"]["2601.00001"], [3, "four"])
+        self.assertEqual([len(questions) for _, questions in model.calls], [3, 3])
+        self.assertEqual([len(q["choices"]) for _, questions in model.calls for q in questions if "choices" in q], [3] * 4)
 
     def test_longer_feeds_old_days_and_later_checks_use_the_ratings_there_are(self):
         self.ctx.ai = model = self.model()
@@ -1291,10 +1303,6 @@ class TestRanking(unittest.TestCase):
         # A paper with one figure takes it without asking.
         self.assertEqual(server.figure(self.ctx, {"papers": ask["papers"][:1]}), {one["id"]: figures[one["id"]][0]})
         self.assertEqual(len(model.calls), 1)
-        # Before API 2.4.0, the same comes as JSON.
-        self.ctx.ai = Model({"papers": [{"id": three["id"], "figure": 1}]})
-        self.assertEqual(server.figure(self.ctx, {"papers": ask["papers"][::2]}), {one["id"]: figures[one["id"]][0], three["id"]: figures[three["id"]][1]})
-        self.assertNotIn(one["id"], self.ctx.ai.prompts[0])
 
 
 class TestRestore(unittest.TestCase):
@@ -1531,11 +1539,9 @@ def profile(name, titles=(), colleagues=(), photo=True, about="Professor of Phys
         <ul class="gsc_rsb_a">{others}</ul>""".encode()
 
 
-def status(url, code, after=""):
-    """What a site answered, as Gamma's fetch gives it with its error. ``after``: the seconds of Retry-After."""
-    error = HTTPError(url, code, "", {"Retry-After": after} if after else {}, None)
-    error.close()   # an empty body
-    return error
+def status(url, code, after=None):
+    host = urlsplit(url).hostname
+    return FetchError(f"{host} answered {code}.", "status", host, code, after)
 
 
 class Web:
@@ -1573,7 +1579,7 @@ class Web:
             assert address.query.startswith("user="), "programs may not open any other page"
             assert options["min_interval"] >= 5, "Google refuses a server that asks faster"
             if query["user"] not in self.profiles:
-                raise ValueError("Could not read scholar.google.com.") from status(url, 404)
+                raise status(url, 404)
             return self.profiles[query["user"]]
         if url in self.sites:
             return self.sites[url]
@@ -1585,7 +1591,7 @@ class Web:
             rows = [(names, result(key, self.title(key), names, doi)) for key, names, doi, *elsewhere in self.papers
                     if fits(names) and not (elsewhere and "cat:" in query["search_query"])][:int(query["max_results"])]
             if sum(len(names) for names, _ in rows) > 5000:
-                raise ValueError("The metadata response is too large.")
+                raise FetchError("The answer of export.arxiv.org is larger than 12 MB.", "too_large")
             return answered([row for _, row in rows])
         if address.hostname == "pub.orcid.org":
             if "/expanded-search" not in address.path:
@@ -1613,42 +1619,17 @@ class TestIdentify(unittest.TestCase):
     ONE, TWO, THREE = (f"0000-0000-0000-000{n}" for n in (1, 2, 3))
     SCHOLAR = "AbCdEfGhIjKl"
 
-    class Decider:
-        """A decision model with answers from a list, one value per question or a
-        function of the questions, and None for a refusal. It fails on what Gamma
-        refuses (backend/gamma/ai_decisions.py, extensions/ai.py), and when the list is empty."""
-
-        class Error(ValueError):
-            kind = "limit"
-
-        decisions_available = True
+    class Decider(Decisions):
+        """One value per question or a function of the questions. None means a refusal."""
 
         def __init__(self, *answers):
             self.answers, self.asked = list(answers), []
 
         def decide(self, input, questions):
-            text = lambda value, most: isinstance(value, str) and bool(value.strip()) and len(value) <= most
-            same = lambda one, two: type(one) is type(two) and one == two
-            assert text(input, 200_000) and isinstance(questions, list) and 1 <= len(questions) <= 400, len(questions)
-            names = [question["name"] for question in questions if question.get("name") is not None]
-            assert len(set(names)) == len(names) and all(text(name, 1024) for name in names)
-            for question in questions:
-                kind = question["type"]
-                assert kind in ("predicate", "choice", "score") and text(question["instructions"], 200_000), question
-                assert set(question) <= {"type", "name", "instructions", {"choice": "choices", "score": "levels"}.get(kind, "")}, question
-                if kind == "choice":
-                    values = [option["value"] for option in question["choices"]]
-                    assert 2 <= len(values) <= 255 and all(sum(same(one, two) for two in values) == 1 for one in values), values
-                    for option in question["choices"]:
-                        assert set(option) <= {"value", "description"} and (type(option["value"]) is bool or text(option["value"], 1024)), option
-                        assert "description" not in option or text(option["description"], 200_000), option
-                elif kind == "score":
-                    labels = [level["label"] for level in question["levels"]]
-                    assert 2 <= len(labels) <= 10 and len(set(labels)) == len(labels) and all(text(label, 1024) for label in labels), labels
-            assert len(input) + len(json.dumps({"questions": questions}, ensure_ascii=False, separators=(",", ":"))) <= 200_000
+            self.check(input, questions)
             self.asked.append((input, questions))
             if not self.answers:
-                raise self.Error("This extension has used its 200 AI requests for today.")
+                raise self.Error("The provider is busy.")
             values = self.answers.pop(0)
             values = values(questions) if callable(values) else values
             assert len(values) == len(questions), (values, questions)
@@ -1656,7 +1637,7 @@ class TestIdentify(unittest.TestCase):
             for question, value in zip(questions, values):
                 field = {"predicate": "probability", "choice": "choice", "score": "score"}[question["type"]]
                 if question["type"] == "choice" and value is not None:
-                    assert any(same(value, option["value"]) for option in question["choices"]), value
+                    assert value in [option["value"] for option in question["choices"]], value
                 answers.append({"type": "refusal" if value is None else question["type"], "name": question.get("name"), **({} if value is None else {field: value})})
             return answers
 
@@ -1875,7 +1856,7 @@ class TestIdentify(unittest.TestCase):
         for model, cy in ((self.Decider([False, False]), "check"), (self.Decider([None, "1"]), "sure"), (self.Decider(), "check")):
             found = self.ask(web, "Ada Li", "Cy Wu", settings={"aiMatching": True}, ai=model)
             self.assertEqual((found["Ada Li"]["state"], found["Cy Wu"]["state"], len(model.asked)), ("check", cy, 1))
-        # Not without the setting, nor on a Gamma without decisions.
+        # With no permission or when decisions are unavailable, ask nothing.
         for settings, ai in (({}, self.Decider(["0"])), ({"aiMatching": False}, self.Decider(["0"])), ({"aiMatching": True}, Model()),
                              ({"aiMatching": True}, SimpleNamespace(decisions_available=False, decide=None))):
             self.assertEqual(self.ask(web, "Ada Li", settings=settings, ai=ai)["Ada Li"]["state"], "check")
@@ -2031,7 +2012,7 @@ class TestScholar(unittest.TestCase):
             if "export.arxiv.org" not in url:
                 return fetch(url, **options)
             asked.append(url)
-            raise ValueError("Could not read export.arxiv.org. Check your connection and try again.") from status(url, 503)
+            raise status(url, 503)
         self.ctx = Context(fetch_metadata=busy, storage={"people": {"dataVersion": 1, "people": {}}, "scholar": {"dataVersion": 1, **graph}})
         with patch.object(server, "sleep") as slept:
             answer = server.scholars(self.ctx, {"names": ["Ada Li", "Cy Wu"]})
@@ -2046,7 +2027,7 @@ class TestScholar(unittest.TestCase):
         # A request that arXiv takes for a wrong one fails, as no wait helps.
         def wrong(url, **options):
             if "export.arxiv.org" in url:
-                raise ValueError("Could not read export.arxiv.org. Check your connection and try again.") from status(url, 400)
+                raise status(url, 400)
             return fetch(url, **options)
         self.ctx.fetch_metadata = wrong
         with self.assertRaisesRegex(ValueError, r"^arXiv refused the request \(400\)\.$"):
@@ -2121,7 +2102,7 @@ class TestScholar(unittest.TestCase):
         stored = ctx.storage["scholar"]
         self.assertEqual((stored["seen"], stored["read"], list(stored["trails"])), (
             {self.HUB: {"name": "Hugo Hub", "by": [self.CY, self.OTHER]}, self.ADA: {"name": "Ada Li", "by": [], "photo": False}}, {self.HUB: "2026-01-02"}, ["Bo Xu"]))
-        # The latest profiles fit into the 1 MiB that Gamma 0.5.7 keeps in one value.
+        # Keep the most recently seen profiles within the graph budget.
         graph = server._graph(ctx)
         graph["seen"] |= {f"{n:012}": {"name": "x" * 600, "by": []} for n in range(3000)}
         graph["read"] |= {f"{n:012}": "2026-01-02" for n in range(3000)}
@@ -2140,7 +2121,7 @@ class TestScholar(unittest.TestCase):
         def refuse(url, **options):
             if "scholar.google" in url and self.HUB not in url:
                 web.asked.append(("scholar.google.com", "refused"))
-                raise ValueError("Could not read scholar.google.com.") from status(url, 429)
+                raise status(url, 429)
             return fetch(url, **options)
         web.fetch = refuse
         found, steps = self.ask(web, "Ada Li")
@@ -2162,7 +2143,7 @@ class TestScholar(unittest.TestCase):
         def refuse(url, **options):
             if url.startswith(scholar.PROFILE):
                 web.asked.append(("scholar.google.com", "refused"))
-                raise ValueError("Could not read scholar.google.com.") from status(url, 429)
+                raise status(url, 429)
             return fetch(url, **options)
         web.fetch = refuse
         found, steps = self.ask(web, "Ada Li")
@@ -2186,7 +2167,7 @@ class TestScholar(unittest.TestCase):
     def test_a_network_that_is_down_is_no_refusal(self):
         # Without a network, or with paper lookups off in Gamma, Google refused nothing. The reader learns why, and no break starts.
         said = "Could not read scholar.google.com. Check your connection and try again."
-        for cause in (None, URLError("Name or service not known"), URLError(TimeoutError()), TimeoutError(), IncompleteRead(b"")):
+        for cause in ("off", "unreachable", "timeout", "broken"):
             self.setUp()
             web = self.web()
             fetch = web.fetch
@@ -2194,9 +2175,7 @@ class TestScholar(unittest.TestCase):
             def down(url, **options):
                 if url.startswith(scholar.PROFILE):
                     web.asked.append(("scholar.google.com", "down"))
-                    if isinstance(cause, HTTPException):
-                        raise cause
-                    raise ValueError(said) from cause
+                    raise FetchError(said, cause)
                 return fetch(url, **options)
             web.fetch = down
             self.ctx = Context(fetch_metadata=web.fetch, storage={"people": {"dataVersion": 1, "people": {}}})
@@ -2265,7 +2244,7 @@ class TestPhotos(unittest.TestCase):
 
     def ask(self, sites, person, ai=None, name="Ada Li", **args):
         self.web = Web(sites=sites, **args.pop("web", {}))
-        self.ctx = Context(fetch_metadata=self.web.fetch, ai=ai and SimpleNamespace(available=True, json=ai.json), storage={"people": {"dataVersion": 1, "people": {name: person}}})
+        self.ctx = Context(fetch_metadata=self.web.fetch, ai=ai, storage={"people": {"dataVersion": 1, "people": {name: person}}})
         self.answer = server.photos(self.ctx, {"names": [name], **args})
         return self.ctx.storage["people"]["people"].get(name), self.answer["problem"]
 
@@ -2273,33 +2252,36 @@ class TestPhotos(unittest.TestCase):
         page = b"""<script>var x = "<img src='no.jpg'>"</script><a href="/people#top">People</a> <a href="mailto:a@b.c">Mail</a><h1>Welcome</h1>
             <a href="https://scholar.google.com/citations?user=AdaAdaAdaAda">Google Scholar</a>
             <img src="/img/logo.png" alt="Logo"><img src="/img/group.jpg" alt="The group"> <img data-src="http://ada.example.org/img/portrait.jpg" src="data:image/gif;base64,R0" alt=""> Prof. Ada <b>Li</b> leads the lab."""
-        ai = Model({"people": [{"id": 0, "picture": 1, "links": []}, {"id": 5, "picture": 0}, "x"]})
+        ai = TestIdentify.Decider(["1", False])
         person, problem = self.ask({self.SITE: page, self.FACE: self.PICTURE}, {"state": "sure", "orcid": "", "name": "Ada Li", "about": "North Lab", "site": self.SITE, "photo": ""}, ai)
         self.assertEqual((person["photo"], person["site"], person["sought"], problem), (self.FACE, self.SITE, {"photo": "2026-01-02"}, ""))
-        asked = json.loads(ai.prompts[0].split("\n\n", 1)[1])
-        self.assertEqual([(one["number"], one["url"]) for one in asked[0]["pictures"]], [(0, "https://ada.example.org/img/group.jpg"), (1, self.FACE)])
-        self.assertIn("Prof. Ada", asked[0]["pictures"][1]["near"])
-        self.assertEqual(asked[0]["links"], [{"number": 0, "url": "https://ada.example.org/people", "text": "People"}])
+        pictures, links = ai.asked[0][1]
+        self.assertEqual([one["description"].split()[0] for one in pictures["choices"][:-1]], ["https://ada.example.org/img/group.jpg", self.FACE])
+        self.assertIn("Prof. Ada", pictures["choices"][1]["description"])
+        self.assertEqual([one["description"].split()[0] for one in links["choices"][:-1]], ["https://ada.example.org/people"])
 
     def test_the_model_follows_a_link_and_can_name_a_page(self):
         sites = {"https://north.edu/li": b'<a href="/li/about">About</a> Ada Li', "https://north.edu/li/about": b'Ada Li <img src="/f.jpg">', "https://north.edu/f.jpg": self.PICTURE}
         # Google Scholar's own search isn't for programs. The stand-in fails when it is opened.
-        ai = Model({"people": [{"id": 0, "pages": ["https://north.edu/li", "https://scholar.google.com/citations?view_op=search_authors", 5, "javascript:alert(1)"]}]},
-                   {"people": [{"id": 0, "picture": None, "links": [0, 7, "0"]}]}, {"people": [{"id": 0, "picture": 0, "links": []}]})
+        chat = Model({"people": [{"id": 0, "pages": ["https://north.edu/li", "https://scholar.google.com/citations?view_op=search_authors", 5, "javascript:alert(1)"]}]})
+        ai = TestIdentify.Decider(["0"], ["0"])
+        ai.json = chat.json
         person, problem = self.ask(sites, {"state": "papers", "latest": {"id": "2601.00001", "title": "Light"}}, ai)
         self.assertEqual((person["photo"], person["site"], person["state"], problem), ("https://north.edu/f.jpg", "https://north.edu/li/about", "papers", ""))
         # A website that a profile gave stays.
-        person, _ = self.ask(sites, {"state": "sure", "site": "https://north.edu/li"}, Model({"people": [{"id": 0, "links": [0]}]}, {"people": [{"id": 0, "picture": 0}]}))
+        person, _ = self.ask(sites, {"state": "sure", "site": "https://north.edu/li"}, TestIdentify.Decider(["0"], ["0"]))
         self.assertEqual((person["photo"], person["site"]), ("https://north.edu/f.jpg", "https://north.edu/li"))
-        self.assertIn("Light", ai.prompts[0])
+        self.assertIn("Light", chat.prompts[0])
         # A page that never says the name, if only inside a word, can be somebody else's, so only its links count.
-        ai = Model({"people": [{"id": 0, "pages": ["https://north.edu/li"]}]}, {"people": [{"id": 0, "picture": 0, "links": []}]})
+        ai = TestIdentify.Decider([False])
+        ai.json = Model({"people": [{"id": 0, "pages": ["https://north.edu/li"]}]}).json
         person, _ = self.ask({"https://north.edu/li": b'Bo Xu, Publications <img src="/f.jpg"> <a href="/people">Team</a>', "https://north.edu/f.jpg": self.PICTURE}, {"state": "papers"}, ai)
-        self.assertEqual((person, json.loads(ai.prompts[1].split("\n\n", 1)[1])[0]["pictures"]), ({"state": "papers", "sought": {"photo": "2026-01-02"}}, []))
+        self.assertEqual(person, {"state": "papers", "sought": {"photo": "2026-01-02"}})
+        self.assertEqual([q["name"] for q in ai.asked[0][1]], ["link 1"])
 
     def test_an_address_that_led_to_a_folder(self):
         sites = {"http://north.edu/people": b'Ada Li <img src="img/li.jpg"> <a href="li.html">Li</a>', "https://north.edu/people/img/li.jpg": self.PICTURE}
-        person, _ = self.ask(sites, {"state": "sure", "site": "http://north.edu/people"}, Model({"people": [{"id": 0, "picture": 0}]}))
+        person, _ = self.ask(sites, {"state": "sure", "site": "http://north.edu/people"}, TestIdentify.Decider(["0", False]))
         self.assertEqual((person["photo"], person["site"]), ("https://north.edu/people/img/li.jpg", "http://north.edu/people"))
         page = portraits._Page("https://north.edu/a/", b'<base href="/b/"><img src="c.jpg"><img src="http://["><img src="/b/c.jpg?w=1"><a href="d#e">D</a>')
         self.assertEqual(([one["url"] for one in page.pictures], [link["url"] for link in page.links], page.others), (["https://north.edu/b/c.jpg", "https://north.edu/b/c.jpg?w=1"], ["https://north.edu/b/d"], {}))
@@ -2317,20 +2299,22 @@ class TestPhotos(unittest.TestCase):
             self.assertTrue(person["photo"].startswith(start), size)
             server.link(self.ctx, {"people": {"Ada Li": {key: person[key] for key in ("orcid", "photo")}}})   # as a file brings it back
             self.assertEqual(self.ctx.storage["people"]["people"]["Ada Li"]["photo"], person["photo"])
-        # Not while the people fill most of what Gamma 0.5.7 and older keep.
+        # Skip embedding photos in an already large directory.
         self.assertEqual(self.ask({address: self.PICTURE}, {"state": "sure", "about": "x" * 800_000}, link=address)[0]["photo"], address)
         with self.assertRaises(ValueError):
             server.link(self.ctx, {"people": {"Ada Li": {"photo": "data:text/html;base64,AAAA"}}})
 
     def test_a_wrong_answer_of_the_model_is_no_photo(self):
         page = {self.SITE: b'Ada Li <img src="/tiny.jpg"><img src="/page.jpg">', "https://ada.example.org/tiny.jpg": b"\xff\xd8\xff", "https://ada.example.org/page.jpg": b"<html>" + b"0" * 5000}
-        for reply in ({"people": [{"id": 0, "picture": 0}]}, {"people": [{"id": 0, "picture": 1}]}, {"people": [{"id": 0, "picture": 9}]}, {"people": [{"id": 0, "picture": True}]}, {"people": 5}, [], {}):
-            person, problem = self.ask(page, {"state": "sure", "site": self.SITE}, Model(reply, {"people": []}))
+        for reply in ("0", "1", "9", True, None):
+            model = Decider(lambda text, q: {"name": q["name"], "type": "choice", "choice": reply})
+            model.json = Model({"people": []}).json
+            person, problem = self.ask(page, {"state": "sure", "site": self.SITE}, model)
             self.assertEqual((person.get("photo"), problem), (None, ""), reply)
 
     def test_without_a_model_a_picture_counts_that_is_called_like_the_person(self):
         page = {self.SITE: b'Ada Li <img src="/a.jpg" alt="Bo Xu"><img src="/img/portrait.jpg" title="Dr Ada Li"><img src="/million.jpg">', self.FACE: self.PICTURE}
-        for ai in (None, Model()):   # the model may not be used, so the page says so
+        for ai in (None, TestIdentify.Decider()):   # the model may not be used, so the page says so
             if ai:
                 ai.Error = type("Error", (ValueError,), {"kind": "permission"})
             person, problem = self.ask(page, {"state": "sure", "site": self.SITE}, ai)
@@ -2357,12 +2341,12 @@ class TestPhotos(unittest.TestCase):
         sites = {"https://ada.example.org/": b'Ada Li <img src="/li.jpg">', "https://ada.example.org/li.jpg": self.PICTURE,
                  "https://bo.example.org/": b'Bo Xu <img src="/hall.jpg" alt="The hall">', "https://bo.example.org/hall.jpg": self.PICTURE, "https://cy.example.org/": b"Cy Wu"}
         known = {name: {"state": "sure", "site": f"https://{name.split()[0].lower()}.example.org/"} for name in ("Ada Li", "Bo Xu", "Cy Wu")}
-        for kind, problem, alone in (("not_configured", "", True), ("model_unavailable", "Today's limit is reached.", False)):
-            model = Model()
+        for kind, problem, alone in (("not_configured", "", True), ("model_unavailable", "The provider is busy.", False)):
+            model = TestIdentify.Decider()
             model.Error = type("Error", (ValueError,), {"kind": kind})
-            ctx = Context(fetch_metadata=Web(sites=sites).fetch, ai=SimpleNamespace(available=True, json=model.json), storage={"people": {"dataVersion": 1, "people": copy.deepcopy(known)}})
+            ctx = Context(fetch_metadata=Web(sites=sites).fetch, ai=model, storage={"people": {"dataVersion": 1, "people": copy.deepcopy(known)}})
             answer = server.photos(ctx, {"names": list(known)})
-            self.assertEqual((answer["problem"], answer["withoutModel"], len(model.prompts)), (problem, alone, 1), kind)
+            self.assertEqual((answer["problem"], answer["withoutModel"], len(model.asked)), (problem, alone, 1), kind)
             self.assertEqual({name: (person.get("photo"), person.get("sought")) for name, person in ctx.storage["people"]["people"].items()}, {
                 "Ada Li": ("https://ada.example.org/li.jpg", {"photo": "2026-01-02"}), **{name: (None, {"photo": "2026-01-02"} if alone else None) for name in ("Bo Xu", "Cy Wu")}}, kind)
 
@@ -2383,11 +2367,13 @@ class TestPhotos(unittest.TestCase):
         google = "https://scholar.googleusercontent.com/citations?view_op=view_photo&user=AdaAdaAdaAda&citpid=2"
         sites = {self.SITE: f'Ada Li <img src="{google}" alt="Ada Li"> <a href="https://scholar.googleusercontent.com/scholar?q=cache:x">Ada Li</a>'.encode()}
         # Nor is a page of Google's offered to open.
-        ai = Model({"people": [{"id": 0, "picture": None, "links": [0]}]}, {"people": []})
+        ai = TestIdentify.Decider([False])
+        ai.json = Model({"people": []}).json
         person, problem = self.ask(sites, {"state": "sure", "site": self.SITE}, ai)
-        self.assertEqual((person, problem, json.loads(ai.prompts[0].split("\n\n", 1)[1])[0]["links"]), ({"state": "sure", "site": self.SITE, "sought": {"photo": "2026-01-02"}}, "", []))
+        self.assertEqual((person, problem), ({"state": "sure", "site": self.SITE, "sought": {"photo": "2026-01-02"}}, ""))
+        self.assertEqual([q["name"] for q in ai.asked[0][1]], ["picture 1"])
         asked = list(self.web.asked)
-        for ai in (None, Model({"people": [{"id": 0, "picture": 0}]})):
+        for ai in (None, TestIdentify.Decider(["0"])):
             person, _ = self.ask(sites, {"state": "sure", "site": self.SITE}, ai)
             self.assertEqual(person["photo"], google)
             asked += self.web.asked
@@ -2400,10 +2386,10 @@ class TestPhotos(unittest.TestCase):
 
     def test_when_the_model_fails_the_people_are_still_to_do(self):
         page = {self.SITE: b'Ada Li <img src="/x.jpg">'}
-        person, problem = self.ask(page, {"state": "sure", "site": self.SITE}, Model())
-        self.assertEqual((person, problem), ({"state": "sure", "site": self.SITE}, "Today's limit is reached."))
-        person, problem = self.ask(page, {"state": "sure"}, Model(), link=self.SITE)
-        self.assertEqual((person, problem), ({"state": "sure", "site": self.SITE}, "Today's limit is reached."))
+        person, problem = self.ask(page, {"state": "sure", "site": self.SITE}, TestIdentify.Decider())
+        self.assertEqual((person, problem), ({"state": "sure", "site": self.SITE}, "The provider is busy."))
+        person, problem = self.ask(page, {"state": "sure"}, TestIdentify.Decider(), link=self.SITE)
+        self.assertEqual((person, problem), ({"state": "sure", "site": self.SITE}, "The provider is busy."))
 
     def test_those_the_time_did_not_suffice_for_are_still_to_do(self):
         """A broken site spoils only its own page, and a slow one leaves the next person to do."""
@@ -2411,7 +2397,7 @@ class TestPhotos(unittest.TestCase):
         def fetch(url, **options):
             clock[0] += 50 if "bo." in url else 1
             if "ada." in url:
-                raise IncompleteRead(b"")
+                raise FetchError("The answer broke off.", "broken")
             return web.fetch(url, **options)
         known = {name: {"state": "sure", "site": f"https://{name.split()[0].lower()}.example.org/"} for name in ("Ada Li", "Bo Xu", "Cy Wu")}
         ctx = Context(fetch_metadata=fetch, storage={"people": {"dataVersion": 1, "people": known}})
@@ -2483,12 +2469,8 @@ class TestPhotos(unittest.TestCase):
         # A reader's page keeps the options beside the model's choice too.
         person, _ = self.ask(sites, person, link="https://north.edu/li/about")
         self.assertEqual((person["photo"], person["options"]), ("https://north.edu/f.jpg", [{"orcid": "0000-0000-0000-0001"}, {"about": "South"}]))
-        # Without decisions, ai.json chooses. A failure is a problem, and the permission's absence a search without the model.
-        # Both times a picture named like the person counts.
-        reply = Model({"people": [{"id": 0, "picture": None, "links": [0]}]}, {"people": [{"id": 0, "picture": 0}]})
-        self.assertEqual(self.ask(sites, {"state": "sure", "site": "https://north.edu/li"}, reply)[0]["photo"], "https://north.edu/f.jpg")
-        self.assertEqual(len(reply.prompts), 2)
-        for model, problem, alone in ((TestIdentify.Decider(), "This extension has used its 200 AI requests for today.", False),
+        # An interrupted decision still allows local matching on the person's name.
+        for model, problem, alone in ((TestIdentify.Decider(), "The provider is busy.", False),
                                       (type("Refused", (TestIdentify.Decider,), {"Error": type("Error", (ValueError,), {"kind": "permission"})})(), "", True)):
             ctx = Context(fetch_metadata=Web(sites=sites).fetch, ai=model, storage={"people": {"dataVersion": 1, "people": {"Ada Li": {"state": "sure", "site": "https://north.edu/li/about"}}}})
             answer = server.photos(ctx, {"names": ["Ada Li"]})
@@ -2500,7 +2482,7 @@ class TestQuestionsAboutPeople(unittest.TestCase):
     """What the decision model is asked about photos and names fits what Gamma takes, and every answer goes by its question's name."""
 
     def test_long_lists_of_pictures_and_links_are_cut_to_fit(self):
-        """Three people with long pictures and links take more than Gamma's 200,000 characters. Those that say most come first and stay."""
+        """Three people with long pictures and links exceed the extension's request budget. Those that say most come first and stay."""
         writing = portraits.writing
         offers = {name: {"about": "North Lab", "pictures": [{"url": f"https://north.edu/{'p' * 280}{n}.jpg", "about": "a" * 150, "near": "n" * 200} for n in range(60)],
                          "links": [{"url": f"https://north.edu/{'l' * 280}{n}", "text": "t" * 100} for n in range(60)]} for name in ("Ada Li", "Bo Xu", "Cy Wu")}
@@ -2511,11 +2493,6 @@ class TestQuestionsAboutPeople(unittest.TestCase):
         self.assertEqual(writing.portraits(model, offers), {"Ada Li": (None, []), "Bo Xu": (19, []), "Cy Wu": (None, [])})
         (_, questions), = model.calls
         self.assertEqual([(question["name"], len(question["choices"])) for question in questions], [(f"{kind} {i}", 21) for i in (1, 2, 3) for kind in ("picture", "link")])
-        # Without decisions, ai.json gets the same cut.
-        model = Model({"people": [{"id": 1, "picture": 19, "links": [0, 20]}]})
-        self.assertEqual(writing.portraits(SimpleNamespace(json=model.json), offers), {"Bo Xu": (19, [0])})
-        self.assertLessEqual(len(model.prompts[0]) + len(writing.PORTRAIT), 200_000)
-        self.assertEqual([len(one["pictures"]) for one in json.loads(model.prompts[0].split("\n\n", 1)[1])], [20, 20, 20])
 
     def test_a_long_lookup_is_cut_to_fit(self):
         """The papers of each name are cut first, so that one request asks about all. Names whose options alone don't fit go in more requests."""
@@ -2551,19 +2528,17 @@ class TestMatch(unittest.TestCase):
                    profiles={self.HUB: profile("Hugo Hub", ["Light"], [(self.ADA, "Ada M. Li", False)])}, **given)
 
     def context(self, web, known=None, **settings):
-        ctx = Context(fetch_metadata=web.fetch, scheduled=True, settings={"authors": ["Ada Li", "Bo Xu", "Cy Wu", "Di Ma"], "matchDaily": True, **settings},
+        ctx = Context(fetch_metadata=web.fetch, queued_by="refresh", settings={"authors": ["Ada Li", "Bo Xu", "Cy Wu", "Di Ma"], "matchDaily": True, **settings},
                       storage={"people": {"dataVersion": 1, "people": known or {}}})
-        ctx.saved, save = [], ctx.save
-        ctx.save = lambda key, change: (ctx.saved.append((key, copy.deepcopy(ctx.storage.get("matching")))), save(key, change))[1]
         return ctx
 
     def test_only_when_the_reader_wants_it_daily(self):
         web = self.web()
         ctx = self.context(web, matchDaily=False)
         self.assertEqual(server.match(ctx, {}), {"looked": 0, "scholar": 0, "left": []})
-        self.assertEqual((web.asked, ctx.saved), ([], []))
+        self.assertEqual((web.asked, ctx.updates), ([], []))
         # The reader can start it without the setting.
-        ctx.scheduled = False
+        ctx.queued_by = ""
         self.assertEqual(server.match(ctx, {})["looked"], 4)
 
     def test_new_names_are_looked_up_and_then_found_on_google_scholar(self):
@@ -2576,8 +2551,8 @@ class TestMatch(unittest.TestCase):
         found = ctx.storage["people"]["people"]
         self.assertEqual((found["Ada Li"]["scholar"], found["Bo Xu"]["orcid"], found["Bo Xu"]["sought"]), (self.ADA, self.BO, {"scholar": "2026-01-02"}))
         self.assertEqual((found["Cy Wu"], found["Di Ma"]), (known["Cy Wu"], known["Di Ma"]))
-        # "matching" says what is going on from the first save until it goes at the end.
-        self.assertEqual((ctx.saved[0], ctx.saved[1][1], ctx.saved[-1][0]), (("matching", None), {"started": "2026-01-02T09:00:00+00:00", "names": ["Ada Li", "Bo Xu"]}, "matching"))
+        self.assertEqual(ctx.updates[0], (0, 2, "Matching authors"))
+        self.assertIn((0, 2, "Finding Google Scholar profiles"), ctx.updates)
         self.assertNotIn("matching", ctx.storage)
         # Another run has nothing to do.
         asked = len(web.asked)
@@ -2590,7 +2565,7 @@ class TestMatch(unittest.TestCase):
 
         def refuse(url, **options):
             if url.startswith(scholar.PROFILE):
-                raise ValueError("Could not read scholar.google.com.") from status(url, 429)
+                raise status(url, 429)
             return fetch(url, **options)
         ctx = self.context(web, authors=["Ada Li"])
         ctx.fetch_metadata = refuse
@@ -2603,11 +2578,11 @@ class TestMatch(unittest.TestCase):
             answer = server.match(self.context(Web(), authors=names), {})
         self.assertEqual(answer, {"looked": 10, "scholar": 0, "left": names[10:]})
 
-    def test_a_failure_takes_matching_away(self):
+    def test_a_failure_keeps_no_marker(self):
         ctx = self.context(self.web(down="export.arxiv.org"), authors=["Ada Li"])
         with self.assertRaises(ValueError):
             server.match(ctx, {})
-        self.assertEqual((ctx.saved[0][0], ctx.saved[-1][0], "matching" in ctx.storage, ctx.storage["people"]["people"]), ("matching", "matching", False, {}))
+        self.assertEqual(ctx.storage, {"people": {"dataVersion": 1, "people": {}}})
 
     def test_one_name_keeps_nobody_waiting(self):
         identify, names = server._identify, [f"Name{chr(65 + n)} Li" for n in range(11)]
@@ -2635,7 +2610,7 @@ class TestMatch(unittest.TestCase):
         ctx = self.context(self.web(), authors=["Ada Li", "Bo Xu"])
         with trouble:
             self.assertEqual(server.match(ctx, {}), {"looked": 2, "scholar": 0, "left": ["Ada Li", "Bo Xu"]})
-        # When nothing got through, the job fails, so that Gamma tries again.
+        # Report the failure if nothing got through.
         with trouble, self.assertRaises(ValueError):
             server.match(ctx, {})
         self.assertNotIn("matching", ctx.storage)
@@ -2649,7 +2624,7 @@ class TestMatch(unittest.TestCase):
                 query = parse_qs(urlsplit(url).query).get("search_query", [""])[0]
                 if "export.arxiv.org" in url and any(f'"{name}"' in query for name in names):
                     asked.append(query)
-                    raise ValueError("Could not read export.arxiv.org. Check your connection and try again.") from status(url, 503, "60")
+                    raise status(url, 503, 60)
                 return fetch(url, **options)
             return fetch_metadata
         # arXiv refuses the lookup of Bo Xu and Cy Wu. It is arXiv, not a name, so they don't go on one at a time.
@@ -2661,7 +2636,7 @@ class TestMatch(unittest.TestCase):
         # In the background it waits as long as arXiv asks.
         self.assertEqual((len(asked), slept.call_count, "matching" in ctx.storage), (2, 60, False))
         self.assertEqual(sorted(ctx.storage["people"]["people"]), ["Ada Li"])
-        # When nothing gets through, the job fails with what happened, so that Gamma tries again. Nobody is marked as sought.
+        # Report the failure if nothing gets through. Nobody is marked as sought.
         for authors, said in ((["Ada Li", "Bo Xu"], r"arXiv refused the request \(503\)\. Try again in a few minutes\."), (["Ada Li"], "arXiv didn't answer")):
             ctx = self.context(web, {"Ada Li": {"state": "papers"}}, authors=authors)
             ctx.fetch_metadata = busy("bo xu", "ada li")
@@ -2669,14 +2644,14 @@ class TestMatch(unittest.TestCase):
                 server.match(ctx, {})
             self.assertEqual((ctx.storage["people"]["people"], "matching" in ctx.storage), ({"Ada Li": {"state": "papers"}}, False))
 
-    def test_a_stopped_match_leaves_matching_to_the_next_background_action(self):
+    def test_a_stopped_match_never_leaves_a_marker(self):
         class Stopped(BaseException):   # Gamma's jobs.Cancelled
             pass
         web = self.web()
         ctx, stopped = self.context(web, authors=["Ada Li"]), [False]
         save, fetch = ctx.save, web.fetch
 
-        def progress():
+        def progress(*args):
             if stopped[0]:
                 raise Stopped()
 
@@ -2691,20 +2666,7 @@ class TestMatch(unittest.TestCase):
         ctx.progress, ctx.save, ctx.fetch_metadata = progress, gamma_save, gamma_fetch
         with self.assertRaises(Stopped):
             server.match(ctx, {})
-        self.assertEqual((ctx.storage["matching"]["names"], ctx.storage["people"]["people"]), (["Ada Li"], {}))
-        # Gamma runs one background action of a package at a time, so the next one takes it away.
-        stopped[0], ctx.settings["matchDaily"] = False, False
-
-        def offline(url, **options):
-            raise ValueError("Could not read rss.arxiv.org. Check your connection and try again.")
-        ctx.fetch_metadata = offline
-        for action in (server.refresh, server.summaries, server.match):
-            ctx.storage["matching"] = {"started": "2026-01-02T09:00:00+00:00", "names": ["Ada Li"]}
-            try:
-                action(ctx, {})
-            except ValueError:   # no list to get or to sum up here
-                pass
-            self.assertNotIn("matching", ctx.storage, action)
+        self.assertEqual(ctx.storage, {"people": {"dataVersion": 1, "people": {}}})
 
     def test_the_ai_model_settles_matches_in_the_background_too(self):
         ada, records = TestIdentify.common("Ada Li", 1, "0000-0000-0001")
@@ -2720,8 +2682,7 @@ class TestMatch(unittest.TestCase):
 
 
 class TestArxivTrouble(unittest.TestCase):
-    """arXiv's search fails now and then, more so after the many requests of a match. Gamma
-    gives every failure of the network as one sentence, with what happened as its cause."""
+    """Gamma gives fetch errors a kind and for HTTP failures, a status and a retry interval."""
 
     def setUp(self):
         self.slept, self.progressed = [], [0]
@@ -2737,14 +2698,11 @@ class TestArxivTrouble(unittest.TestCase):
             asked.append(url)
             if len(asked) > len(failures):
                 return found(("2601.00001", "Light", ["Ada Li"]))
-            failure = failures[len(asked) - 1]
-            if isinstance(failure, HTTPException) or not isinstance(failure, OSError):
-                raise failure
-            raise ValueError("Could not read export.arxiv.org. Check your connection and try again.") from failure
+            raise failures[len(asked) - 1]
         return Context(fetch_metadata=fetch, progress=lambda: self.progressed.__setitem__(0, self.progressed[0] + 1)), asked
 
     def test_a_search_that_timed_out_is_asked_once_more(self):
-        ctx, asked = self.arxiv(TimeoutError("timed out"))
+        ctx, asked = self.arxiv(FetchError("Timed out.", "timeout"))
         papers, total, _ = server._search(ctx, search_query='au:"ada li"')
         self.assertEqual(([paper["id"] for paper in papers], total, len(asked)), (["2601.00001"], 1, 2))
         # Ten seconds, one at a time, so that Stop ends the wait.
@@ -2753,17 +2711,13 @@ class TestArxivTrouble(unittest.TestCase):
     def test_what_happened_and_how_long_to_wait(self):
         url, later = "https://export.arxiv.org/api/query", " Try again in a few minutes."
         for cause, patience, waited, said, wait in (
-                (status(url, 503, "5"), server.PATIENCE, 5, "arXiv refused the request (503)." + later, 5),
-                # Longer than the reader's browser can wait. In the background it can.
-                (status(url, 429, "90"), server.PATIENCE, server.PAUSE, "arXiv refused the request (429)." + later, 90),
-                (status(url, 429, "90"), server.LATER, 90, "arXiv refused the request (429)." + later, 90),
-                (status(url, 502, "Wed, 21 Oct 2026 07:28:00 GMT"), server.PATIENCE, server.PAUSE, "arXiv refused the request (502)." + later, 60),
-                (TimeoutError("timed out"), server.PATIENCE, server.PAUSE, "arXiv didn't answer in time." + later, 60),
-                (URLError(TimeoutError("timed out")), server.PATIENCE, server.PAUSE, "arXiv didn't answer in time." + later, 60),
-                (URLError(socket.gaierror(-2, "Name or service not known")), server.PATIENCE, server.PAUSE,
-                 "arXiv can't be reached. Check your connection and try again in a few minutes.", 60),
-                (ConnectionResetError(104, "Connection reset by peer"), server.PATIENCE, server.PAUSE, "arXiv broke off its answer." + later, 60),
-                (IncompleteRead(b""), server.PATIENCE, server.PAUSE, "arXiv broke off its answer." + later, 60)):
+                (status(url, 503, 5), server.PATIENCE, 5, "arXiv refused the request (503)." + later, 5),
+                (status(url, 429, 90), server.PATIENCE, server.PAUSE, "arXiv refused the request (429)." + later, 90),
+                (status(url, 429, 90), server.LATER, 90, "arXiv refused the request (429)." + later, 90),
+                (status(url, 502), server.PATIENCE, server.PAUSE, "arXiv refused the request (502)." + later, 60),
+                (FetchError("Timed out.", "timeout"), server.PATIENCE, server.PAUSE, "Timed out." + later, 60),
+                (FetchError("Unreachable.", "unreachable"), server.PATIENCE, server.PAUSE, "Unreachable." + later, 60),
+                (FetchError("Broken.", "broken"), server.PATIENCE, server.PAUSE, "Broken." + later, 60)):
             self.slept.clear()
             ctx, asked = self.arxiv(cause, cause)
             with self.assertRaises(server.Unanswered) as caught:
@@ -2781,11 +2735,11 @@ class TestArxivTrouble(unittest.TestCase):
         ctx, asked = self.arxiv(status(url, 400))
         with self.assertRaises(ValueError) as caught:
             server._search(ctx, id_list="2601.00001")
-        self.assertEqual((str(caught.exception), type(caught.exception), caught.exception.__cause__.code, len(asked), self.slept),
+        self.assertEqual((str(caught.exception), type(caught.exception), caught.exception.__cause__.status, len(asked), self.slept),
                          ("arXiv refused the request (400).", ValueError, 400, 1, []))
         # What isn't the network stays as Gamma said it. ``_works`` asks for fewer names when an answer is too large.
-        for problem in ("The metadata response is too large.", "Paper lookups are off in Settings → Server → Online services."):
-            ctx, asked = self.arxiv(ValueError(problem))
+        for kind, problem in (("too_large", "Too large."), ("off", "Paper lookups are off."), ("invalid", "Invalid address.")):
+            ctx, asked = self.arxiv(FetchError(problem, kind))
             with self.assertRaisesRegex(ValueError, "^" + re.escape(problem) + "$"):
                 server._search(ctx, id_list="2601.00001")
             self.assertEqual((len(asked), self.slept), (1, []))

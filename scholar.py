@@ -130,7 +130,7 @@ def pace():
 
 def gone(exc):
     """Whether Google said that there is no such profile."""
-    return getattr(exc.__cause__, "code", None) in (404, 410)
+    return getattr(exc, "status", None) in (404, 410)
 
 
 class Unusable(ValueError):
@@ -140,7 +140,7 @@ class Unusable(ValueError):
 def refused(exc):
     """Whether Google turned the page down, by its answer or with a page that isn't a profile. A network that is
     down, an answer that broke off or paper lookups that are off in Gamma are no refusal, and start no break."""
-    return isinstance(exc, Unusable) or getattr(exc.__cause__, "code", None) not in (None, 404, 410)
+    return isinstance(exc, Unusable) or getattr(exc, "status", None) not in (None, 404, 410)
 
 
 def read(uid, web):

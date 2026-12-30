@@ -101,7 +101,7 @@ def _works(names, web, categories):
                                             sortBy="submittedDate", sortOrder="descending")
         except ValueError as exc:
             # Each paper of a huge collaboration comes with thousands of names.
-            if "too large" not in str(exc) or len(some) == 1 and most < 5:
+            if getattr(exc, "kind", None) != "too_large" or len(some) == 1 and most < 5:
                 raise
             for part in (some[:len(some) // 2], some[len(some) // 2:]) if len(some) > 1 else (some,):
                 ask(part, within, most if len(some) > 1 else most // 5)
@@ -144,7 +144,7 @@ def _spellings(name, own, web, categories):
         papers, _, dois = web.arxiv(search_query=f'au:"{_forms(name)[0].split()[-1]}"' + _within(categories),
                                     max_results=300, sortBy="submittedDate", sortOrder="descending")
     except ValueError as exc:
-        if "too large" not in str(exc):
+        if getattr(exc, "kind", None) != "too_large":
             raise
         return {}
     works, signed = defaultdict(list), defaultdict(Counter)

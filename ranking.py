@@ -518,7 +518,7 @@ class _Candidate(NamedTuple):
     title_hits: int
 
 
-def _select(ranked, room):
+def _select(ranked, room, page_size):
     """The feed of a day, best first, reranked as it fills. Then the rest of
     what the reader follows, and how many papers the feed leaves out."""
     shown = Counter()
@@ -541,7 +541,7 @@ def _select(ranked, room):
     while ranked and len(picked) < room:
         outside = len(picked) % OUTSIDE == OUTSIDE - 1
         # Counted for each stretch of the feed, so a longer one starts like the short one.
-        enough = followed >= LIMIT // 2 * (len(picked) // LIMIT + 1)
+        enough = followed >= page_size // 2 * (len(picked) // page_size + 1)
 
         def place(item):
             if item.group == FOLLOWED:
@@ -667,4 +667,4 @@ def shortlist(papers, settings, seen, examples=(), past=(), room=LIMIT, ratings=
         relevance = affinity + topic_scores.get(paper["id"], 0) + RATED[score] + (
             FOLLOWING * (0.8 + 0.2 * len(followed)) if personalized and followed else 0)
         ranked.append(_Candidate(paper, group, 0 if personalized else len(followed), relevance, in_title))
-    return _select(ranked, room)
+    return _select(ranked, room, settings.get("pageSize", LIMIT))

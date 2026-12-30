@@ -26,22 +26,20 @@ On weekends and holidays the feed has no entries. `_submissions` then searches f
 last weekday that had a list. A new list comes out at midnight in New York on weekdays, which is `comesOut` in
 `ui.js`.
 
-The search answers with an empty page now and then. `parse_search` treats that as an
-error, not as a day without papers.
+Gamma spaces search requests three seconds apart (`min_interval=3` in
+`rate_group="arxiv.org"`). On a `ctx.FetchError`, `_search` checks `kind` and
+`status`. It retries once after a timeout, an unreachable host, a broken
+response or HTTP 429, 500, 502, 503 or 504. It waits the number of seconds in
+`retry_after` if the action can wait that long (20 seconds for interactive
+requests, 120 in the background). Otherwise it waits ten seconds. A call to
+`ctx.progress()` each second lets Gamma stop the search during that wait.
 
-The search also fails now and then: it gives no answer within Gamma's 20 seconds, or answers 429
-or 503, more so after the hundreds of requests of a big match, which Gamma keeps three seconds apart
-(`min_interval=3` in `rate_group="arxiv.org"`). Gamma gives every failure of the network as *Could
-not read export.arxiv.org. Check your connection and try again.*, with what happened as its cause.
-`_search` reads the cause. A time-out, a refused connection or a missing address, a broken-off
-answer, and 429, 500, 502, 503 and 504 get a second try: after the seconds of `Retry-After` if the
-action can wait that long (20 while the reader's browser waits, 120 in the background), else after
-ten. Any other 4xx isn't asked again, as the request itself is wrong. A second failure is
-`Unanswered`, a `ValueError` that says what happened (*arXiv didn't answer in time.*, *arXiv refused
-the request (503).*, *arXiv can't be reached.*) and has the seconds to wait (`wait`: `Retry-After`
-or 60). An empty page is one too, without a second try, as Gamma keeps that answer for a minute. The
-Google Scholar search (`scholar.search`) then leaves the names it asked about to do, without marking
-anybody as sought, and answers with that `wait` and `"why": "arxiv"`. The page goes on after the wait.
+A second transient failure raises `Unanswered` with a suggested wait of
+`retry_after` or 60 seconds. If arXiv reports papers but returns an empty
+page, `parse_search` raises `Unanswered` immediately because Gamma caches
+that page for a minute. In both cases `scholar.search` leaves the names
+eligible for another lookup and returns `wait` and `"why": "arxiv"`.
+The view resumes the search after the wait.
 
 ## Papers of the library
 
@@ -80,7 +78,7 @@ arXiv has names and no persons. `people.py` goes from the papers to a person:
    `_wikidata` asks its query service (`query.wikidata.org`), where one request covers a batch. The
    other interface (`www.wikidata.org/w/api.php`) takes about ten requests a minute from a program that names
    no contact, and a batch needed two to four. One refusal there cost ten people their profile, so there is a second
-   try after 15 seconds. Both answer 403 to a program that doesn't say its name. Gamma does so since extension API 2.2.
+   try after 15 seconds. Both answer 403 to a program that doesn't say its name. Gamma identifies itself.
    Without an answer from Wikidata, ORCID alone decides, and the entry is marked `partial`.
 
 What is not proven is a suggestion for the reader. The institutions in ORCID's search mix employers
@@ -147,30 +145,29 @@ a portrait: one was an atomic clock. So the model has to choose it as well.
 ## Questions for the AI model
 
 Ranking, matching and the choice of a figure or a photo ask the reader's AI model through
-`ctx.ai.decide` (extension API 2.4.0), which Gamma sends to the account's Decisions model, or to the
-model the reader chose for the extension. Before 2.4.0, the figure and photo choices go to the chat
-model as JSON (`ctx.ai.json`), and ranking and AI matching are off.
+`ctx.ai.decide`. Gamma routes these requests to the account's Decisions model or
+the model selected for Daily arXiv. Summaries and suggestions of websites use Chat.
+The view reads both current models from `state.ai`.
 
 - **Typed answers.** Each question is a `choice` among listed values or a `score` on listed levels,
   and Gamma checks the answer. So the model answers with the number of a figure, a picture, a link or
   a person it was shown, and can't make one up. `False` stands for none of them. A refusal is an
   answer too: a refused rating counts as unrelated and isn't asked again, a refused match leaves the
   choice to the reader.
-- **One request, many questions.** Up to 400 questions in one call count as one request, which
-  before API 2.5.0 is one of the 200 an extension has a day. A rating asks a score from unrelated to
+- **One request, many questions.** Up to 400 questions in one call count as one request. A rating asks a score from unrelated to
   central and which keyword is the subject, one question for each 254 keywords, as a choice takes
   255 values with `False`. The first keyword chosen counts. So a day of 1,000 papers takes 10
   requests instead of 1,000, and a check rates them all.
-- **Limits.** The input and the questions as compact JSON take at most 200,000 characters, a choice
-  2 to 255 values, a score 2 to 10 levels, and no description may be blank. `writing._size` measures
-  a request as Gamma does, and every request is cut to fit before it is sent.
+- **Limits.** The extension reads question and choice limits from `ctx.ai.limits`.
+  Daily arXiv estimates each request's size including its questions, then splits
+  it or shortens long lists to control cost and latency.
 
 | Request | One request holds | Cut to fit |
 |---|---|---|
-| Ratings (`rating_requests`) | Up to 100 papers (`RATE_BATCH`), each with title, four authors and 500 characters of abstract | Fewer papers above 150,000 characters (`RATE_ROOM`) or 400 questions. Every keyword is offered, one longer than 1,024 characters cut for the question and mapped back. Only a profile that leaves no room for one paper within 190,000 characters (`ASKING`) is cut: its lists and the keywords offered, until one fits |
+| Ratings (`rating_requests`) | Up to 100 papers (`RATE_BATCH`), each with title, four authors and 500 characters of abstract | Fewer papers above 150,000 characters (`RATE_ROOM`) or 400 questions. Shorten the profile and keyword list if one paper and its questions cannot fit in 190,000 characters (`ASKING`) or the question limit |
 | Matches (`matches`) | Every name of one lookup that is still to check: 5 from the page, 10 (`people.BATCH`) in the background | The papers per name go from all 20 to 10, 4 and none, until it fits 190,000 characters (`ASKING`) and 400 questions. Names whose options alone don't fit go in more requests |
-| Photos (`_portraits`) | A picture and a link question for each of up to 3 people (`portraits.BATCH`) | The lists of pictures and links go from all to 20, 8 and 2 |
-| Figures (`_figures`) | One question for each of up to 5 papers, with captions cut to 400 characters | A paper with one figure isn't asked |
+| Photos (`portraits`) | A picture and a link question for each of up to 3 people (`portraits.BATCH`) | The lists of pictures and links go from all to 20, 8 and 2 |
+| Figures (`figures`) | One question for each of up to 5 papers, with captions cut to 400 characters | A paper with one figure isn't asked |
 
 The websites to look at for a photo are addresses the model has to name, which no choice can offer,
 so `websites` still asks for JSON.
@@ -180,8 +177,14 @@ so `websites` still asks for JSON.
 - `https://arxiv.org/html/<id>` without a version always shows the newest one. It answers 404
   for a paper without a web page, about one in twenty.
 - Any site may read these pages (`access-control-allow-origin: *`), so the reader's browser
-  does it, one paper at a time as it comes on the screen. The server never downloads or keeps a page or
-  a picture, only the address and caption of a figure that the AI chose.
+  reads the HTML. The server stores the selected figure's address, label and caption.
+  It never downloads the HTML or picture for selection.
+- Near-screen cards get priority. With AI selection and read-ahead on, the unfiltered
+  Feed reads up to ten cards ahead once ranking finishes. One worker shares cached
+  reads and a two-request limit with visible cards. It stops when the view changes.
+  A 403, 429 or 503 pauses page requests for at least 15 seconds and honors a longer
+  visible `Retry-After`. A batch of five goes to Gamma immediately, a partial batch
+  waits up to 600 ms for more, and only one figure request runs at a time.
 - A figure is `figure.ltx_figure`. Its file is an `img` or, for SVG, an `object` (61% of
   them). SVG is shown in an `img`, where its scripts can't run.
 - arXiv asks for 15 seconds between automatic page requests (`Crawl-delay` in `robots.txt`) and

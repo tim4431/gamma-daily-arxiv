@@ -2,8 +2,9 @@
   "id": "daily-arxiv",
   "name": "Daily arXiv",
   "description": "Follow authors and topics on arXiv, in a daily feed that recommends papers and shows their figures. Like, save and search papers, and ask the AI chat to do it for you.",
-  "version": "0.8.1",
-  "apiVersion": "^2.1.0",
+  "version": "0.9.0",
+  "apiVersion": "^2.7.0",
+  "cssScope": "view",
   "icon": "book",
   "permissions": {
     "ai": "Summarize, rate and sort papers, choose their most telling figure, settle uncertain matches of the authors you follow and find their photos, each once you turn it on or ask for it."
@@ -16,7 +17,7 @@
         "description": "Get the newest arXiv list, or the one of an earlier weekday, and rank its papers by the user's authors, keywords, likes and saves. Read the result with the action papers.",
         "arguments": {
           "date": { "type": "string", "description": "An earlier day as YYYY-MM-DD. Leave it out for the newest list." },
-          "more": { "type": "boolean", "description": "true for 25 more recommended papers of that day" },
+          "more": { "type": "boolean", "description": "true for the next batch of recommended papers of that day, 25 by default" },
           "again": { "type": "boolean", "description": "true to go through all kept lists again after the user followed someone or something new. This can take minutes." }
         }
       }
@@ -77,6 +78,6 @@
     { "id": "identify", "title": "Find out who authors are" },
     { "id": "scholars", "title": "Find Google Scholar profiles" },
     { "id": "photos", "title": "Find photos of people" },
-    { "id": "match", "title": "Match followed authors", "background": true, "schedule": true }
+    { "id": "match", "title": "Match followed authors", "background": true }
   ]
 }

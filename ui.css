@@ -1,6 +1,9 @@
 /* Scoped to this view. Gamma supplies the theme, typography and controls.
    The rules start from a phone's width. Container queries at the end add
    the room of a wider pane. */
+@keyframes daPop { from { scale: 0.5; } 45% { scale: 1.28; } }
+@keyframes daArrive { from { opacity: 0; translate: -50% calc(-1 * var(--move-md)); } }
+
 .dailyArxiv {
   --edge: var(--space-6);
   --bar: calc(var(--ctl-btn) + var(--space-5) + 1px);
@@ -171,7 +174,6 @@
 .dailyArxiv .daPost :is(.da-liked, .da-saved, .da-ask) span { display: none; }
 /* A mark pops once, when it is made. */
 .dailyArxiv .pop svg { animation: daPop var(--dur-long) var(--ease-pop); }
-@keyframes daPop { from { scale: 0.5; } 45% { scale: 1.28; } }
 
 /* ---- Lines ---- */
 .dailyArxiv[data-layout="list"] .daItems { gap: 0; border: solid var(--border-subtle); border-width: 1px 0; background: var(--bg-surface); }
@@ -216,21 +218,19 @@
 .dailyArxiv .daFoot a:hover { text-decoration: underline; }
 
 /* ---- Notes and progress ---- */
-.dailyArxiv .daNote { display: flex; align-items: center; justify-content: space-between; gap: var(--space-5); padding: var(--space-5) var(--edge); border-bottom: 1px solid var(--danger-border); background: var(--danger-bg); }
+.dailyArxiv .daNote { display: flex; align-items: center; justify-content: space-between; gap: var(--space-5); }
 /* It floats, so a check never moves the paper being read. */
-.dailyArxiv .daWorking { position: absolute; z-index: 4; top: calc(var(--bar) + var(--space-4)); left: 50%; translate: -50% 0; display: flex; align-items: center; gap: var(--space-4); padding: var(--space-4) var(--space-6); border: 1px solid var(--border); border-radius: var(--radius-full); background: var(--bg-elevated); box-shadow: var(--shadow-2); font-weight: 500; white-space: nowrap; pointer-events: none; animation: daArrive var(--dur-slow) var(--ease-out); }
-.dailyArxiv .daWorking svg { color: var(--accent); animation: daSpin 1s linear infinite; }
+.dailyArxiv .daWorking { position: absolute; z-index: 4; top: calc(var(--bar) + var(--space-4)); left: 50%; translate: -50% 0; display: flex; align-items: center; gap: var(--space-4); padding: var(--space-4) var(--space-6); border: 1px solid var(--border); border-radius: var(--radius-full); background: var(--bg-elevated); box-shadow: var(--shadow-2); font-weight: 500; width: max-content; max-width: calc(100% - var(--space-6)); pointer-events: none; animation: daArrive var(--dur-slow) var(--ease-out); }
+.dailyArxiv .daWorking button { flex: none; pointer-events: auto; }
 .dailyArxiv:has(.daSave) .daWorking { top: auto; bottom: calc(var(--ctl-btn) + var(--space-8)); }
 .dailyArxiv:not(:has(.daScroll)) .daWorking { position: static; translate: none; margin: auto; border-color: transparent; background: none; box-shadow: none; }
-@keyframes daArrive { from { opacity: 0; translate: -50% calc(-1 * var(--move-md)); } }
-@keyframes daSpin { to { rotate: 360deg; } }
 
 /* ---- Preferences ---- */
 .dailyArxiv .daPreferences { display: flex; flex: 1 1 auto; flex-direction: column; min-height: 0; }
 .dailyArxiv .daForm { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-4); padding-block: var(--space-6) var(--space-7); }
 .dailyArxiv .daForm > header { padding: 0 var(--edge) var(--space-4); }
 .dailyArxiv .daForm h2 { font-size: var(--fs-xl); font-weight: 600; line-height: var(--lh-title); }
-.dailyArxiv .daForm :is(h3, .daSwitch) { font-size: var(--fs-md); font-weight: 600; line-height: var(--lh-label); }
+.dailyArxiv .daForm h3 { font-size: var(--fs-md); font-weight: 600; line-height: var(--lh-label); }
 .dailyArxiv .daForm > section { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: var(--space-6); padding: var(--space-6) var(--edge); border: solid var(--border-subtle); border-width: 1px 0; background: var(--bg-surface); }
 .dailyArxiv .daField { display: grid; align-content: start; gap: var(--space-3); }
 .dailyArxiv .daField > span { font-weight: 600; }
@@ -240,11 +240,23 @@
 .dailyArxiv .daField :is(input, textarea):hover { border-color: var(--border-hover); }
 .dailyArxiv .daField :is(input, textarea):focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-bg); }
 /* A list of entries, each with its own way out. */
-.dailyArxiv .daTermsHead { display: flex; align-items: baseline; gap: var(--space-5); }
+.dailyArxiv .daTermsHead { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-2) var(--space-4); }
 .dailyArxiv .daTermsHead label { font-weight: 600; }
 .dailyArxiv .daTermsHead .daCount { margin-inline-start: var(--space-3); }
 .dailyArxiv .daTermsHead small { flex: 1; min-width: 0; }
 .dailyArxiv .daTermsHead .daText { flex: none; font-size: var(--fs-xs); font-weight: 500; }
+.dailyArxiv .daTerms textarea { max-height: 40vh; overflow-y: auto; }
+.dailyArxiv .daAuthors { margin-top: calc(-1 * var(--space-4)); }
+.dailyArxiv .daAuthors small { flex: 1 1 12em; }
+.dailyArxiv .daModel { display: grid; gap: var(--space-2); overflow-wrap: anywhere; }
+.dailyArxiv .daModel span { color: var(--text-secondary); }
+.dailyArxiv .daRanking { display: grid; gap: var(--space-3); min-width: 0; padding: 0; border: 0; margin: 0; }
+.dailyArxiv .daRanking legend { padding: 0; margin-bottom: var(--space-4); font-weight: 600; }
+.dailyArxiv .daRanking label { display: flex; align-items: start; gap: var(--space-4); padding: var(--space-4); border: 1px solid var(--border); border-radius: var(--radius-md); cursor: pointer; }
+.dailyArxiv .daRanking label:has(:checked) { background: var(--accent-bg); border-color: var(--accent); }
+.dailyArxiv .daRanking input { flex: none; margin: 0.25em 0 0; accent-color: var(--accent); }
+.dailyArxiv .daRanking span { font-weight: 600; }
+.dailyArxiv .daRanking small { display: block; margin-top: var(--space-2); font-weight: 400; color: var(--text-secondary); }
 .dailyArxiv .daTermBox { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); max-height: 40vh; overflow: hidden auto; padding: var(--space-3); border: 1px solid var(--border-light); border-radius: var(--radius-md); background: var(--bg-field); cursor: text; }
 .dailyArxiv .daTermBox:hover { border-color: var(--border-hover); }
 .dailyArxiv .daTermBox:has(input:focus) { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-bg); }
@@ -271,9 +283,7 @@
 .dailyArxiv .daJoin { display: flex; gap: var(--space-3); }
 .dailyArxiv .daJoin > .uiBtn { flex: none; }
 .dailyArxiv .daPair { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr)); gap: var(--space-6); }
-.dailyArxiv .daSwitch { display: flex; align-items: center; gap: var(--space-4); cursor: pointer; }
-.dailyArxiv .daSwitch .switch { margin-inline-start: auto; }
-.dailyArxiv .daForm :is(.daSwitch, h3) + :is(small, p) { margin-top: calc(-1 * var(--space-5)); }
+.dailyArxiv .daForm h3 + :is(small, p) { margin-top: calc(-1 * var(--space-5)); }
 .dailyArxiv .daDataActions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-4); }
 .dailyArxiv .daDataActions span { color: var(--text-secondary); font-size: var(--fs-xs); }
 .dailyArxiv .daChoice { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-4); min-width: 0; margin: 0; padding: 0; border: 0; }
@@ -285,7 +295,6 @@
 .dailyArxiv .daChoice input:checked + span { border-color: var(--accent); background: var(--accent-bg); color: var(--text-primary); }
 .dailyArxiv .daChoice input:focus-visible + span { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
 .dailyArxiv .daForm .daChoice + small { margin-top: calc(-1 * var(--space-5)); }
-.dailyArxiv .daLoad { display: grid; gap: var(--space-4); padding: var(--space-5); border-radius: var(--radius-md); background: var(--bg-block); }
 .dailyArxiv .daLibrary { display: grid; gap: var(--space-4); min-width: 0; }
 .dailyArxiv .daLibrary summary { cursor: pointer; color: var(--text-secondary); }
 .dailyArxiv .daLibrary ol { max-height: 12rem; overflow: auto; overflow-wrap: anywhere; padding-inline-start: 2em; margin-bottom: 0; }
@@ -344,7 +353,7 @@
 /* ---- A phone ---- */
 @container (max-width: 639px) {
   /* A finger scrolls without a scrollbar, so posts reach both edges. */
-  [data-hover="none"] .dailyArxiv .daScroll { scrollbar-width: none; }
+  [data-hover="none"] :scope .dailyArxiv .daScroll { scrollbar-width: none; }
   /* A closed line has room for like and save. An open one names the rest. */
   .dailyArxiv .daLine .daAct:not(.da-liked, .da-saved) { display: none; }
   /* A finger that misses would open the line. The margin keeps lines close. */
@@ -466,9 +475,10 @@
   .dailyArxiv .daMore { padding-inline-start: calc(var(--ctl-btn-sm) * var(--ui-scale, 1) + var(--space-6)); }
 
   .dailyArxiv .daPreferences .daColumn { max-width: 912px; }
-  .dailyArxiv .daForm { grid-template-columns: minmax(0, 1fr) 340px; grid-template-rows: auto auto auto 1fr; }
+  .dailyArxiv .daForm { grid-template-columns: minmax(0, 1fr) 340px; grid-template-rows: auto auto auto auto 1fr; }
   .dailyArxiv .daLibraryPage .daForm { grid-template: none / minmax(0, 1fr); }
   .dailyArxiv .daForm > header { grid-column: 1 / -1; }
   .dailyArxiv .daForm > section { align-self: start; }
-  .dailyArxiv form .daForm > header + section { grid-row: 2 / 5; }
+  .dailyArxiv form .daForm > header + section { grid-row: 2 / 6; }
+  .dailyArxiv form .daForm > section:last-child { grid-column: 1 / -1; }
 }

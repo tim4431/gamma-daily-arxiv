@@ -13,30 +13,28 @@ Gamma, it can also [sum up papers and choose their figure](#figures-and-ai-summa
 [rank them and tell who an author is](#rank-and-match-with-your-ai-model), and you can
 [ask about them in the chat](#ask-in-the-chat).
 
-Version 0.8 needs a Gamma newer than 0.5.5. On an older one, Gamma offers the
-latest version that works there.
+Daily arXiv 0.9 requires **Gamma extension API 2.7.0** or later within API 2.
+Update both the server and the app, then reload any open browser tabs.
 
 ## Install
 
-Daily arXiv is an official Gamma extension. Gamma lists it but doesn't
-include it, so a server admin installs it once. The desktop app's own user is
-its admin.
+A server admin installs Daily arXiv once. Each person then enables it for
+their own account. The desktop app's local user is its admin.
 
 1. Open the account menu at the top right and choose **Extensions…**. On a
    phone, it is under **More**.
-2. Select **Daily arXiv** and press **Install…**. Gamma shows the exact
-   version it found here.
-3. Press **Install on server**, then **Enable and open**.
-
-Everyone else on that server presses **Enable and open** for themselves.
+2. Select **Daily arXiv** and press **Install…**. If the directory is off,
+   use **Add from GitHub…** and enter `tim4431/gamma-daily-arxiv`.
+3. Review the version and source, then press **Install on server**.
+4. Press **Enable and open**.
 
 | No **Install…** button? | What to do |
 |---|---|
 | You see **Copy link for an admin** | You aren't an admin of this server. Send the link to someone who is |
 | You see **Allow installs** | You are an admin. Turn it on. It is also in **Settings → Extensions** |
 | Installing isn't available on this server | Hosted servers, app store versions and the server inside the phone apps can't add extensions at all. There, connect to a server that can |
-| It is there already, as version 0.2.1 | Gamma 0.5.2 and 0.5.3 include that older version, without the feed. Update Gamma, or [install it by hand](#install-by-hand) |
-| There is no **Extensions…** in the menu | Your Gamma is too old for the marketplace. Update it first |
+
+For a local checkout, see [Install by hand](#install-by-hand).
 
 ## Get started
 
@@ -54,13 +52,16 @@ Everyone else on that server presses **Enable and open** for themselves.
      stay hidden, whoever wrote them.
 3. Press **Find papers**.
 
-Each list can be as long as you like. Gamma 0.5.7 and older keep 32 KiB of preferences,
-which is room for more than a thousand names. Newer versions have no such limit.
+**To change a list**, paste names separated by commas, semicolons, tabs or
+lines. **Copy** copies the whole list. **Edit as text** lets you change many entries at
+once. Press the × on an entry to remove it.
 
-**To move a list in or out**, paste names separated by commas, semicolons or
-lines into a field, and each becomes its own entry. **Copy** puts the whole list on
-the clipboard with commas. **Edit as text** turns it into plain text to change
-many at once. Press the × on an entry to remove it.
+**To import just the authors**, open **Preferences → Followed authors → Import names…**.
+Choose a TXT file with one full name per line, a JSON array such as
+`["Ada Lovelace", "Albert Einstein"]`, or a Daily arXiv export. Use given names first.
+A comma separates two authors. The import adds names to your draft, skips duplicates,
+and leaves other settings and profiles alone. Review them and press **Save and refresh**.
+Click an author's name to check their identity or link a profile.
 
 Leave keywords and authors empty to start with the newest 25 papers in your
 categories. As you like or save papers, related work moves up. You can change
@@ -70,7 +71,7 @@ this under **Preferences**, the sliders button at the top right.
 
 | Tab | What is in it |
 |---|---|
-| **Feed** | The papers of one day that suit you best. It starts with 25, and **Show 25 more from this day** goes on |
+| **Feed** | The papers of one day that suit you best. It starts with 25 by default. **Show more** continues that day |
 | **Followed** | Every paper by the people and on the keywords you follow, from all your daily lists. **People** and **Keywords** show one kind |
 | **Saved**, **Liked** | What you put there. It stays until you take it off |
 
@@ -92,10 +93,21 @@ once more, which takes a few seconds per day.
 
 ### How the feed is chosen
 
-**Personalized recommendations** is on by default. Each check, including
-the daily reminder, uses your current likes, saves and follows. Removing a
-like or save takes effect on the next check. **Check again** below the date
-does it at once.
+Open **Preferences → How to recommend papers**. Every refresh, including a daily
+check with the tab closed, picks papers on the Gamma server.
+
+| Mode | What it does | Model used for ranking |
+|---|---|---|
+| **Matches only** | Keep followed authors and direct keyword matches. With no follows, show new papers in your categories. | None |
+| **Personalized** (default) | Use follows, likes, saves and imported library titles to find and rank related papers. | None |
+| [**Personalized with AI**](#rank-with-your-ai-model) | Show personalized results first, then use AI ratings and keyword assignments to reorder them. | Decisions |
+
+**Papers per batch** sets the initial number of papers and the increment when you
+ask for more. Choose 10, 25, 50 or 100. This affects how many summaries are
+requested. AI ranking still considers the full set of eligible candidates.
+
+Changes to likes and saves take effect on the next check. **Check again** below
+the date does it at once. With either personalized mode, the following rules apply.
 
 - At most half of the feed comes from what you follow, unless there is too little else. The
   rest is in the Followed tab.
@@ -107,11 +119,6 @@ does it at once.
 - All papers come from your chosen categories and respect muted phrases.
 - For long abstracts, the feed can preview the passage around your keyword.
   Press **more** for the complete abstract from the beginning.
-- To get only papers from what you follow, turn off **Personalized recommendations**
-  and press **Save and refresh**. This restores literal phrase matching
-  and the original order. With no keywords or authors this gives you the
-  newest papers first. Your likes and saves stay in place.
-- To let your AI model rate the papers too, turn on [**Rank with your AI model**](#rank-with-your-ai-model).
 
 ### How tracked keywords find related papers
 
@@ -152,8 +159,7 @@ even before your first like.
 
 **Change** replaces a wrong match. Your library itself stays as it is.
 
-Reading your library directly needs a Gamma newer than 0.5.6. On Gamma 0.5.6, export a
-folder with **Export → Bibliography → CSL JSON** and choose that file instead.
+You can also choose a file exported with **Export → Bibliography → CSL JSON**.
 
 **To use only the titles**, without saving papers or asking arXiv, choose such a file with
 **Preferences → Import titles only…**, then press **Save and refresh**. Daily arXiv
@@ -236,8 +242,7 @@ page has to show the papers. The other names someone signs with count here too.
   knows only its own pages, until the others search again. Only Google's refusals start a break. When
   the network is down, or **Paper lookups** are off in Gamma, the search stops and says so.
 - When Wikidata doesn't answer, a name with nothing else to go on stays to do, with a note that says so.
-  **Look again** tries later. Gamma 0.5.6 gets no answer from Wikidata, so there the search starts
-  only from profiles you paste. Update Gamma, or paste the links.
+  **Look again** tries later.
 - arXiv doesn't always answer, more so after the many requests of a long match. Daily arXiv then
   asks once more, about ten seconds later or when arXiv says. If it still gets no answer, the names
   it asked about stay to do, nobody counts as searched, and the page says **arXiv didn't answer** and
@@ -326,16 +331,25 @@ Both are under **Preferences → Cards**.
 | **Figure: None** | Text only |
 | **AI summaries** | Two or three sentences about each new paper, instead of the start of its abstract. **Show abstract** opens the original |
 
-Figures come from the paper's web page on arXiv. A few papers have no such page
-and show no figure.
+Figures come from each paper's arXiv web page. A few papers have no such page.
+A scheduled refresh can rank and summarize papers with the tab closed. Figure
+selection needs the browser.
 
-**Which model is it?** If you choose one for Daily arXiv in **Settings → Extensions →
+With **AI’s choice**, **Prepare figures ahead** is on by default. While the
+unfiltered Feed is visible in card view, the browser reads ahead by up to
+ten papers after ranking. Near-screen cards can start even during ranking.
+You may see the first figure until the choice arrives. Each batch goes out as
+soon as five papers are ready or after a short wait, and Gamma saves the choice.
+Turn this off to reduce data and AI use for papers you skip. Filtered and other
+tabs load on approach, and collapsed list rows wait until expanded.
+
+**Which model is it?** After you allow AI, **Preferences → AI models** shows
+the model and provider for each task, any reason it is unavailable, and today's
+request count since midnight UTC. If you choose one for Daily arXiv in **Settings → Extensions →
 Daily arXiv → Options → Permissions → Model**, it answers all of Daily arXiv's requests.
 Otherwise summaries, and the websites to try for a photo, come from the model of Gamma's chat. Ranking, matching and the choice of
 a figure or a photo are questions with set answers, which go to your **Decisions** model in
 **Settings → AI → Models**. That is the chat's model too, unless you choose another there.
-On a Gamma before extension API 2.4.0, the chat's model chooses figures and photos, and
-ranking and matching don't work.
 
 The model counts towards your own bill or subscription. Gamma asks you before Daily
 arXiv may use it. In the same place you can change your answer and see today's number of
@@ -343,9 +357,8 @@ requests. [Finding photos](#photos) and, if you turn them on, [ranking and
 matching](#rank-and-match-with-your-ai-model) use it too. The other features don't. One
 request sums up five papers, so a list of 25 takes five. Only the papers in the feed get
 one. With **AI's choice**, one request chooses the figures of up to five papers, and a paper
-with a single figure takes none. From extension API 2.5.0, Gamma sets no limit on how many
-requests an extension makes a day, and still counts each under **Requests today** there. An older
-Gamma allows an extension 200 a day, for all of these together.
+with a single figure takes none. Provider limits and the Gamma server's shared
+allowance can still apply.
 
 Once you allowed AI, there is also a **Summarize** button below each abstract that has
 no summary yet. It reads the text of the paper too, not only its abstract, and works
@@ -355,14 +368,13 @@ An AI can be wrong. Check the abstract before you rely on a number.
 
 ## Rank and match with your AI model
 
-Two switches under **Preferences** let your AI model help where the words and the public
-records don't tell. Both are off until you turn them on, and Gamma asks you before Daily
-arXiv may use the model. They need a Gamma with extension API 2.4.0. See [which model
+AI ranking and author matching are independent and off by default. Gamma asks
+for permission when you first enable an AI feature. See [which model
 answers](#figures-and-ai-summaries).
 
 ### Rank with your AI model
 
-It is below **Personalized recommendations**, and only there while that is on.
+Choose **Personalized with AI** in **Preferences → How to recommend papers**.
 
 At each check, your model rates every new paper of the day, from unrelated to central to what
 you follow and read, and may name one of your keywords as its subject. A paper rated related or
@@ -374,7 +386,7 @@ hides no paper.
 - A keyword the model sorted the paper under is in **Selected for**, with a sparkle. The paper
   then counts as on that keyword, in the Followed tab and in the count below the date, also when
   its words differ. Press the keyword to see its papers. It goes when you stop following the keyword
-  or turn either switch off, and comes back when you turn them on again. While it is gone, and nothing
+  or change ranking mode, and comes back when you restore both. While it is gone, and nothing
   else you follow is in the paper, the reason reads **Your AI model relates it to “optical tweezers”**.
 - Your model gets all your keywords, followed authors and muted phrases, the titles of your 30
   latest liked or saved papers and of up to 10 library titles. Every request repeats these, so
@@ -385,15 +397,13 @@ hides no paper.
 - A check rates every new paper of the day, in as many requests as that takes, and the list is
   there to read meanwhile, with **Your AI model is ranking the papers…** above it. One request
   rates up to 100 papers, fewer if you have many or long keywords. A day with 250 new papers takes 3 requests, a cs.LG day of 1,000 takes 10. Every
-  keyword is offered: from 255 on, a paper gets a question for each 254 of them. Only a profile so
-  long that no paper fits beside it in the 200,000 characters Gamma takes is cut.
-- Each paper is rated once. Another check of the same day asks only about its new papers, and
-  **Show 25 more** and **Check them again** ask nothing. The ratings stay when you turn the
-  switch off, so turning it on again costs nothing for those days.
-- If the model can't answer, the day keeps its usual order with a note that says why, such as
-  *Update Gamma to rank papers with your AI model.* The ratings it gave before count. The next
-  check tries again and goes on with the rest. Before extension API 2.5.0, Gamma gives an
-  extension 200 AI requests a day, and the note says when they are used up.
+  group of up to 254 keywords gets a separate question. Very long profiles are shortened
+  to leave room for a paper.
+- Each day's ratings are cached by paper. A second check asks only about papers without
+  ratings. Showing more papers, rechecking all retained lists and switching away from AI
+  ranking keep those ratings. Changing models or preferences doesn't erase them either.
+- If the model can't answer, the feed shows why. The ratings it already gave still count
+  and the next refresh tries the remaining papers.
 
 ### Settle uncertain matches
 
@@ -407,7 +417,6 @@ yours, under **To check**.
 - Its choice reads **Chosen by your AI model**, with what ORCID says of this person. Press
   **Keep** to make it your own choice, **It's them** on another one below **Or is it one of
   these?**, or **Change**. If the model answers with an error, the name stays under **To check**.
-- On a Gamma before extension API 2.4.0, the switch does nothing, and such names stay under **To check**.
 - Your model gets the name, the titles of its 20 newest papers on arXiv with up to eight
   coauthors each, and for each possible person their name, employer and Wikidata description,
   up to five other names, how many of the papers their ORCID record claims, and their Google
@@ -423,8 +432,8 @@ yours, under **To check**.
 opens with the paper as a quote. Write your question and send it, for example *How does
 this compare with last year's result?* Nothing is sent before you do. The AI gets the
 title, authors and abstract, and can read the whole paper on arXiv when your question
-needs it. To ask about several papers at once, press **Ask AI** on each, up to six. In
-list view on a phone, open the row first.
+needs it. To ask about several papers at once, press **Ask AI** on each.
+One message can include up to six quotes. In list view on a phone, open the row first.
 
 **About your lists:** type `@` in the chat, choose **Daily arXiv**, and write what you want:
 
@@ -455,7 +464,7 @@ before. The preferences say when it is on your clock.
 With the reminder on, **Match new authors after each daily check** is below it. Turn it on
 and press **Save and refresh**.
 
-A minute after the daily check, or when the check ends if it takes longer, Gamma looks up the
+After a scheduled check succeeds, even on a day with no new papers, Gamma queues a lookup of the
 authors you follow whom nobody looked up yet, ten at a time, on arXiv, ORCID and Wikidata. Then
 it looks for the Google Scholar profiles of those who have none and weren't searched yet.
 
@@ -466,12 +475,11 @@ it looks for the Google Scholar profiles of those who have none and weren't sear
   Google Scholar search goes on. When two names in a row fail, the lookups stop for this run.
   When arXiv doesn't answer twice, they stop at once, and so does the Google Scholar search when
   it needs arXiv. In the background, Daily arXiv waits up to two minutes before the second try if
-  arXiv asks for that. If nothing got through, Gamma tries the run again a quarter of an hour later.
+  arXiv asks for that. Unfinished names remain eligible for the next daily run.
 - It sends no Inbox message. Open **Match people…** to see what it found.
-- While it runs, the page says **Matching followed authors in the background…**. Gamma runs one
-  background action of Daily arXiv at a time, so **Refresh** and **Save and refresh** can't
-  be pressed until it ends. Stop it in Gamma's task tray if you need them now. **Follow** stops it
-  too, but then Gamma tries it again within a quarter of an hour.
+- While it runs, **Refresh** queues a check behind it. Gamma's task tray shows
+  progress and lets you stop either job. Changing settings or the list of
+  authors cancels current and queued work.
 - It uses your AI model only if [**Your AI model settles uncertain matches**](#settle-uncertain-matches) is on.
 - To stop it, turn the switch off and press **Save and refresh**. Turning off the reminder stops it too.
 
@@ -482,14 +490,14 @@ Everything is under **Preferences → Your data**.
 - **Export my data** downloads one small JSON file with your preferences, the
   papers you liked or saved and who the people you follow are. **Copy instead** puts the same text on the
   clipboard, for a phone app that doesn't offer downloads.
-- **Load a file…** reads such a file, here or on another Gamma. First you see what
-  is in it. **Load everything** replaces your preferences, adds the papers to
-  yours and gets today's list. **Only preferences** leaves your papers alone. Both add
-  who the people are.
+- **Load a file…** opens a summary in Gamma. Choose **Load everything** to
+  replace your preferences and add the papers to yours, or **Only preferences**
+  to leave your papers alone. Both choices import matched author profiles
+  and refresh today's list. Cancel to leave your data unchanged.
 
 Loading never removes a paper.
 
-![Preferences with what you follow, the switches for your AI model to settle matches and rank papers, the figure and summary settings and the reminder](docs/preferences.webp)
+![Preferences with what you follow, the three ranking modes, model details and card options](docs/preferences.webp)
 
 The file holds only what you chose:
 
@@ -501,7 +509,7 @@ The file holds only what you chose:
   "preferences": {
     "categories": ["quant-ph"], "authors": ["Ada Lovelace"], "topics": ["optical tweezers"], "exclude": [],
     "personalized": true, "aiRanking": false, "aiMatching": false, "matchDaily": false,
-    "figures": "first", "summaries": false, "saveOnAdd": false,
+    "pageSize": 25, "figures": "first", "prefetchFigures": true, "summaries": false, "saveOnAdd": false,
     "zone": "UTC", "schedules": { "refresh": "0 8 * * *" }
   },
   "people": { "Ada Lovelace": { "scholar": "AbCdEfGhIjKl", "orcid": "0000-0002-1825-0097", "names": ["Augusta Ada King"], "site": "https://…", "photo": "https://…" } },
@@ -513,7 +521,7 @@ The file holds only what you chose:
 ```
 
 `topics` are your keywords, `exclude` your muted phrases. `schedules` holds the time of the
-daily check, and with `matchDaily` the `match` a minute later. `people` has the ids in the
+daily check. With `matchDaily`, a successful scheduled check queues `match` automatically. `people` has the ids in the
 addresses of the Google Scholar and ORCID profiles, the other names someone signs with, their website and
 photo, for those who are matched. People whom only your AI model matched, or whose website only
 the model found, are left out. `liked` and `saved` say when you pressed the button. The title is only there so that you can read the file.
@@ -522,13 +530,14 @@ the model found, are left out. `liked` and `saved` say when you pressed the butt
 |---|---|
 | Abstracts and authors | Daily arXiv asks arXiv for the papers when it loads the file |
 | Daily lists | Choose the day and press **Find papers** |
-| Figures the AI chose | It chooses again when a paper comes on the screen |
+| Figures the AI chose | The browser starts again when the feed opens or a card approaches the screen |
 | People your AI model matched, and websites it found | **Match** in **Match people…** finds them again |
 | AI summaries | Press **Summarize** below a paper. New daily lists get theirs by the setting |
 | Library titles | [Import them](#use-papers-already-in-your-library) on the other Gamma |
 | Your permission to use the AI | Gamma asks you again |
 
-Files from every version since 0.3 load too. The daily lists in those of 0.3 and 0.4 are left out.
+Older exports still load. The importer skips daily lists and keeps just
+the refresh schedule. Author matching follows that refresh when enabled.
 
 ## Privacy
 
@@ -549,25 +558,26 @@ Files from every version since 0.3 load too. The daily lists in those of 0.3 and
   person's numbers. They send your AI provider the names, what is known of these people, the title of
   a paper, and the text of their web pages. Your server opens these websites and those the model
   suggests. A website you paste goes to your AI model the same way, if you allow it.
-- Without pressing one of these, turning on that matching or [**Rank with your AI model**](#rank-with-your-ai-model),
+- Without pressing one of these, turning on that matching or [**Personalized with AI**](#rank-with-your-ai-model),
   no name leaves your server. Ranking sends the names you follow to your AI provider.
 - Your browser loads a photo from Google Scholar, from Wikimedia Commons (for a picture Wikidata
   names) or from the website where it was found, which then sees your network address and whose
   photo it is. Remove the photo or unfollow the person to stop this.
-- Your browser loads the figures from arXiv when a paper comes on the screen. arXiv
-  then sees your network address and which paper it is, as if you had opened the
+- Your browser reads arXiv pages when a card approaches the screen or, with
+  **Prepare figures ahead**, up to ten cards earlier. This can include papers
+  you never scroll to. arXiv then sees your network address and which paper it is, as if you had opened the
   paper there. **Figure: None** stops this. Your browser also reads the paper's page
   there to tell the corresponding author, when a paper comes on the screen, you open its list
   of authors or press **Summarize**.
 - **AI summaries**, **Figure: AI's choice** and **Summarize** send your AI provider the
   titles, abstracts and captions, and for a single summary also text of the paper.
-- **Rank with your AI model** sends it the titles, up to four authors and the start of the abstracts
+- **Personalized with AI** sends it the titles, up to four authors and the start of the abstracts
   of each day's new papers, with your keywords, followed authors and muted phrases, the titles of
   your latest liked and saved papers and up to 10 library titles.
 - **Your AI model settles uncertain matches** sends it the names it has to tell apart, the titles
   and coauthors of their papers, and what ORCID, Wikidata and Google Scholar say of each
   possible person.
-- Without these two switches, your AI provider doesn't get your likes or saves, and the people
+- Without these two AI features, your AI provider doesn't get your likes or saves, and the people
   you follow only when you look for photos. In the chat, it gets the papers you press **Ask AI**
   on and what you ask Daily arXiv for there, which can include your likes, saves and follows.
 - Otherwise ranking runs on your Gamma server using your account alone. Authors,
@@ -584,10 +594,10 @@ Files from every version since 0.3 load too. The daily lists in those of 0.3 and
 | It says | Reason | What helps |
 |---|---|---|
 | arXiv has nothing new for this day | arXiv publishes nothing on weekends and holidays. On a Saturday or Sunday, Daily arXiv shows Friday's list | Wait for the time at the end of the feed, or press **Check again** later |
-| None of the new papers matched | **Personalized recommendations** is off, and none has your authors or keywords | Turn it on, or add keywords |
+| None of the new papers matched | **Matches only** is selected, and none has your authors or keywords | Choose **Personalized** or add keywords |
 
-A paper that was on an earlier list isn't shown again. A list from before version 0.7 has
-only what it kept at the time. Press **Check again** below its date.
+A paper that was on an earlier list isn't shown again. To refresh a list,
+press **Check again** below its date.
 
 **How are recommendations chosen?** Daily arXiv reads new submissions and
 cross-listings from the [arXiv news feed](https://info.arxiv.org/help/rss.html).
@@ -615,38 +625,20 @@ or added to your category later.
 **Why does a formula look like `$\foo{x}$`?** Common formulas are drawn. The
 rest stay as their authors typed them.
 
-**Why is it gone after I updated Gamma?** Gamma 0.5.2 and 0.5.3 included a
-copy of Daily arXiv 0.2.1, and the update removed it with Gamma's other old
-files. [Install it](#install) once and turn it on again. Your preferences and
-lists are still there, and later updates of Gamma leave the extension alone.
-A server that can't add extensions no longer has it.
-
 **How do I get a button in the top bar?** In **Settings → Extensions**, turn
 on **Show on the top bar** for Daily arXiv. It may be a pin without a label.
 
-## Update or go back
+## Update
 
-An admin opens **Extensions…** and selects **Daily arXiv**.
-
-- **Update:** press **Update…** when it is offered. Preferences, lists, likes
-  and saves stay.
-- **Go back:** open **Versions** and install an older one. Versions before
-  0.3.0 have no feed, likes, saves or export. Your likes and saves are kept
-  and return with 0.3.0. Versions before 0.5.0 have no figures, summaries or
-  earlier days, and saving their preferences resets the settings under **Cards**.
-  Versions before 0.7.0 stop with a message when a list has more than 50 entries, or
-  more than ten categories, and need the library titles imported again. They keep
-  the photos and profile links, but don't count the other names someone signs with.
-  Versions before 0.8.0 show no photos from websites and don't rank or match with your AI
-  model. Saving their preferences turns those switches and the matching after the daily check off.
-  Versions before 0.8.1 ask arXiv only once, and stop the Google Scholar search when it doesn't answer.
-  They also take a network that is down for Google refusing, and wait an hour.
+An admin opens **Extensions…**, selects **Daily arXiv** and presses
+**Update…** when offered. The update keeps your preferences, lists, likes
+and saves. If you already use AI to choose figures, the feed will now
+[prepare figures ahead](#figures-and-ai-summaries) by default.
 
 ## Install by hand
 
-To run your own changed copy, or for Gamma 0.5.2 and 0.5.3. You need access
-to the computer that runs the Gamma server. Extensions run as trusted code
-there, so read the code first.
+To run a local checkout, use the computer that runs the Gamma server.
+Extensions run as trusted code there, so read the code first.
 
 ```sh
 export GAMMA_EXTENSIONS_DIR="$HOME/gamma-extensions"
@@ -672,9 +664,6 @@ Then turn on **Daily arXiv** in **Settings → Extensions** and press **Open**
 there. To update it later, run `git pull` in its `daily-arxiv` folder, restart
 Gamma and reload the browser.
 
-This version needs extension API 2.1. For Gamma 0.5.2 to 0.5.5, which have
-API 2.0, run `git checkout v0.3.0` in that folder. For API 1, use commit `0c95daa`.
-
 ## Develop
 
 There is nothing to build or install. `server.py` fetches papers, stores
@@ -683,9 +672,10 @@ library paper is. `people.py` finds out who somebody is, `scholar.py` their Goog
 local phrase and acronym expansion, and TF-IDF cosine similarity to earlier
 papers. Repeated abstract words have diminishing returns. Selection also
 considers topic coverage and title overlap. All indexes are rebuilt on
-refresh using the Python standard library. `ui.js` is a plain browser module that uses
-Gamma's own React. It also reads the figures and corresponding authors from the papers' pages. `ui.css` styles only this view. `gamma.json` is the
-manifest. Keep its id, `daily-arxiv`.
+refresh using the Python standard library. `ui.js` uses Gamma's React and
+native widgets. It reads the figures and corresponding authors from arXiv's
+HTML pages. The manifest `gamma.json` sets `"cssScope": "view"` to keep
+`ui.css` inside the extension. Keep its id, `daily-arxiv`.
 
 Everything is kept in the storage Gamma gives an extension, a private part of its
 SQLite database for each account, so there is no second database to back up. Its keys are:
@@ -697,30 +687,27 @@ SQLite database for each account, so there is no second database to back up. Its
 | `people` | Who each followed author is: profiles, other names, website and photo |
 | `scholar` | The Google Scholar profiles that were seen on the way, and which pages were read |
 | `titles` | The titles imported from the library |
-| `matching` | While the background matching runs: since when (`started`) and for whom (`names`). The next `refresh`, `summaries` or `match` removes one that a stopped match left behind |
 
-A day's list also keeps what the AI model said: `ratings` as `{id: [score 0 to 3, keyword or ""]}`,
-`rankProblem`, the sentence for the reader when it couldn't rank, and `"ranking": true` while
-the model rates the day. A paper it sorted under a keyword has `sorted: [keyword]`, which counts
-while the keyword is followed and both switches are on, and its `recommendation` can be
-`{"source": "ai", "terms": []}`, with a `topic` when the model named a keyword. The empty `terms`
-let 0.7 show such a list. Somebody the model matched has `"state": "sure"` and `"by": "ai"`,
-and keeps the other `options`. A stopped job can leave `matching` or `ranking` behind. The next job
-removes `matching`, and the next check of the day writes the list anew without `ranking`. Until then
-the page counts `matching` only while a job runs and for an hour after `started`, and `ranking` only
-while a job runs.
+A day's list also stores `ratings` as `{id: [score 0 to 3, keyword or ""]}` and
+`rankProblem` when the model couldn't finish. A paper sorted under a keyword has
+`sorted: [keyword]`. That keyword counts while it is followed and AI ranking is active.
+The paper's `recommendation` can be `{"source": "ai", "terms": []}`, with a
+`topic` when the model named a keyword. Somebody the model matched has
+`"state": "sure"` and `"by": "ai"` and keeps the other `options`.
 
-Preferences are the extension's settings, a small JSON object. `aiRanking`, `aiMatching` and
-`matchDaily` are the three switches of 0.8, all `false` until the reader turns them on. The
-background action `match` does the matching after the daily check, by the `match` schedule. A
-scheduled run returns at once while `matchDaily` is off. It answers `{looked, scholar, left}`. The
-manifest asks for extension API 2.1. Ranking, AI matching and the choices by decision check
-`ctx.ai.decisions_available` from API 2.4.0, and the figure and photo choices use `ctx.ai.json`
-without it. [What arXiv offers](docs/arxiv.md#questions-for-the-ai-model) explains these requests.
+The three ranking modes map onto the existing settings. Matches only clears
+`personalized` and `aiRanking`. Personalized enables just `personalized`, and
+Personalized with AI enables both. `aiMatching` controls ambiguous author matches.
 
-Nothing here sets a hard limit on what a reader enters, keeps or does, unless a service or Gamma
-requires one. Work too large for one request is split into several where it can be. The limits
-that stay, and why:
+The server reports progress with `ctx.progress` and queues author matching
+with `ctx.queue("match")` after a scheduled check. The view reads `state.job`
+and `state.waiting` and stops a job with `gamma.backend.stop`. It uses
+`gamma.ui.pick` for the import choices and `gamma.ui.message` and
+`gamma.ui.progress` for feedback. Downloads and clipboard writes use the
+browser. Gamma manages AI permission and model selection. [What arXiv
+offers](docs/arxiv.md#questions-for-the-ai-model) explains the requests.
+
+### Request sizes and timing
 
 - Google Scholar: 40 pages an hour, five seconds apart, and an hour's break when Google refuses two
   pages in a row (`PAGES`, `PACE` and `rest` in `scholar.py`). Google shuts out a server that asks more.
@@ -729,12 +716,10 @@ that stay, and why:
   is asked once more, after ten seconds (`PAUSE`) or the `Retry-After` arXiv sends, if that is at
   most 20 seconds while the browser waits (`PATIENCE`) or 120 in the background (`LATER`). Gamma's
   proxy may cut an action after about 100 seconds, and a background one holds up the next.
-- The decision API: 200,000 characters a request, 400 questions, 255 values a choice and 1,024
-  characters a value. Requests are cut or split to fit (`ASKING`, `RATE_ROOM` and `RATE_BATCH` in
-  `writing.py`). Before extension API 2.5.0, Gamma also allows 200 AI requests a day.
-- Gamma 0.5.7 and older keep 32 KiB of settings, 1 MiB for each key and 32 MiB in all. There a
-  list keeps some 400 papers, and the oldest list goes first when the storage is full (`choose` in
-  `_pick` and `_save` in `server.py`). The Google Scholar graph keeps its latest 2000 profiles.
+- The decision API supplies question and choice limits through `ctx.ai.limits`.
+  Daily arXiv targets 150,000 characters for a rating request and budgets 190,000 for a
+  decision (`RATE_ROOM` and `ASKING` in `writing.py`). The selected model's context
+  window still applies.
 - 60 daily lists (`HISTORY`), as arXiv still has the older ones.
 - Time: the background match works about eight minutes (`WORK`), as Gamma runs one background
   action at a time and a check would wait. A photo search begins nothing new after 45 seconds
@@ -743,13 +728,22 @@ that stay, and why:
 - The chat gets 20,000 characters per answer and reads on with `skip`.
 
 ```sh
-python3 -m unittest   # ranking, days, people, photos, matching, notifications, marks, library papers and AI requests
-node --test           # rendering, recommendation reasons, lists, library papers, import and export
+python3 -m unittest
+node ui.test.mjs
 ```
 
-The pictures and the tests use invented papers and people. The tests need no network. [What arXiv offers](docs/arxiv.md)
-explains where lists, figures and corresponding authors come from. See
-[how to build a Gamma extension](https://github.com/tim4431/gamma/blob/main/docs/extensions/README.md).
+These tests use sample data and need no network. For Gamma's own checks
+and a preview with a temporary account, run the following in Gamma's
+`backend/` directory with its virtual environment active. Substitute the
+path to this checkout. The preview needs a matching Gamma frontend build.
+
+```sh
+python -m gamma.extensions check /path/to/gamma-daily-arxiv
+python -m gamma.extensions dev /path/to/gamma-daily-arxiv
+```
+
+See [Gamma's preview guide](https://github.com/tim4431/gamma/blob/dev/docs/extensions/development.md)
+and [What arXiv offers](docs/arxiv.md) for details.
 
 The idea came from [dailyarxiv_bot](https://github.com/AVKGitHub1/dailyarxiv_bot).
 The code was written independently. Thank you to arXiv for use of its open

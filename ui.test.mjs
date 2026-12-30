@@ -85,20 +85,18 @@ test("recommendation explanations identify the signal and shared words or author
   assert.equal(explanation(zh, { source: "ai", topic: "ions" }), "你的 AI 模型认为它与「ions」相关");
 });
 
-test("the matching follows the daily check a minute later, also at the end of an hour and a day", async () => {
-  assert.deepEqual(schedulesFor("08:05", true), { refresh: "5 8 * * *", match: "6 8 * * *" });
-  assert.deepEqual(schedulesFor("08:59", true), { refresh: "59 8 * * *", match: "0 9 * * *" });
-  assert.deepEqual(schedulesFor("23:59", true), { refresh: "59 23 * * *", match: "0 0 * * *" });
-  assert.deepEqual(schedulesFor("23:59", false), { refresh: "59 23 * * *" });
-  assert.deepEqual(schedulesFor("", true), {}, "no reminder, no matching");
-  // A file keeps the matching, along with the check it follows.
+test("matching follows refresh on the server, including after loading an older export with two schedules", async () => {
+  assert.deepEqual(schedulesFor("08:05"), { refresh: "5 8 * * *" });
+  assert.deepEqual(schedulesFor("23:59"), { refresh: "59 23 * * *" });
+  assert.deepEqual(schedulesFor(""), {});
   const configured = [];
   const gamma = { getState: async () => ({ settings: {} }), storage: { get: async () => undefined }, configure: async (value) => configured.push(value), backend: { call: async () => [] } };
   const preferences = { categories: ["quant-ph"], authors: [], topics: [], matchDaily: true, zone: "UTC" };
   for (const schedules of [{ refresh: "59 23 * * *", match: "0 0 * * *" }, { match: "0 0 * * *" }]) {
     await loadExport(gamma, readExport(JSON.stringify({ format: "daily-arxiv-export", formatVersion: 2, papers: [], preferences: { ...preferences, schedules } })), false, "en");
   }
-  assert.deepEqual(configured.map(({ schedules }) => schedules), [{ refresh: "59 23 * * *", match: "0 0 * * *" }, {}]);
+  assert.deepEqual(configured.map(({ schedules }) => schedules), [{ refresh: "59 23 * * *" }, {}]);
+  assert.equal(configured[0].settings.matchDaily, true);
 });
 
 test("the export holds the choices of the reader and nothing arXiv has", async () => {
@@ -351,6 +349,15 @@ function screen(props) {
   const React = { Fragment: "fragment", createElement: (type, props, ...children) => ({ type, props: { ...props, children } }), useMemo, useEffect, useLayoutEffect: useEffect, useReducer,
     useState: (first) => useReducer((old, next) => typeof next === "function" ? next(old) : next, typeof first === "function" ? first() : first),
     useRef: (value) => { const [hooks, i] = hook(() => ({ current: value })); return hooks[i]; }, useId: () => useMemo(() => "id" + ++ids, []) };
+  // The API 2.7 controls pass values to their callbacks, not DOM events.
+  const ui = {
+    Button: "button", Spinner: "span", Notice: "p",
+    Section: ({ title, children }) => React.createElement("section", {}, title, children),
+    Input: ({ label, onChange, ...props }) => React.createElement("input", { ...props, "aria-label": label, onChange: e => onChange(e.target.value) }),
+    Toggle: ({ label, hint, checked, disabled, onChange }) => React.createElement("label", {}, label, hint,
+      React.createElement("input", { type: "checkbox", "aria-label": label, checked, disabled, onChange: e => onChange(e.target.checked) })),
+  };
+  props.gamma.ui = { progress: () => ({ update() {}, close() {} }), message() {}, ...props.gamma.ui };
   const draw = (node, path) => {
     if (node == null || typeof node === "boolean") return [];
     if (Array.isArray(node)) return node.flatMap((child, i) => draw(child, path + "/" + (child?.props?.key ?? i)));
@@ -369,7 +376,7 @@ function screen(props) {
   const open = async () => {
     for (let i = 0; i < 30; i++) {
       [effects, stale] = [[], false];
-      page = draw(React.createElement(DailyArxiv, { React, icons: new Proxy({}, { get: () => "svg" }), visible: true, ...props }), "");
+      page = draw(React.createElement(DailyArxiv, { React, ui, icons: new Proxy({}, { get: () => "svg" }), visible: true, ...props }), "");
       effects.forEach((run) => run());
       await new Promise((resolve) => setImmediate(resolve));
       if (!stale) return;
@@ -390,11 +397,11 @@ function screen(props) {
     await open();
   }, nodes: () => all(page),
   // A switch of the preferences, undefined while it isn't there.
-  checked: (label) => all(all(page).filter((node) => node.props.className === "daSwitch" && words(node).includes(label))).find((node) => node.type === "input")?.props.checked,
+  checked: (label) => all(page).find((node) => node.props.type === "checkbox" && node.props["aria-label"] === label)?.props.checked,
   toggle: async (label, checked = true) => {
-    const box = all(page).find((node) => node.props.className === "daSwitch" && words(node).includes(label));
+    const box = all(page).find((node) => node.props.type === "checkbox" && node.props["aria-label"] === label);
     assert.ok(box, "no switch " + label);
-    await all([box]).find((node) => node.type === "input").props.onChange({ target: { checked } });
+    await box.props.onChange({ target: { checked } });
     await open();
   }, submit: async () => {
     await all(page).find((node) => node.type === "form").props.onSubmit({ preventDefault() {} });
@@ -423,6 +430,62 @@ test("every screen opens in both languages", async () => {
     await page.press(preferences);
     assert.match(page.text(), /Di Ma/);
     assert.match(page.text(), new RegExp(exporting));
+  }
+});
+
+test("export downloads JSON and a failed clipboard write can be retried from a fresh gesture", async (t) => {
+  const state = { settings: { categories: ["quant-ph"], authors: ["Ada Li"], topics: [], exclude: [] }, schedules: {}, zone: "UTC", permissions: {}, storageVersion: 1 };
+  const copies = [], link = { click() {}, remove() {} };
+  const page = screen({ locale: "en-US", state, gamma: {
+    chat: {}, workspace: {}, getState: async () => state,
+    storage: { list: async () => [{ key: "2026-01-02", updated: "now" }], get: async (key) => key === "2026-01-02" ? { papers: [], categories: ["quant-ph"], scanned: 1, matched: 0 } : undefined },
+  } });
+  await page.open();
+  await page.press("Preferences");
+  const original = document, clipboard = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  t.after(() => {
+    globalThis.document = original;
+    if (clipboard) Object.defineProperty(globalThis, "navigator", clipboard);
+    else delete globalThis.navigator;
+  });
+  globalThis.document = { body: { append() {} }, createElement: (name) => name === "a" ? link : { select() {}, remove() {} }, execCommand: () => false };
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: { clipboard: { writeText: async value => copies.push(value) } } });
+  t.mock.method(URL, "createObjectURL", (blob) => { link.blob = blob; return "blob:test"; });
+  t.mock.method(globalThis, "setTimeout", (callback) => callback());
+  await page.press("Export my data");
+  assert.match(page.text(), /Exported 0 liked/);
+  assert.match(link.download, /^daily-arxiv-\d{4}-\d\d-\d\d\.json$/);
+  assert.equal(link.blob.type, "application/json");
+  assert.deepEqual(readExport(await link.blob.text()).preferences.authors, ["Ada Li"]);
+  await page.press("Copy instead");
+  assert.match(page.text(), /Couldn’t copy/);
+  await page.press("Copy again");
+  assert.deepEqual(readExport(copies[0]).preferences.authors, ["Ada Li"]);
+  assert.match(page.text(), /Copied 0 liked/);
+  const copyAuthors = page.nodes().find((node) => node.props["aria-label"] === "Copy: Followed authors");
+  await copyAuthors.props.onClick();
+  assert.equal(copies[1], "Ada Li");
+});
+
+test("loading a file asks for an explicit choice in Gamma before any write", async () => {
+  const state = { settings: { categories: ["quant-ph"], authors: [], topics: [], exclude: [] }, schedules: {}, zone: "UTC", permissions: {}, storageVersion: 1 };
+  const content = JSON.stringify({ format: "daily-arxiv-export", formatVersion: 2, preferences: { ...state.settings, authors: ["Ada Li"] }, papers: [{ id: "2601.00001", liked: true }] });
+  for (const answer of [null, "preferences", "all"]) {
+    const calls = [], questions = [];
+    const page = screen({ locale: "en-US", state, gamma: {
+      chat: {}, workspace: {}, getState: async () => state, storage: { list: async () => [], get: async () => undefined },
+      ui: { pick: async (question) => { questions.push(question); return answer; } },
+      backend: { call: async (action) => { calls.push(action); return []; } }, configure: async () => calls.push("configure"),
+    } });
+    await page.open();
+    const file = page.nodes().find((node) => node.props["aria-label"] === "Exported file");
+    await file.props.onChange({ target: { files: [{ text: async () => content }] } });
+    await page.open();
+    assert.match(questions[0].message, /replace your preferences/);
+    assert.equal(questions[0].confirmLabel, "Load");
+    assert.deepEqual(questions[0].items.map(({ value }) => value), ["preferences", "all"]);
+    assert.doesNotMatch(page.text(), /Only preferences/);
+    assert.deepEqual(calls, answer === null ? [] : [...(answer === "all" ? ["restore"] : []), "configure", "refresh"]);
   }
 });
 
@@ -515,7 +578,13 @@ const day = (papers, more) => ({ papers, picks: papers.length, left: 0, scanned:
 const reader = (more) => ({ settings: { categories: ["quant-ph"], authors: ["Ada Li"], topics: [], exclude: [], personalized: true, ...more }, schedules: {}, zone: "UTC", permissions: {}, storageVersion: 1 });
 const kept = (stored, more) => ({ chat: {}, workspace: {}, storage: { list: async () => Object.keys(stored).map((key) => ({ key, updated: "2026-01-02T09:00:00Z" })), get: async (key) => stored[key] }, ...more });
 
-test("a switch for the AI model asks for it on its click and stays off when refused, and the matching is scheduled after the check", async () => {
+const option = (page, name, value) => page.nodes().find((node) => node.type === "input" && node.props.name === name && node.props.value === value).props;
+async function pick(page, name, value) {
+  await option(page, name, value).onChange();
+  await page.open();
+}
+
+test("choosing a ranking mode, granting and refusing AI, and scheduling one daily check", async () => {
   const configured = [], calls = [];
   let allow = true, asked = 0;
   const page = screen({ locale: "en-US", state: { ...reader(), schedules: { refresh: "59 23 * * *" }, revision: 3 },
@@ -523,26 +592,75 @@ test("a switch for the AI model asks for it on its click and stays off when refu
       backend: { call: async (name) => { calls.push(name); return {}; } } }) });
   await page.open();
   await page.press("Preferences");
-  const [ranking, matching, daily] = ["Rank with your AI model", "Your AI model settles uncertain matches", "Match new authors after each daily check"];
-  assert.deepEqual([ranking, matching, daily].map(page.checked), [false, false, false]);
-  // Each one only where it can work.
-  await page.toggle("Personalized recommendations", false);
-  assert.equal(page.checked(ranking), undefined);
-  await page.toggle("Personalized recommendations");
+  const [matching, daily] = ["Your AI model settles uncertain matches", "Match new authors after each daily check"];
+  assert.deepEqual([matching, daily].map(page.checked), [false, false]);
+  assert.equal(option(page, "ranking", "local").checked, true);
+  await pick(page, "ranking", "matches");
+  assert.doesNotMatch(page.text(), /Import titles only/);
   await page.toggle("Daily Inbox reminder", false);
   assert.equal(page.checked(daily), undefined);
   await page.toggle("Daily Inbox reminder");
-  await page.toggle(ranking);
-  assert.deepEqual([page.checked(ranking), asked], [true, 1]);
+  await pick(page, "ranking", "ai");
+  assert.deepEqual([option(page, "ranking", "ai").checked, asked], [true, 1]);
   allow = false;
   await page.toggle(matching);
   assert.deepEqual([page.checked(matching), asked], [false, 2], "refused, it stays off");
+  await pick(page, "figures", "ai");
+  assert.equal(option(page, "figures", "first").checked, true);
   await page.toggle(daily);
-  assert.deepEqual([page.checked(daily), asked], [true, 2], "the matching itself needs no AI");
+  assert.deepEqual([page.checked(daily), asked], [true, 3], "the matching itself needs no AI");
   await page.submit();
   const [[{ settings, zone, schedules }, expected]] = configured;
-  assert.deepEqual([settings.aiRanking, settings.aiMatching, settings.matchDaily, zone, schedules, expected], [true, false, true, "UTC", { refresh: "59 23 * * *", match: "0 0 * * *" }, { revision: 3 }]);
+  assert.deepEqual([settings.aiRanking, settings.aiMatching, settings.matchDaily, zone, schedules, expected], [true, false, true, "UTC", { refresh: "59 23 * * *" }, { revision: 3 }]);
   assert.deepEqual(calls, ["refresh"]);
+});
+
+test("model information follows Gamma, while preferences keep feature choices only", async () => {
+  const configured = [], state = { ...reader({ aiRanking: true }), permissions: { ai: true },
+    ai: { decision: { ready: true, model: { label: "Judge", provider: "Lab" } },
+      chat: { ready: false, message: "Reconnect this model." }, today: { requests: 4 } } };
+  const page = screen({ locale: "zh-CN", state, gamma: kept({}, {
+    configure: async ({ settings }) => configured.push(settings), backend: { call: async () => ({}) } }) });
+  await page.open();
+  assert.match(page.text(), /Judge · Lab.*推荐评分.*选择论文配图.*聊天.*论文摘要.*Reconnect this model.*UTC.*4/s);
+  assert.equal(option(page, "ranking", "ai").checked, true);
+  await pick(page, "ranking", "matches");
+  await pick(page, "figures", "ai");
+  assert.equal(page.checked("提前选图"), true);
+  await page.toggle("提前选图", false);
+  await pick(page, "pageSize", 50);
+  await page.submit();
+  const [settings] = configured;
+  assert.deepEqual([settings.personalized, settings.aiRanking, settings.figures, settings.prefetchFigures, settings.pageSize], [false, false, "ai", false, 50]);
+  assert.doesNotMatch(JSON.stringify(settings), /Judge|Reconnect|requests/);
+  const denied = screen({ locale: "en-US", state: { ...state, permissions: {} }, gamma: kept({}) });
+  await denied.open();
+  assert.match(denied.text(), /Allow AI/);
+  assert.doesNotMatch(denied.text(), /Judge|Reconnect|Requests today/);
+});
+
+test("importing names merges text, arrays and authors alone from exports without replacing the draft", async () => {
+  let saved;
+  const page = screen({ locale: "en-US", state: reader({ topics: ["atoms"] }),
+    gamma: kept({}, { configure: async ({ settings }) => { saved = settings; }, backend: { call: async () => ({}) } }) });
+  await page.open();
+  const add = async (name, content) => {
+    const input = page.nodes().find((n) => n.props.accept?.includes(".txt"));
+    await input.props.onChange({ target: { files: [{ name, text: async () => content }] } });
+    await page.open();
+  };
+  await add("names.txt", "Ada Li\nBo Xu，Cy Wu\nJian-Wei Pan");
+  assert.match(page.text(), /3 added/);
+  await add("people.json", JSON.stringify(["Jianwei Pan", "Di Ma"]));
+  assert.match(page.text(), /1 added/);
+  await add("export.json", JSON.stringify({ format: "daily-arxiv-export", preferences: { authors: ["Ed Ma"], topics: [] } }));
+  await add("bad.json", '[{}]');
+  assert.match(page.text(), /Choose a text list/);
+  await page.press("Edit as text: Followed authors");
+  assert.match(page.nodes().find((n) => n.type === "textarea").props.value, /Ada Li\nBo Xu/);
+  await page.submit();
+  assert.deepEqual(saved.authors, ["Ada Li", "Bo Xu", "Cy Wu", "Jian-Wei Pan", "Di Ma", "Ed Ma"]);
+  assert.deepEqual(saved.topics, ["atoms"]);
 });
 
 test("what the AI model rated and sorted shows on the cards while the keyword is followed and the model ranks, and so does why it couldn't", async () => {
@@ -594,10 +712,10 @@ const settle = async (page) => { for (let i = 0; i < 60; i++) await new Promise(
 
 test("while the authors are matched in the background, the page says so rather than that it checks arXiv, and leaves their names to it", async () => {
   const paper = { id: "2601.00001", title: "Paper", abstract: "On light.", authors: ["Cy Wu"], authorCount: 1, categories: ["quant-ph"], followed: [], matches: [] };
-  for (const [started, said] of [[new Date().toISOString(), /Matching followed authors in the background…/], [new Date(Date.now() - 7200000).toISOString(), /Checking arXiv…/]]) {
+  for (const [action, said] of [["match", /Matching followed authors in the background…/], ["refresh", /Checking arXiv…/]]) {
     const calls = [];
-    const page = screen({ locale: "en-US", state: { ...reader({ authors: ["Ada Li", "Bo Xu"] }), running: true },
-      gamma: kept({ "2026-01-02": day([paper]), matching: { started, names: ["Bo Xu"] } }, { backend: { call: async (name, args) => { calls.push([name, ...args.names || args.authors || []]); return {}; } } }) });
+    const page = screen({ locale: "en-US", state: { ...reader({ authors: ["Ada Li", "Bo Xu"] }), running: true, job: { action } },
+      gamma: kept({ "2026-01-02": day([paper]), matching: { started: new Date().toISOString(), names: ["Bo Xu"] } }, { backend: { call: async (name, args) => { calls.push([name, ...args.names || args.authors || []]); return {}; } } }) });
     await page.open();
     assert.match(page.text(), said);
     // New preferences stop the job. A check starts again, the matching by itself.
@@ -609,22 +727,39 @@ test("while the authors are matched in the background, the page says so rather t
     assert.match(page.text(), /Gamma is matching the authors you follow in the background\./);
     await page.press("Show");
     assert.match(page.text(), /Who do you follow\?.*Gamma is matching.*Bo Xu.*Looking…/s);
-    // The job looks up Bo Xu. The reader can match only the other name meanwhile.
-    calls.length = 0;
-    await page.press("Match 1 name");
-    await settle(page);
-    assert.deepEqual(calls, [["identify", "Ada Li"]]);
+    assert.doesNotMatch(page.text(), /Match [12] name/);
   }
 });
 
-test("while the AI model rates a new list, the page says so rather than that it writes summaries", async () => {
-  const paper = { id: "2601.00001", title: "Paper", abstract: "On light.", authors: ["Cy Wu"], authorCount: 1, categories: ["quant-ph"], followed: [], matches: [] };
-  for (const [ranking, said] of [[true, /Your AI model is ranking the papers…/], [false, /Writing summaries…/]]) {
-    const page = screen({ locale: "en-US", state: { ...reader({ summaries: true, aiRanking: true }), running: true },
-      gamma: { ...kept({ "2026-01-02": day([paper], { ranking }) }, { backend: {} }), storage: { list: async () => [{ key: "2026-01-02", updated: new Date().toISOString() }], get: async () => day([paper], { ranking }) } } });
+test("Gamma job progress takes precedence over stale storage markers and list timestamps", async () => {
+  for (const [message, said] of [["Ranking papers", /Your AI model is ranking the papers…/], ["Writing summaries", /Writing summaries…/]]) {
+    const page = screen({ locale: "en-US", state: { ...reader(), running: true, job: { action: "refresh", progress: { message, done: 20, total: 40 } }, waiting: [{ action: "summaries", waitsFor: "line" }] },
+      gamma: kept({ "2026-01-02": day([], { ranking: true }) }) });
     await page.open();
     assert.match(page.text(), said);
+    assert.match(page.text(), /20\/40 · 1 queued/);
   }
+});
+
+test("rejected Gamma library or chat calls surface errors without marking papers", async () => {
+  const paper = { id: "2601.00001", title: "Paper", abstract: "On light.", authors: ["Cy Wu"], authorCount: 1, categories: ["quant-ph"], followed: [], matches: [] };
+  const calls = [], messages = [];
+  let failed = true;
+  const gamma = kept({ "2026-01-02": day([paper]) }, {
+    workspace: { importPdf: async () => { if (failed) throw new Error("Import failed"); } },
+    backend: { call: async (name) => { calls.push(name); } },
+    chat: { quote: async () => { throw new Error("Quote failed"); } }, ui: { message: (message) => messages.push(message) },
+  });
+  const page = screen({ locale: "en-US", state: reader({ saveOnAdd: true }), gamma });
+  await page.open();
+  await page.press("Add to library");
+  await page.press("Ask AI");
+  assert.deepEqual(messages, [{ text: "Import failed", level: "error" }, { text: "Quote failed", level: "error" }]);
+  assert.deepEqual(calls, []);
+  failed = false;
+  await page.press("Add to library");
+  await settle(page);
+  assert.deepEqual(calls, ["mark"]);
 });
 
 test("photos found one by one say when the time ran out or the model wasn't used, and so does a search for several", async () => {
@@ -753,4 +888,252 @@ test("when arXiv doesn't answer, the Google Scholar search says so in both langu
       assert.doesNotMatch(page.text(), /The search for \d+ more goes on at|继续查找其余/);
     }
   } finally { Object.assign(globalThis, { setTimeout: wait, clearTimeout: stop }); }
+});
+
+// Hold the viewport still until a test explicitly brings a card near.
+function figureFeed(t, start, count, settings = {}) {
+  const papers = Array.from({ length: count }, (_, i) => ({ id: "2612." + (start + i), title: "Paper " + i, abstract: "Atoms.", authors: ["Ada Li"], authorCount: 1, categories: ["quant-ph"] }));
+  const calls = [], pages = [], timers = new Set(), near = [];
+  const list = day(papers);
+  const props = { locale: "en-US", state: { ...reader({ figures: "ai", ...settings }), permissions: { ai: true }, ai: { decision: { ready: true } } },
+    gamma: kept({ "2026-01-02": list }, { backend: { call: async (action, { date, papers }) => {
+      calls.push([action, date, papers.map(({ paper }) => paper.id)]);
+      return Object.fromEntries(papers.map(({ paper, figures }) => [paper.id, figures[1]]));
+    } } }) };
+  const page = screen(props);
+  const { fetch, DOMParser, IntersectionObserver, setTimeout, clearTimeout } = globalThis;
+  t.after(() => Object.assign(globalThis, { fetch, DOMParser, IntersectionObserver, setTimeout, clearTimeout }));
+  globalThis.IntersectionObserver = class {
+    constructor(show) { near.push(() => show([{ isIntersecting: true }])); }
+    observe() {}
+    disconnect() {}
+  };
+  globalThis.fetch = async (url) => { pages.push(url.split("/").at(-1)); return new Response(url); };
+  globalThis.DOMParser = class {
+    parseFromString(url) {
+      const file = (i) => ({ parentElement: { closest: () => null }, querySelector: () => null,
+        querySelectorAll: () => [{ getAttribute: (key) => key === "src" ? url + "/" + i + ".png" : null }] });
+      return { querySelectorAll: (name) => name === "figure.ltx_figure" ? [file(1), file(2)] : [] };
+    }
+  };
+  globalThis.setTimeout = (run, ms, ...rest) => {
+    if (ms !== 600) return setTimeout(run, ms, ...rest);
+    timers.add(run);
+    return run;
+  };
+  globalThis.clearTimeout = (id) => { if (!timers.delete(id)) clearTimeout(id); };
+  return { page, props, list, ids: papers.map(({ id }) => id), calls, pages, timers, near };
+}
+
+test("the visible feed prepares ten AI choices before scrolling, then advances only over ranked cards", async (t) => {
+  const { page, props, list, ids, pages, calls, timers, near } = figureFeed(t, 81000, 14);
+  list.picks = 12;
+  const backend = props.gamma.backend, call = backend.call;
+  let release;
+  const hold = new Promise((resolve) => { release = resolve; });
+  backend.call = async (...args) => { const answer = await call(...args); await hold; return answer; };
+  await page.open();
+  assert.deepEqual(pages, ids.slice(0, 10));
+  assert.deepEqual(calls, [["figure", "2026-01-02", ids.slice(0, 5)]], "a full batch goes at once and the second waits");
+  release();
+  await settle(page);
+  assert.deepEqual(calls[1], ["figure", "2026-01-02", ids.slice(5, 10)]);
+  near[2]();
+  await page.open();
+  assert.deepEqual(pages, ids.slice(0, 12), "reuse the page of the card that just appeared");
+  assert.equal(timers.size, 1);
+  props.visible = false;
+  await page.open();
+  assert.equal(timers.size, 0, "a hidden feed cancels the pending batch");
+  props.visible = true;
+  await page.open();
+  await [...timers][0]();
+  assert.deepEqual(calls.flatMap(([, , batch]) => batch), ids.slice(0, 12), "each paper sent once");
+});
+
+test("figure lookahead respects the model, permission, opt-out and folded rows", async (t) => {
+  const { page, props, list, ids, pages, calls, timers, near } = figureFeed(t, 82000, 4, { figures: "first" });
+  await page.open();
+  props.state = { ...reader({ figures: "ai" }) };
+  await page.open();
+  props.state = { ...props.state, permissions: { ai: true }, ai: { decision: { ready: false } } };
+  await page.open();
+  props.state = { ...reader({ figures: "ai", prefetchFigures: false }), permissions: { ai: true }, ai: { decision: { ready: true } } };
+  await page.open();
+  assert.deepEqual(pages, []);
+  near[1]();
+  await page.open();
+  assert.deepEqual(pages, [ids[1]]);
+  await [...timers][0]();
+  assert.deepEqual(calls, [["figure", "2026-01-02", [ids[1]]]]);
+  await page.press("List view");
+  props.state = { ...reader({ figures: "ai" }), permissions: { ai: true }, ai: { decision: { ready: true } } };
+  await page.open();
+  assert.deepEqual(pages, [ids[1]]);
+  list.papers[0].figure = { label: "1", caption: "", url: "https://arxiv.org/html/" + ids[0] + "/1.png" };
+  await page.press("Feed view");
+  assert.deepEqual(pages, ids.slice(1), "stored figure needs no page");
+});
+
+test("leaving the feed stops prefetch and drops a late response", async (t) => {
+  const { page, pages, calls, timers } = figureFeed(t, 83000, 5);
+  let release;
+  const hold = new Promise((resolve) => { release = resolve; }), fetch = globalThis.fetch;
+  globalThis.fetch = async (url) => { const response = await fetch(url); await hold; return response; };
+  await page.open();
+  await page.press("Saved");
+  release();
+  await settle(page);
+  assert.deepEqual([pages.length, calls.length, timers.size], [1, 0, 0]);
+});
+
+test("a slow date change does not restart the previous day's unsent choices", async (t) => {
+  const { page, props, list, calls, timers } = figureFeed(t, 89000, 2);
+  await page.open();
+  assert.equal(timers.size, 1);
+  let release;
+  props.gamma.storage.list = () => new Promise((resolve) => { release = resolve; });
+  props.gamma.storage.get = async () => day([{ ...list.papers[0], id: "2612.89003" }]);
+  await page.press("Day before");
+  assert.equal(timers.size, 0);
+  release([{ key: "2026-01-01", updated: "earlier" }]);
+  await settle(page);
+  await [...timers][0]();
+  assert.deepEqual(calls, [["figure", "2026-01-01", ["2612.89003"]]]);
+});
+
+test("a refusal stops the read-ahead and honors arXiv’s Retry-After", async (t) => {
+  const { page, near } = figureFeed(t, 84000, 10);
+  let requests = 0, now = 100000;
+  t.mock.method(Date, "now", () => now);
+  globalThis.fetch = async () => { ++requests; return new Response("", { status: 429, headers: { "Retry-After": "120" } }); };
+  await page.open();
+  now += 60000;
+  near[3]();
+  await page.open();
+  assert.equal(requests, 1);
+});
+
+test("lookahead waits for AI ranking and replaces pending figure picks for the same date", async (t) => {
+  const { page, props, list, ids, pages, calls, timers } = figureFeed(t, 85000, 4);
+  list.picks = 2;
+  props.state = { ...props.state, job: { action: "refresh", progress: { message: "Ranking papers" } } };
+  await page.open();
+  assert.deepEqual(pages, []);
+  props.state = { ...props.state, job: { action: "refresh", progress: { message: "Writing summaries" } } };
+  await page.open();
+  assert.equal(timers.size, 1);
+  list.papers.reverse();
+  await page.open();
+  assert.equal(timers.size, 1);
+  await [...timers][0]();
+  assert.deepEqual(calls, [["figure", "2026-01-02", [ids[3], ids[2]]]]);
+});
+
+test("a paper outside the list when its answer arrived keeps the chosen figure on return", async (t) => {
+  const { page, props, list, calls, timers } = figureFeed(t, 86000, 1);
+  const backend = props.gamma.backend, call = backend.call;
+  let release;
+  const hold = new Promise((resolve) => { release = resolve; });
+  backend.call = async (...args) => { const answer = await call(...args); await hold; return answer; };
+  await page.open();
+  const sent = [...timers][0]();
+  list.picks = 0;
+  await page.open();
+  release();
+  await sent;
+  list.picks = 1;
+  await page.open();
+  assert.equal(calls.length, 1);
+  assert.equal(timers.size, 0);
+  assert.ok(page.nodes().some((node) => node.type === "img" && node.props.src.endsWith("/2.png")));
+});
+
+test("a stopped figure request can be sent again after returning to the feed", async (t) => {
+  const { page, props, calls, timers } = figureFeed(t, 87000, 1);
+  const backend = props.gamma.backend, call = backend.call;
+  let stop;
+  backend.call = () => new Promise((resolve, reject) => { stop = () => reject(new Error("Stopped")); });
+  await page.open();
+  const sent = [...timers][0]();
+  await page.press("Saved");
+  await page.press("Feed");
+  backend.call = call;
+  stop();
+  await sent;
+  assert.equal(calls.length, 1);
+  assert.doesNotMatch(page.text(), /Stopped/);
+});
+
+test("the browser's visibility also pauses unsent choices", async (t) => {
+  const { page, timers, calls } = figureFeed(t, 88000, 2);
+  const original = globalThis.document;
+  t.after(() => { globalThis.document = original; });
+  let visibility;
+  globalThis.document = { hidden: false, addEventListener(name, listener) { if (name === "visibilitychange") visibility = listener; } };
+  await page.open();
+  assert.equal(timers.size, 1);
+  document.hidden = true;
+  visibility();
+  await page.open();
+  assert.equal(timers.size, 0);
+  document.hidden = false;
+  visibility();
+  await page.open();
+  await [...timers][0]();
+  assert.equal(calls.length, 1);
+});
+
+test("the stop control targets the running Gamma job or the first due call", async () => {
+  const stopped = [];
+  const props = { locale: "en-US", state: { ...reader(), running: true, job: { action: "match", id: "job" },
+    waiting: [{ id: "later", action: "match", waitsFor: "time" }, { id: "next", action: "refresh", waitsFor: "line" }] },
+    gamma: kept({ "2026-01-02": day([]) }, { backend: { stop: async (id) => stopped.push(id) } }) };
+  const page = screen(props);
+  await page.open();
+  await page.press("Stop");
+  props.state = { ...props.state, job: null };
+  await page.open();
+  assert.match(page.text(), /Waiting for Gamma/);
+  await page.press("Stop");
+  assert.deepEqual(stopped, ["job", "next"]);
+});
+
+test("stopping an interactive author search closes native progress between batches", async () => {
+  const updates = [], calls = [];
+  const names = Array.from({ length: 7 }, (_, i) => "Ada Li" + i);
+  let finish;
+  const gamma = kept({ "2026-01-02": day([]) }, {
+    ui: { progress: (title) => { updates.push(title); return { update: (msg) => updates.push(msg), close: () => updates.push("closed") }; } },
+    backend: { call: (action, { names }) => { calls.push([action, names]); return new Promise((resolve) => { finish = resolve; }); } },
+  });
+  const page = screen({ locale: "en-US", state: reader({ authors: names }), gamma });
+  await page.open();
+  await page.press("Followed");
+  await page.press("Match people…");
+  await page.press("Match 7 names");
+  assert.deepEqual(updates, ["Match authors", "Match authors · 0/7"]);
+  await page.press("Stop");
+  finish({});
+  await settle(page);
+  assert.deepEqual(calls, [["identify", names.slice(0, 5)]]);
+  assert.deepEqual(updates.slice(2), ["closed"]);
+  assert.match(page.text(), /Match 7 names/);
+});
+
+test("only a storage conflict retries a mark, never a changed build or settings", async () => {
+  const paper = { id: "2601.00001", title: "Paper", abstract: "On light.", authors: ["Cy Wu"], authorCount: 1, categories: ["quant-ph"], followed: [], matches: [] };
+  for (const kind of ["settings", "build", "storage"]) {
+    let count = 0;
+    const gamma = kept({ "2026-01-02": day([paper]) }, { backend: { call: async () => {
+      ++count;
+      throw Object.assign(new Error("Conflict"), { status: 409, data: { kind } });
+    } } });
+    const page = screen({ locale: "en-US", state: reader({ pageSize: 10 }), gamma });
+    await page.open();
+    const save = page.nodes().find((node) => node.props["aria-label"] === "Save");
+    await save.props.onClick();
+    await settle(page);
+    assert.equal(count, kind === "storage" ? 2 : 1);
+  }
 });
