@@ -136,6 +136,21 @@ class TestDailyArxiv(unittest.TestCase):
         self.assertEqual(paper["categories"], ["quant-ph", "cs.LG"])
         self.assertFalse(self.collect(raw, {}, result["keys"])["notification"])
 
+    def test_updates_are_optional_and_merge_across_categories(self):
+        raw = feed(entry("2601.00001", "New"),
+                   entry("2508.09092v3", "Earlier title", kind="replace"),
+                   entry("2508.09092v4", "Sampling", kind="replace-cross", category="cs.LG"),
+                   entry("2512.00456", "Lasers", kind="replace-cross"))
+        self.assertEqual(self.collect(raw, {"includeUpdates": False})["keys"], ["2601.00001"])
+        result = self.collect(raw, {"includeUpdates": True}, ["2508.09092"])
+        self.assertEqual(result["notification"], "1 new paper and 2 updated papers")
+        self.assertEqual(result["data"]["scanned"], 3)
+        self.assertTrue(result["data"]["made"]["includeUpdates"])
+        papers = {p["id"]: p for p in result["data"]["papers"]}
+        self.assertEqual({key for key, p in papers.items() if p.get("revised")}, {"2508.09092", "2512.00456"})
+        self.assertEqual(papers["2508.09092"]["categories"], ["quant-ph", "cs.LG"])
+        self.assertEqual((papers["2508.09092"]["version"], papers["2508.09092"]["title"]), (4, "Sampling"))
+
     def test_affiliations_are_not_authors(self):
         raw = feed(entry("2601.12345", "Matter", names="Zoe Yu (School of Software, North (Main) Campus), Ravi Anand, Mei Tanaka (USA)"))
         paper, = self.collect(raw, {})["data"]["papers"]
@@ -207,6 +222,9 @@ class TestDailyArxiv(unittest.TestCase):
                 self.assertEqual(sum(bool(paper["followed"]) for paper in listed["papers"][:size]), size // 2)
 
     def test_new_settings(self):
+        self.assertIs(server.validate({})["includeUpdates"], False)
+        with self.assertRaises(ValueError):
+            server.validate({"includeUpdates": "false"})
         self.assertEqual(server.validate({})["pageSize"], 25)
         self.assertIs(server.validate({})["prefetchFigures"], True)
         self.assertIs(server.validate({"prefetchFigures": False})["prefetchFigures"], False)
@@ -250,6 +268,19 @@ class TestDailyArxiv(unittest.TestCase):
             server.refresh(ctx, {})
         self.assertTrue(ctx.storage["2026-01-02"]["capped"])
 
+    def test_a_revision_and_a_cross_listing_in_split_feeds_count_once(self):
+        def fetch(url, **_options):
+            category = url.rsplit("/", 1)[-1]
+            cross = entry("2508.09092", "Sampling", kind="cross", category="cs.LG")
+            update = entry("2508.09092v4", "Revised sampling", kind="replace")
+            return feed(cross) if category == "cs.LG" else feed(update) if category == "quant-ph" else feed(cross, update)
+
+        ctx = Context(settings={"categories": ["quant-ph", "cs.LG"], "includeUpdates": True}, fetch_metadata=fetch)
+        with patch.object(server, "PAGE", 2):
+            self.assertEqual(server.refresh(ctx, {})["scanned"], 1)
+        paper, = ctx.storage["2026-01-02"]["papers"]
+        self.assertEqual((paper["title"], paper["categories"], paper["revised"]), ("Revised sampling", ["cs.LG", "quant-ph"], True))
+
     def test_empty_feed_and_failure_are_distinct(self):
         ctx = Context(fetch_metadata=lambda url, **_options: feed() if "rss." in url else found())
         with self.assertRaisesRegex(ValueError, "no papers in your categories for a week"):
@@ -283,6 +314,34 @@ class TestDailyArxiv(unittest.TestCase):
         self.assertIsNone(mark(saved=False))
         self.assertEqual(sorted(ctx.storage), ["2026-01-02", "library/9901"])
 
+    def test_dislike_replaces_like_but_keeps_the_save_and_can_be_undone(self):
+        ctx = Context(fetch_metadata=lambda *_args, **_opts: feed(entry("2508.09092v4", "Sampling")))
+        server.refresh(ctx, {})
+        paper, = ctx.storage["2026-01-02"]["papers"]
+
+        def mark(**changes):
+            return server.mark(ctx, {"paper": paper, **changes})
+
+        saved = mark(liked=True, saved=True)["saved"]
+        disliked = mark(disliked=True)
+        self.assertFalse(disliked["liked"])
+        self.assertEqual(disliked["saved"], saved)
+        ctx.now += timedelta(days=1)
+        self.assertEqual(mark(disliked=True), disliked)
+        self.assertEqual(server.papers(ctx, {"list": "liked"})["found"], 0)
+        row, = server.papers(ctx, {"list": "disliked"})["papers"]
+        self.assertTrue(row["disliked"] and row["saved"])
+        for changes in ({"disliked": "yes"}, {"liked": True, "disliked": True}):
+            with self.assertRaises(ValueError):
+                mark(**changes)
+        row, = server.mark(ctx, {"papers": ["2508.09092v1"], "liked": True})
+        self.assertTrue(row["liked"] and row["saved"])
+        self.assertFalse(row["disliked"])
+        self.assertEqual(server.papers(ctx, {"list": "disliked"})["found"], 0)
+        mark(disliked=True, saved=False)
+        self.assertIsNone(mark(disliked=False))
+        self.assertNotIn("library/2508", ctx.storage)
+
     def test_marks_survive_expired_lists_and_refuse_bad_input(self):
         paper = {"id": "2601.12345", "title": "Matter", "abstract": "", "authors": [], "authorCount": 0, "categories": [],
                  "followed": [], "matches": []}
@@ -302,6 +361,13 @@ class TestDailyArxiv(unittest.TestCase):
         with self.assertRaises(ValueError):
             server.mark(ctx, {"paper": paper, "liked": True})
         self.assertEqual(storage["library/2601"], newer)
+
+    def test_only_valid_optional_version_fields_survive_a_mark(self):
+        original = TestRestore.PAPER
+        for invalid in (True, "4", 0, -1):
+            self.assertEqual(server._snapshot({**original, "version": invalid, "revised": "yes"}), original)
+        revised = {**original, "version": 4, "revised": True}
+        self.assertEqual(server._snapshot(revised), revised)
 
     def test_inputs(self):
         for invalid in ([], ["cs.LG?topic=foo"], ["../"], "cs.AI", [None], [" "]):
@@ -354,6 +420,55 @@ class TestRecommendations(unittest.TestCase):
     def tomorrow(self):
         self.ctx.now += timedelta(3 if self.ctx.now.weekday() == 4 else 1)   # the next weekday
 
+    def test_updates_respect_filters_and_notify_once_per_announcement(self):
+        self.ctx.settings.update(authors=["Zoe Yu"], personalized=False, exclude=["survey"], includeUpdates=True)
+        original, = self.refresh(entry("2508.09092v1", "First version"))
+        self.mark(original, saved=True)
+        self.tomorrow()
+        self.ctx.scheduled = True
+        items = [entry("2508.09092v4", "Sampling", kind="replace"),
+                 entry("2512.00002", "Other", "Bo Xu", kind="replace-cross"),
+                 entry("2512.00003", "Survey", kind="replace")]
+        for _ in range(2):
+            update, = self.refresh(*items)
+            self.assertEqual((update["id"], update["title"]), ("2508.09092", "Sampling"))
+        self.assertEqual(self.notices, [("1 updated paper from what you follow", "2026-01-05")])
+        row, = server.papers(self.ctx, {"list": "followed"})["papers"]
+        self.assertTrue(row["saved"] and row["revised"])
+        self.assertEqual(row["listed"], "2026-01-05")
+        self.tomorrow()
+        self.refresh(entry("2508.09092v5", "Sampling again", kind="replace"))
+        self.assertEqual(self.notices[-1], ("1 updated paper from what you follow", "2026-01-06"))
+        self.ctx.settings["includeUpdates"] = False
+        self.assertEqual(self.refresh(*items), [])
+        self.assertEqual(len(self.notices), 2)
+
+    def test_turning_updates_off_removes_revisions_kept_from_an_earlier_check(self):
+        new = entry("2601.00002", "New")
+        items = [new, entry("2508.09092v4", "Sampling", kind="replace")]
+        self.assertEqual(len(self.refresh(*items)), 1)
+        self.ctx.settings["includeUpdates"] = True
+        self.assertEqual(len(self.refresh(*items)), 2)
+        self.assertEqual(len(self.refresh(new)), 2)
+        self.ctx.settings["includeUpdates"] = False
+        self.assertEqual([p["id"] for p in self.refresh(*items)], ["2601.00002"])
+        self.assertEqual(self.ctx.storage["2026-01-02"]["scanned"], 1)
+
+    def test_unnumbered_revisions_with_identical_abstracts_keep_separate_notes(self):
+        self.ctx.settings["includeUpdates"] = True
+        item = entry("2508.09092", "Sampling", kind="replace")
+        first, = self.refresh(item)
+        self.mark({**first, "summary": "Earlier result."}, saved=True)
+        self.tomorrow()
+        second, = self.refresh(item)
+        self.ctx.ai = Model("Later result.")
+        server.summary(self.ctx, {"date": "2026-01-05", "paper": second})
+        original = self.mark(first, saved=True)
+        self.assertEqual((original["announced"], original["summary"]), ("2026-01-02", "Earlier result."))
+        current = self.mark(second, liked=True)
+        self.assertEqual(current["announced"], "2026-01-05")
+        self.assertNotIn("summary", current)
+
     def test_likes_saves_and_removals_change_the_next_refresh(self):
         first, second = self.refresh(entry("2601.00002", "Optical tweezers", summary=""),
                                      entry("2601.00001", "Stellar winds", summary=""))
@@ -375,6 +490,98 @@ class TestRecommendations(unittest.TestCase):
         self.mark(second, liked=False, saved=False)
         self.mark(first, liked=False)
         self.assertEqual([p["id"] for p in self.refresh(*items)], ["2601.00005", "2601.00004", "2601.00003"])
+
+    def test_dislike_hides_the_paper_and_later_revisions_in_every_mode(self):
+        self.ctx.settings.update(authors=["Ada Li"], includeUpdates=True)
+        item = entry("2508.09092v1", "Sampling", "Ada Li")
+        paper, = self.refresh(item)
+        self.mark(paper, disliked=True)
+        self.assertEqual(self.refresh(item), [])
+        self.tomorrow()
+        self.ctx.scheduled = True
+        update = entry("2508.09092v4", "Revised sampling", "Ada Li", kind="replace")
+        for personalized in (True, False):
+            self.ctx.settings["personalized"] = personalized
+            self.assertEqual(self.refresh(update), [])
+        self.assertFalse(self.notices)
+        self.mark(paper, disliked=False)
+        revised, = self.refresh(update)
+        self.assertEqual(revised["id"], paper["id"])
+        self.assertEqual(self.notices, [("1 updated paper from what you follow", "2026-01-05")])
+
+    def test_dislike_lowers_close_matches_only_while_personalized(self):
+        seed, = self.refresh(entry("2601.00001", "Optical tweezers", "Ada Li", summary=""))
+        self.mark(seed, disliked=True)
+        self.tomorrow()
+        items = [entry("2601.00002", "Stellar winds", "Bo Yu", summary=""),
+                 entry("2601.00003", "Optical tweezers for imaging", "Jo Wu", summary=""),
+                 entry("2601.00004", "Optical lenses", "Ada Li", summary="")]
+        def order():
+            return [paper["id"] for paper in self.refresh(*items)]
+        # A shared author and one word leave the first paper alone.
+        self.assertEqual(order(), ["2601.00004", "2601.00002", "2601.00003"])
+        self.ctx.settings["personalized"] = False
+        self.assertEqual(order(), ["2601.00004", "2601.00003", "2601.00002"])
+        self.ctx.settings.update(personalized=True, topics=["optical tweezers"])
+        self.assertEqual(self.chosen(*items)[0]["matches"], ["optical tweezers"])
+        self.ctx.settings["topics"] = []
+        self.mark(seed, disliked=False)
+        self.assertEqual(order(), ["2601.00004", "2601.00003", "2601.00002"])
+
+    def test_dislike_reasons_can_change_without_losing_a_save_or_resetting_the_mark(self):
+        seed, = self.refresh(entry("2508.09092v1", "Optical tweezers"))
+        mark = self.mark(seed, disliked=True, dislikeReason="too_old", saved=True)
+        self.tomorrow()
+        self.assertEqual(self.mark(seed, disliked=True), mark)
+        args = {"papers": ["2508.09092v4"], "disliked": True, "dislikeReason": "already_read"}
+        row, = server.mark(self.ctx, args)
+        self.assertEqual(row["dislikeReason"], "already_read")
+        for listing in ({"list": "saved"}, {"list": "disliked"}, {"date": "2026-01-02"}):
+            row, = server.papers(self.ctx, listing)["papers"]
+            self.assertEqual(row["dislikeReason"], "already_read")
+        self.assertEqual(self.mark(seed, saved=True), {**mark, "dislikeReason": "already_read"})
+        self.ctx.settings["includeUpdates"] = True
+        self.assertEqual(self.refresh(entry("2508.09092v4", "New version", kind="replace")), [])
+        self.assertNotIn("dislikeReason", self.mark(seed, disliked=False))
+        self.mark(seed, disliked=True, dislikeReason="not_interested")
+        liked = self.mark(seed, liked=True)
+        self.assertNotIn("dislikeReason", liked)
+        self.assertEqual(liked["saved"], mark["saved"])
+        for bad in ({"disliked": True, "dislikeReason": "other"}, {"disliked": False, "dislikeReason": "too_old"},
+                    {"saved": True, "dislikeReason": "already_read"}, {"disliked": True, "dislikeReason": []}):
+            with self.assertRaises(ValueError):
+                self.mark(seed, **bad)
+
+    def test_dislike_reasons_target_close_matches_and_respect_the_original_submission_month(self):
+        seed, = self.refresh(entry("2508.09092", "Optical tweezers", summary=""))
+        items = [entry("2508.00001", "Optical tweezers", kind="replace"),
+                 entry("hep-th/9901001", "Optical tweezers", kind="replace"),
+                 entry("2509.00002", "Optical tweezers", kind="replace-cross"),
+                 entry("2508.00003", "Optical tweezers"),
+                 entry("2507.00004", "Optical lenses", kind="replace")]
+        papers, *_ = server.parse_feed(feed(*items), include_updates=True)
+
+        def penalties(**changes):
+            self.mark(seed, disliked=True, **changes)
+            _, disliked = server._feedback(self.ctx.storage)
+            return ranking._recommendations(papers, [], disliked.values())[1]
+
+        legacy = penalties()
+        self.assertEqual(set(legacy), {"2508.00001", "hep-th/9901001", "2509.00002", "2508.00003"})
+        self.assertEqual(penalties(dislikeReason="not_interested"), legacy)
+        self.assertEqual(penalties(dislikeReason="not_relevant"), {key: 1.5 * value for key, value in legacy.items()})
+        self.assertEqual(set(penalties(dislikeReason="too_old")), {"2508.00001", "hep-th/9901001"})
+        self.assertEqual(penalties(dislikeReason="already_read"), {})
+
+    def test_a_disliked_paper_cannot_be_a_positive_example(self):
+        self.ctx.settings.update(authors=["Ada Li"], libraryTitles=["OPTICAL TWEEZERS"])
+        seed, = self.refresh(entry("2601.00001", "Optical tweezers", "Ada Li", summary=""))
+        self.mark(seed, saved=True, disliked=True)
+        self.tomorrow()
+        related = entry("2601.00002", "Optical tweezers for imaging", "Jo Wu", summary="")
+        self.assertEqual(self.chosen(related), [])
+        self.mark(seed, disliked=False)
+        self.assertEqual(self.chosen(related)[0]["recommendation"]["source"], "saved")
 
     def test_following_leads_and_back_catalog_tracks_current_follows(self):
         self.refresh(entry("2601.00001", "Optical tweezers", "Tomás Levy"))
@@ -759,6 +966,15 @@ class TestDays(unittest.TestCase):
         self.assertEqual(server.refresh(ctx, {"date": "2026-01-01"})["scanned"], 2)
         self.assertEqual(server.refresh(ctx, {"date": "2025-12-31"})["scanned"], 1)
 
+    def test_an_older_search_keeps_captured_updates_only_while_enabled(self):
+        raw = feed(entry("2508.09092v4", "Sampling", kind="replace"), day="2025-12-30")
+        ctx = Context(settings={"includeUpdates": True}, fetch_metadata=lambda *_args, **_options: raw)
+        server.refresh(ctx, {})
+        raw = found(("2512.00002", "Light", ["Zoe Yu"]))
+        for enabled, count in [(True, 2), (False, 1), (True, 1)]:
+            ctx.settings["includeUpdates"] = enabled
+            self.assertEqual(server.refresh(ctx, {"date": "2025-12-30"})["papers"], count)
+
     def test_older_lists_are_picked_again_for_what_is_followed_now(self):
         days = {"202512301900": "2512.00031", "202512291900": "2512.00030"}
         asked = []
@@ -878,7 +1094,8 @@ class TestPeople(unittest.TestCase):
             return {"id": key, "title": "Light", "abstract": "", "authors": list(authors), "authorCount": len(authors),
                     "categories": [], "followed": ["Someone Else"], "matches": []}
         ctx = Context(settings={"authors": ["B. Xu", "Ada Li"], "topics": ["wave"]}, storage={
-            "2026-01-01": {"papers": [paper("2512.00001", "Ada Li", "Bo Xu"), paper("2512.00002", "Cy Wu")]},
+            "2026-01-01": {"papers": [paper("2512.00001", "Ada Li", "Bo Xu"), paper("2512.00002", "Cy Wu"),
+                                      {**paper("2512.00004", "Cy Wu"), "revised": True}]},
             "2025-12-31": {"papers": [paper("2512.00001", "Ada Li", "Bo Xu"), paper("2512.00003", "Bo Xu"), {**paper("2512.00004", "Cy Wu"), "title": "Waves"}]}})
         rows = server.papers(ctx, {"list": "followed"})["papers"]
         self.assertEqual([(row["id"], row["followed"], row["keywords"], row["listed"]) for row in rows],
@@ -918,6 +1135,48 @@ class TestWriting(unittest.TestCase):
 
     def written(self):
         return {paper["id"]: paper.get("summary") for paper in self.ctx.storage["2026-01-02"]["papers"]}
+
+    def test_notes_stay_with_the_version_and_marks_follow_a_newer_card(self):
+        day, key = "2026-01-02", "2508.09092"
+        self.ctx.settings = {"includeUpdates": True}
+
+        def card():
+            return self.ctx.storage[day]["papers"][0]
+
+        def saved():
+            return self.ctx.storage["library/2508"]["papers"][key]
+
+        self.raw = feed(entry(key + "v1", "Original"))
+        server.refresh(self.ctx, {})
+        self.ctx.ai = Model("Original result.")
+        server.summary(self.ctx, {"date": day, "paper": card()})
+        figure = {"url": f"https://arxiv.org/html/{key}v1/x.png", "label": "Figure", "caption": "First"}
+        self.ctx.ai = TestIdentify.Decider()
+        server.figure(self.ctx, {"date": day, "papers": [{"paper": card(), "figures": [figure]}]})
+        original = card()
+        initial = server.mark(self.ctx, {"paper": original, "saved": True})
+        self.assertEqual((initial["version"], initial["figure"], initial["summary"]), (1, figure, "Original result."))
+
+        # The same day's replacement must start without the older notes.
+        self.raw = feed(entry(key + "v4", "Updated", kind="replace"))
+        server.refresh(self.ctx, {})
+        self.assertNotIn("figure", card())
+        self.assertNotIn("summary", card())
+        self.ctx.ai = Model({"papers": [{"id": key, "summary": "New result."}]})
+        server.summaries(self.ctx, {"date": day})
+        self.assertEqual(card()["summary"], "New result.")
+        self.assertEqual(saved(), initial)
+
+        server.mark(self.ctx, {"paper": card(), "liked": True})
+        self.assertEqual((saved()["version"], saved()["revised"], saved()["title"]), (4, True, "Updated"))
+        self.assertEqual((saved()["summary"], saved()["saved"]), ("New result.", initial["saved"]))
+        self.assertNotIn("figure", saved())
+        # A late summary or an undo from v1 cannot overwrite v4.
+        self.ctx.ai = Model("Another old result.")
+        server.summary(self.ctx, {"date": day, "paper": original})
+        server.mark(self.ctx, {"paper": original, "liked": False})
+        self.assertEqual((card()["summary"], saved()["summary"]), ("New result.", "New result."))
+        self.assertNotIn("figure", saved())
 
     def test_summaries_come_in_batches_and_stay(self):
         def rows(*numbers):
@@ -1107,6 +1366,34 @@ class TestRanking(unittest.TestCase):
         self.raw = feed(*(items or self.items))
         found = server.refresh(self.ctx, args)
         return found, {paper["id"]: paper for paper in self.ctx.storage["2026-01-02"]["papers"]}
+
+    def test_the_model_rates_an_update_even_if_the_original_was_seen(self):
+        self.ctx.settings["includeUpdates"] = True
+        self.ctx.storage["2026-01-01"] = {"papers": [{"id": "2512.00001", "title": "Original"}]}
+        self.ctx.ai = self.model()
+        revised = entry("2512.00001v2", "Rydberg arrays", kind="replace")
+        _, papers = self.check(revised)
+        self.assertEqual(papers["2512.00001"]["sorted"], ["neutral atoms"])
+        self.check(revised)
+        self.assertEqual(len(self.ctx.ai.calls), 1)
+        newer = entry("2512.00001v3", "Stellar winds", kind="replace")
+        _, papers = self.check(newer)
+        self.assertNotIn("sorted", papers["2512.00001"])
+        self.check(newer)
+        self.assertEqual(len(self.ctx.ai.calls), 2)
+
+    def test_disliked_papers_stay_out_of_ai_candidates_and_reading_history(self):
+        self.ctx.ai = self.model()
+        self.ctx.settings.update(includeUpdates=True, libraryTitles=["Rejected optics"])
+        self.ctx.storage["2026-01-01"] = {"papers": [{**TestRestore.PAPER, "title": "Rejected optics"}]}
+        server.mark(self.ctx, {"papers": ["2601.00001"], "disliked": True, "saved": True, "dislikeReason": "not_relevant"})
+        _, papers = self.check(entry("2601.00001v2", "Revised optics", kind="replace"), self.items[2])
+        self.assertEqual(list(papers), ["2601.00003"])
+        (prompt, _), = self.ctx.ai.calls
+        self.assertNotIn("Rejected optics", prompt)
+        self.assertNotIn("Revised optics", prompt)
+        self.assertNotIn("not_relevant", prompt)
+        self.assertIn("Photonic chips", prompt)
 
     def test_the_model_rates_a_day_and_sorts_papers_under_keywords(self):
         self.ctx.scheduled, self.ctx.settings["libraryTitles"] = True, ["Atoms in a library"]
@@ -1346,6 +1633,29 @@ class TestRestore(unittest.TestCase):
         with self.assertRaises(ValueError):
             server.restore(ctx, {"papers": [], "settings": {"authors": "Zoe Quark"}})
         self.assertIn("hep-th/9901001", ctx.storage["library/9901"]["papers"])
+
+    def test_a_dislike_round_trips_and_conflicting_imports_keep_local_feedback(self):
+        ctx = Context(storage={"2026-01-02": {"papers": [self.PAPER]}})
+        at = "2026-01-02T03:00:00+00:00"
+        def load(**marks):
+            return server.restore(ctx, {"papers": [{"id": self.PAPER["id"], **marks}]})
+        self.assertEqual(load(disliked=at, dislikeReason="too_old"), [])
+        self.assertEqual(load(disliked=at, dislikeReason="not_relevant"), [])
+        self.assertEqual(load(liked=at, saved=at), [])
+        row, = server.papers(ctx, {"list": "disliked"})["papers"]
+        self.assertTrue(row["saved"] and not row["liked"])
+        self.assertEqual(row["dislikeReason"], "too_old")
+        server.mark(ctx, {"paper": self.PAPER, "liked": True})
+        self.assertEqual(load(disliked=at), [])
+        self.assertEqual(load(disliked=at, dislikeReason="too_old"), [])
+        self.assertEqual(server.papers(ctx, {"list": "disliked"})["found"], 0)
+        self.assertNotIn("dislikeReason", ctx.storage["library/2601"]["papers"][self.PAPER["id"]])
+        with self.assertRaises(ValueError):
+            load(disliked=at, liked=at)
+        with self.assertRaises(ValueError):
+            load(disliked=at, dislikeReason="other")
+        with self.assertRaises(ValueError):
+            load(saved=at, dislikeReason="already_read")
 
 
 def result(key, title, names, doi=""):

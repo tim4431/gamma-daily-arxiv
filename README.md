@@ -13,7 +13,7 @@ Gamma, it can also [sum up papers and choose their figure](#figures-and-ai-summa
 [rank them and tell who an author is](#rank-and-match-with-your-ai-model), and you can
 [ask about them in the chat](#ask-in-the-chat).
 
-Daily arXiv 0.9 requires **Gamma extension API 2.7.0** or later within API 2.
+Daily arXiv 0.10.0 requires **Gamma extension API 2.7.0** or later within API 2.
 Update both the server and the app, then reload any open browser tabs.
 
 ## Install
@@ -73,7 +73,7 @@ this under **Preferences**, the sliders button at the top right.
 |---|---|
 | **Feed** | The papers of one day that suit you best. It starts with 25 by default. **Show more** continues that day |
 | **Followed** | Every paper by the people and on the keywords you follow, from all your daily lists. **People** and **Keywords** show one kind |
-| **Saved**, **Liked** | What you put there. It stays until you take it off |
+| **Saved**, **Liked**, **Disliked** | Papers you marked. **Disliked** appears after the first dislike |
 
 Each paper says why it is there, below its authors:
 
@@ -99,14 +99,22 @@ check with the tab closed, picks papers on the Gamma server.
 | Mode | What it does | Model used for ranking |
 |---|---|---|
 | **Matches only** | Keep followed authors and direct keyword matches. With no follows, show new papers in your categories. | None |
-| **Personalized** (default) | Use follows, likes, saves and imported library titles to find and rank related papers. | None |
+| **Personalized** (default) | Use follows, likes, dislikes, saves and imported library titles to rank related papers. | None |
 | [**Personalized with AI**](#rank-with-your-ai-model) | Show personalized results first, then use AI ratings and keyword assignments to reorder them. | Decisions |
+
+Turn on **Preferences → Include updated papers** to consider revisions in
+arXiv's latest announcement, even if you saw the original on an earlier day.
+The switch is off by default. Press **Save and refresh** to apply it.
+Revisions carry an **Updated** label and follow the same ranking and mute rules
+as new submissions. Use [**… → What changed?**](#compare-versions) to check a revision.
+Likes, dislikes and saves stay with the paper across versions.
+With AI ranking on, including revisions can increase the number of requests.
 
 **Papers per batch** sets the initial number of papers and the increment when you
 ask for more. Choose 10, 25, 50 or 100. This affects how many summaries are
 requested. AI ranking still considers the full set of eligible candidates.
 
-Changes to likes and saves take effect on the next check. **Check again** below
+Changes to likes, dislikes and saves take effect on the next check. **Check again** below
 the date does it at once. With either personalized mode, the following rules apply.
 
 - At most half of the feed comes from what you follow, unless there is too little else. The
@@ -303,18 +311,55 @@ Chinese).
 
 ![Three phones: the top of the feed, a figure further down, and saved papers in the dark theme](docs/phones.webp)
 
-## Like, save or add to library
+### Find related papers
+
+Open **… → More like this** at the far right of a card or list row. It finds up
+to eight papers in your daily lists, likes and saves. You can see the terms
+they share and save a result directly. The search runs on your Gamma server.
+Choose **Search arXiv too** to look beyond those lists using words from the
+paper's title and your categories. Muted phrases and dislikes still apply.
+
+### Compare versions
+
+On an **Updated** paper or any card for v2 or later, choose
+**… → What changed?** to compare its title,
+authors, abstract and publication details with the immediately preceding
+version. Daily arXiv uses stored versions or looks them up on arXiv. If the
+announcement has no version number, it checks the latest version. This step
+uses no AI.
+
+With your permission, **Compare excerpts with AI** sends your model up to
+40,000 characters from each version's HTML page. The excerpts can miss whole
+sections, figures or equations. Check the original versions for details.
+
+## Like, dislike, save or add to library
 
 | Button | Use it for | Where the paper goes |
 |---|---|---|
 | **Like** | Papers you enjoyed | The **Liked** tab |
+| **… → Dislike this paper** | Papers to skip on future checks | The **Disliked** tab |
 | **Save** | Papers to read later | The **Saved** tab |
 | **Add to library** | Papers to read and annotate now | Your current Gamma workspace, as a PDF |
 | **Ask AI** | Papers you have a question about | Gamma's AI chat, for [your question](#ask-in-the-chat) |
 
-To do both at once, turn on **Preferences → Save papers I add to the library**.
+To save a paper when adding it to your library, turn on **Preferences → Save papers I add to the library**.
 
-Liked and saved papers never expire. They stay until you press the button again, however
+Open **…** at the far right of a card or list row. Each of these choices skips
+that paper and its revisions on future checks. The current card stays in place.
+
+| Choice | Effect on other papers in either personalized mode |
+|---|---|
+| **Dislike this paper** | Rank close matches in the title or abstract lower |
+| **Not my area** | Lower those matches more strongly |
+| **Too old** | Lower only close matches that are revisions of papers first submitted in the same month or earlier |
+| **Already read** | Leave related papers alone |
+
+A shared author alone never lowers a paper's rank. **Matches only** keeps the
+usual order for other papers. Reopen **…** here or in **Disliked** to change
+the reason or choose **Remove dislike**. A like replaces a dislike and vice
+versa. You can keep a disliked paper in **Saved** for reference.
+
+Marked papers never expire. They stay until you press the button again, however
 many there are. Of the daily lists, Gamma keeps the last 60, as arXiv still has the older ones:
 choose the day to get it back. All of this is private to your account and the same on
 all your devices. If your workspace is shared, a paper you add to the
@@ -347,14 +392,15 @@ tabs load on approach, and collapsed list rows wait until expanded.
 the model and provider for each task, any reason it is unavailable, and today's
 request count since midnight UTC. If you choose one for Daily arXiv in **Settings → Extensions →
 Daily arXiv → Options → Permissions → Model**, it answers all of Daily arXiv's requests.
-Otherwise summaries, and the websites to try for a photo, come from the model of Gamma's chat. Ranking, matching and the choice of
+Otherwise summaries, [excerpt comparisons](#compare-versions) and suggestions of
+websites to try for a photo come from the model of Gamma's chat. Ranking, matching and the choice of
 a figure or a photo are questions with set answers, which go to your **Decisions** model in
 **Settings → AI → Models**. That is the chat's model too, unless you choose another there.
 
 The model counts towards your own bill or subscription. Gamma asks you before Daily
 arXiv may use it. In the same place you can change your answer and see today's number of
 requests. [Finding photos](#photos) and, if you turn them on, [ranking and
-matching](#rank-and-match-with-your-ai-model) use it too. The other features don't. One
+matching](#rank-and-match-with-your-ai-model) use it too. One
 request sums up five papers, so a list of 25 takes five. Only the papers in the feed get
 one. With **AI's choice**, one request chooses the figures of up to five papers, and a paper
 with a single figure takes none. Provider limits and the Gamma server's shared
@@ -441,7 +487,7 @@ One message can include up to six quotes. In list view on a phone, open the row 
 - *Find the papers of last Tuesday and save the two on optical clocks.*
 - *Follow Ada Lovelace and like her latest paper.*
 
-It can read your lists, look up a day, like and save, follow and unfollow, and write
+It can read your lists, look up a day, like, dislike or save papers, follow and unfollow, and write
 the summaries of a day. Before it changes anything, the chat asks you. Daily arXiv stays
 attached for your next messages until you remove it.
 
@@ -453,7 +499,9 @@ Under **Preferences**, turn on **Daily Inbox reminder**, choose a time and
 time zone, such as `America/Los_Angeles`, and press **Save and refresh**.
 Gamma then checks arXiv every day, also when no browser is open. You get one
 Inbox message if there are new papers from what you follow, and none if there aren't. If you
-follow nothing yet, any new paper counts. The Gamma server has to be running for this.
+follow nothing yet, any new paper counts. With **Include updated papers** on,
+the same reminder counts new and updated papers separately. The Gamma server
+has to be running for this.
 
 arXiv's new list comes out at midnight in New York, Monday to Friday. That is 13:00 in
 Shanghai in winter and 12:00 in summer. A check before that time gets the list of the day
@@ -488,14 +536,15 @@ it looks for the Google Scholar profiles of those who have none and weren't sear
 Everything is under **Preferences → Your data**.
 
 - **Export my data** downloads one small JSON file with your preferences, the
-  papers you liked or saved and who the people you follow are. **Copy instead** puts the same text on the
+  papers you liked, disliked or saved and who the people you follow are. **Copy instead** puts the same text on the
   clipboard, for a phone app that doesn't offer downloads.
 - **Load a file…** opens a summary in Gamma. Choose **Load everything** to
   replace your preferences and add the papers to yours, or **Only preferences**
   to leave your papers alone. Both choices import matched author profiles
   and refresh today's list. Cancel to leave your data unchanged.
 
-Loading never removes a paper.
+Loading never removes a paper. If a like, dislike or dislike reason in the
+file conflicts with your choice on this account, your local choice stays.
 
 ![Preferences with what you follow, the three ranking modes, model details and card options](docs/preferences.webp)
 
@@ -508,13 +557,14 @@ The file holds only what you chose:
   "exported": "2026-12-24T08:00:00.000Z",
   "preferences": {
     "categories": ["quant-ph"], "authors": ["Ada Lovelace"], "topics": ["optical tweezers"], "exclude": [],
-    "personalized": true, "aiRanking": false, "aiMatching": false, "matchDaily": false,
+    "includeUpdates": false, "personalized": true, "aiRanking": false, "aiMatching": false, "matchDaily": false,
     "pageSize": 25, "figures": "first", "prefetchFigures": true, "summaries": false, "saveOnAdd": false,
     "zone": "UTC", "schedules": { "refresh": "0 8 * * *" }
   },
   "people": { "Ada Lovelace": { "scholar": "AbCdEfGhIjKl", "orcid": "0000-0002-1825-0097", "names": ["Augusta Ada King"], "site": "https://…", "photo": "https://…" } },
   "papers": [
     { "id": "2612.01234", "title": "…", "liked": "2026-12-24T07:30:00+00:00" },
+    { "id": "2612.01235", "title": "…", "disliked": "2026-12-24T07:30:30+00:00", "dislikeReason": "too_old" },
     { "id": "2612.04321", "title": "…", "saved": "2026-12-24T07:31:00+00:00" }
   ]
 }
@@ -524,7 +574,9 @@ The file holds only what you chose:
 daily check. With `matchDaily`, a successful scheduled check queues `match` automatically. `people` has the ids in the
 addresses of the Google Scholar and ORCID profiles, the other names someone signs with, their website and
 photo, for those who are matched. People whom only your AI model matched, or whose website only
-the model found, are left out. `liked` and `saved` say when you pressed the button. The title is only there so that you can read the file.
+the model found, are left out. `liked`, `disliked` and `saved` record when you pressed each button.
+The optional `dislikeReason` is `not_interested` (the default), `not_relevant`,
+`too_old` or `already_read`. The title is only there so that you can read the file.
 
 | Not in the file | How you get it back |
 |---|---|
@@ -541,9 +593,16 @@ the refresh schedule. Author matching follows that refresh when enabled.
 
 ## Privacy
 
-- To find papers, Gamma sends arXiv only your categories and, for an earlier
+- For daily lists, Gamma sends arXiv only your categories and, for an earlier
   day, its date. A paper you open or add to your library is loaded from arXiv too.
   When you load an exported file, Gamma asks arXiv for its papers by their numbers.
+- **More like this** runs locally. **Search arXiv too** sends arXiv title
+  terms and, when they fit in the query, your categories.
+- **What changed?** can request paper numbers and versions from arXiv.
+  **Compare excerpts with AI** loads the two HTML pages from arXiv and
+  sends your AI provider the arXiv number, versions and excerpts only when
+  you ask. The browser can reuse excerpts in memory while the tab is open.
+  Daily arXiv saves neither the excerpts nor the comparison to your account.
 - **Find on arXiv** sends arXiv the numbers of the library papers you chose. For a paper
   without one, or with one arXiv doesn't know, it sends its DOI and words and names from
   its title and authors.
@@ -558,8 +617,6 @@ the refresh schedule. Author matching follows that refresh when enabled.
   person's numbers. They send your AI provider the names, what is known of these people, the title of
   a paper, and the text of their web pages. Your server opens these websites and those the model
   suggests. A website you paste goes to your AI model the same way, if you allow it.
-- Without pressing one of these, turning on that matching or [**Personalized with AI**](#rank-with-your-ai-model),
-  no name leaves your server. Ranking sends the names you follow to your AI provider.
 - Your browser loads a photo from Google Scholar, from Wikimedia Commons (for a picture Wikidata
   names) or from the website where it was found, which then sees your network address and whose
   photo it is. Remove the photo or unfollow the person to stop this.
@@ -572,16 +629,18 @@ the refresh schedule. Author matching follows that refresh when enabled.
 - **AI summaries**, **Figure: AI's choice** and **Summarize** send your AI provider the
   titles, abstracts and captions, and for a single summary also text of the paper.
 - **Personalized with AI** sends it the titles, up to four authors and the start of the abstracts
-  of each day's new papers, with your keywords, followed authors and muted phrases, the titles of
-  your latest liked and saved papers and up to 10 library titles.
+  of eligible papers, including updates if enabled, with your keywords, followed authors and muted phrases, the titles of
+  your latest liked and saved papers and up to 10 library titles. The server
+  applies dislikes locally and excludes disliked papers and reasons from ranking requests.
 - **Your AI model settles uncertain matches** sends it the names it has to tell apart, the titles
   and coauthors of their papers, and what ORCID, Wikidata and Google Scholar say of each
   possible person.
 - Without these two AI features, your AI provider doesn't get your likes or saves, and the people
   you follow only when you look for photos. In the chat, it gets the papers you press **Ask AI**
-  on and what you ask Daily arXiv for there, which can include your likes, saves and follows.
+  on and what you ask Daily arXiv for there, which can include your likes, dislikes,
+  reasons, saves and follows.
 - Otherwise ranking runs on your Gamma server using your account alone. Authors,
-  keywords, muted phrases, likes, saves and imported titles stay private.
+  keywords, muted phrases, likes, dislikes, saves and imported titles stay private.
   No recommendation service receives them.
 - Everything is stored in your own account on that server.
 - To delete it, turn the extension off in **Settings → Extensions** and
@@ -593,18 +652,18 @@ the refresh schedule. Author matching follows that refresh when enabled.
 
 | It says | Reason | What helps |
 |---|---|---|
-| arXiv has nothing new for this day | arXiv publishes nothing on weekends and holidays. On a Saturday or Sunday, Daily arXiv shows Friday's list | Wait for the time at the end of the feed, or press **Check again** later |
-| None of the new papers matched | **Matches only** is selected, and none has your authors or keywords | Choose **Personalized** or add keywords |
+| No papers for this day | arXiv publishes nothing on weekends and holidays. On a Saturday or Sunday, Daily arXiv shows Friday's list | Wait for the time at the end of the feed, or press **Check again** later |
+| No matches | **Matches only** is selected, and none has your authors or keywords | Choose **Personalized** or add keywords |
 
-A paper that was on an earlier list isn't shown again. To refresh a list,
-press **Check again** below its date.
+A paper can appear again if **Include updated papers** is on and arXiv
+announces a revision. To refresh a list, press **Check again** below its date.
 
 **How are recommendations chosen?** Daily arXiv reads new submissions and
 cross-listings from the [arXiv news feed](https://info.arxiv.org/help/rss.html).
-It compares each paper with all papers you liked or saved, the papers by authors
+It compares each paper with papers you liked or saved, the papers by authors
 you currently follow on your earlier lists, and any library titles you imported.
 A like counts a little more than a save. Using both gives one paper a small extra
-boost. Earlier work by followed authors and imported titles are weaker signals.
+boost. A dislike overrides a save for ranking. Earlier work by followed authors and imported titles are weaker signals.
 
 The closest paper matters most. Another close match can add a small bonus.
 Distinctive words, phrases in titles and shared authors help. A shared name
@@ -620,7 +679,9 @@ Enter the first and last name to narrow it down.
 **What if I miss a day?** Choose it with the date and press **Find papers**. For
 today, Daily arXiv reads arXiv's news feed. For an earlier day, it searches arXiv for the papers
 sent in before that day's list. A few can be missing: those that arXiv held back
-or added to your category later.
+or added to your category later. An earlier day's search can't recover revision
+announcements you missed. It can keep revisions already on that day's list
+while **Include updated papers** is on.
 
 **Why does a formula look like `$\foo{x}$`?** Common formulas are drawn. The
 rest stay as their authors typed them.
@@ -631,9 +692,10 @@ on **Show on the top bar** for Daily arXiv. It may be a pin without a label.
 ## Update
 
 An admin opens **Extensions…**, selects **Daily arXiv** and presses
-**Update…** when offered. The update keeps your preferences, lists, likes
-and saves. If you already use AI to choose figures, the feed will now
-[prepare figures ahead](#figures-and-ai-summaries) by default.
+**Update…** when offered. The update keeps your preferences, lists and
+marked papers. **Include updated papers** stays off until you turn it on.
+If you use AI to choose figures, the feed
+[prepares figures ahead](#figures-and-ai-summaries) by default.
 
 ## Install by hand
 
@@ -667,7 +729,8 @@ Gamma and reload the browser.
 ## Develop
 
 There is nothing to build or install. `server.py` fetches papers, stores
-lists, likes and saves, and answers the chat. `writing.py` holds what the AI model is asked. `pairing.py` decides which arXiv paper a
+lists and marks, and answers the chat. `similar.py` finds related papers and
+`changes.py` compares versions. `writing.py` holds the main AI requests. `pairing.py` decides which arXiv paper a
 library paper is. `people.py` finds out who somebody is, `scholar.py` their Google Scholar profile and `portraits.py` a photo. `ranking.py` combines BM25-style keyword scoring,
 local phrase and acronym expansion, and TF-IDF cosine similarity to earlier
 papers. Repeated abstract words have diminishing returns. Selection also
@@ -683,7 +746,7 @@ SQLite database for each account, so there is no second database to back up. Its
 | Key | What it holds |
 |---|---|
 | `2026-12-24` | The list of a day, with the summaries and the figures the AI chose |
-| `library/2612` | The liked and saved papers with a number from that month, and when they were marked |
+| `library/2612` | The liked, disliked and saved papers with a number from that month, when they were marked and any dislike reason |
 | `people` | Who each followed author is: profiles, other names, website and photo |
 | `scholar` | The Google Scholar profiles that were seen on the way, and which pages were read |
 | `titles` | The titles imported from the library |

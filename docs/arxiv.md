@@ -9,8 +9,9 @@ picked by hand.
 |---|---|---|
 | `rss.arxiv.org/atom/<categories>` | The latest announcement only. `published` holds the date of the list | Today |
 | `export.arxiv.org/api/query` with `submittedDate:[… TO …]` | Papers by the time they were submitted | An earlier day |
-| `export.arxiv.org/api/query` with `id_list=…` | These papers, without the ids arXiv doesn't have | A paper named in the chat, an exported file and a library paper with a number (100 per request) |
+| `export.arxiv.org/api/query` with `id_list=…` | Papers or specific numbered versions | Chat, exports and library papers (100 per request), and revision comparisons |
 | `export.arxiv.org/api/query` with `doi:`, `ti:` and `au:` | Papers by what their authors entered | Which arXiv paper a library paper is, ten per request |
+| `export.arxiv.org/api/query` with `ti:` and `cat:` | Papers sharing title terms in the selected categories | **Search arXiv too** under **More like this** |
 
 arXiv closes at 14:00 in New York and lists on the next weekday what came in until
 then. So the list of a weekday holds the papers submitted between the closing times of the two
@@ -21,6 +22,15 @@ arXiv lists nothing on its holidays, and the papers then follow a day later.
 The feed takes any number of categories (78 on 2026-12-26) but holds 2000 entries, replaced
 papers included. When it is full, `_announced` asks for each half of the categories. The
 search gives 2000 papers per page, and `_listed_on` reads all pages.
+
+`parse_feed` takes `new` and `cross` announcements by default. With `includeUpdates` on,
+it also takes `replace` and `replace-cross` and marks them with `revised: true`.
+The announcement date lets a revision qualify on a later day. Within a day, all
+categories and versions share one arXiv ID and one notification count. The same ID
+also keeps likes, dislikes and saves together. A search by `submittedDate` cannot retrieve
+past revision announcements, so turning on updates leaves earlier lists alone.
+Summaries and figures stay with a specific version. For revisions without a
+version number, the announcement day, title and abstract distinguish copies.
 
 On weekends and holidays the feed has no entries. `_submissions` then searches for the
 last weekday that had a list. A new list comes out at midnight in New York on weekdays, which is `comesOut` in
@@ -40,6 +50,44 @@ page, `parse_search` raises `Unanswered` immediately because Gamma caches
 that page for a minute. In both cases `scholar.search` leaves the names
 eligible for another lookup and returns `wait` and `"why": "arxiv"`.
 The view resumes the search after the wait.
+
+## Feedback and related papers
+
+Any dislike excludes the paper's ID and all revisions from future checks.
+Both personalized modes also use the strongest close textual match to a
+dislike. This requires two substantial shared words. The optional
+`dislikeReason` controls the penalty in `ranking.py`.
+
+| Reason | Penalty on a close match |
+|---|---|
+| `not_interested` or absent | Text similarity |
+| `not_relevant` | 1.5 times text similarity |
+| `too_old` | Text similarity only for revisions first submitted in the same month or earlier, by arXiv ID |
+| `already_read` | None |
+
+The ranking request to the AI model leaves out disliked papers and their
+reasons. A separate chat request for marked papers can include reasons.
+
+**More like this** uses the same text similarity and evidence threshold
+to find up to eight papers in stored lists, likes and saves. It ignores
+shared authors and skips disliked or muted papers. **Search arXiv too**
+adds up to 100 candidates from one query for pairs of up to four title terms.
+`similar.py` includes the categories when the category clause fits in 800
+characters and always checks returned papers against them locally.
+
+## Comparing versions
+
+**What changed?** compares consecutive arXiv version numbers. For example,
+v4 is compared with v3 even if the previous daily list showed v1. If the
+version is unknown, `changes.py` looks up the latest by ID. It uses stored
+versions when complete, otherwise requesting the numbered versions from arXiv.
+It compares the title, authors, abstract, comment, journal reference and DOI.
+
+**Compare excerpts with AI** is a separate request. The browser reads both
+numbered HTML pages. With permission, the model receives the paper ID,
+version numbers and up to 40,000 characters per version. The text can omit
+sections, figures or equations. The browser caches pages in memory. Daily
+arXiv stores no excerpts or AI comparison in the account.
 
 ## Papers of the library
 
@@ -146,7 +194,8 @@ a portrait: one was an atomic clock. So the model has to choose it as well.
 
 Ranking, matching and the choice of a figure or a photo ask the reader's AI model through
 `ctx.ai.decide`. Gamma routes these requests to the account's Decisions model or
-the model selected for Daily arXiv. Summaries and suggestions of websites use Chat.
+the model selected for Daily arXiv. Summaries, excerpt comparisons and
+suggestions of websites use Chat.
 The view reads both current models from `state.ai`.
 
 - **Typed answers.** Each question is a `choice` among listed values or a `score` on listed levels,

@@ -218,7 +218,7 @@ def _evidence(overlap, similarity, author):
     return strong, {"terms": terms}
 
 
-def _vectors(papers, examples):
+def _vectors(papers, seeds):
     # Estimate rarity from the feed alone. Liking many papers about a
     # subject should never make its vocabulary less distinctive. Process
     # one abstract at a time to keep large announcements inexpensive.
@@ -232,22 +232,31 @@ def _vectors(papers, examples):
         return {term: value / norm for term, value in weighted.items()}
 
     index = defaultdict(list)
-    for i, (paper, _, _) in enumerate(examples):
+    for i, paper in enumerate(seeds):
         for term, value in normalized(paper).items():
             index[term].append((i, value))
     return index, map(normalized, papers)
 
 
-def _recommendations(papers, examples):
-    """Find the closest examples by TF-IDF cosine similarity and shared authors.
+def _submission_month(paper):
+    """The original YYYYMM, including older identifiers like hep-th/9901001."""
+    key = paper["id"]
+    month = key.rsplit("/", 1)[-1][:4]
+    return ("19" if "/" in key and month.startswith("9") else "20") + month
+
+
+def _recommendations(papers, examples, disliked):
+    """Find the closest positive examples and the strongest textual match to a dislike.
 
     Keep interests separate: one good match on an occasional topic can beat
     many weak matches on a more common one. Only compare pairs sharing a
     feature, and never let a paper recommend itself on a same-day refresh.
     """
-    if not examples or not papers:
-        return {}
-    index, candidates = _vectors(papers, examples)
+    seeds = [paper for paper, _, _ in examples]
+    seeds.extend(paper for paper in disliked if paper.get("dislikeReason") != "already_read")
+    if not papers or not seeds:
+        return {}, {}
+    index, candidates = _vectors(papers, seeds)
 
     # Unlike an explicit follow, a surname or initials alone are too
     # ambiguous to infer a preference. Limit the effect of large collaborations.
@@ -276,19 +285,19 @@ def _recommendations(papers, examples):
             if at < len(found) and found[at][0] == i:
                 yield term, value * found[at][1]
 
-    recommendations = {}
+    recommendations, penalties = {}, {}
     for paper, features in zip(papers, candidates):
         # Years of saved papers make a long list of examples. So add up the
         # similarities first, and look closer only at the best ones.
-        similarities = [0.0] * len(examples)
+        similarities = [0.0] * len(seeds)
         for term, value in features.items():
             for i, other in index.get(term, ()):
                 similarities[i] += value * other
         people = {i: author for parts, author in names(paper) for i in authors.get(parts, ())}
         title = _fold(paper["title"]) if library_titles else ""
         neighbors = []
-        for i, similarity in enumerate(similarities):
-            seed, _, weight = examples[i]
+        for i, (seed, _, weight) in enumerate(examples):
+            similarity = similarities[i]
             boost = 0
             if i in people:
                 # The same last author on both is most often the same group.
@@ -297,6 +306,24 @@ def _recommendations(papers, examples):
             if score >= 0.08 and paper["id"] != seed.get("id") and title != library_titles.get(i):
                 neighbors.append((score, i))
         neighbors.sort(key=lambda row: row[0], reverse=True)
+
+        # A dislike needs two substantial shared words, even for a shared
+        # author. Several near-identical dislikes still count just once.
+        penalty = 0
+        for i in range(len(examples), len(seeds)):
+            similarity = similarities[i]
+            if similarity < CLOSE:
+                continue
+            choice = seeds[i].get("dislikeReason")
+            # Age feedback only concerns revisions as old as the rejected
+            # paper. New work on the same subject carries no penalty.
+            if choice == "too_old" and (not paper.get("revised") or _submission_month(paper) > _submission_month(seeds[i])):
+                continue
+            amount = similarity * (1.5 if choice == "not_relevant" else 1)
+            if amount > penalty and _evidence(dict(overlap(features, i)), similarity, None)[0]:
+                penalty = amount
+        if penalty:
+            penalties[paper["id"]] = penalty
 
         def reason(i):
             strong, evidence = _evidence(dict(overlap(features, i)), similarities[i], people.get(i))
@@ -316,7 +343,7 @@ def _recommendations(papers, examples):
         else:
             continue
         recommendations[paper["id"]] = (score, bool(close), reason(i)[1])
-    return recommendations
+    return recommendations, penalties
 
 
 # Tracked keywords and the phrases associated with them.
@@ -530,7 +557,7 @@ def _select(ranked, room, page_size):
         paper, relevance = item.paper, item.relevance
         # A small coverage bonus gives equally good work on a less represented
         # tracked topic a chance. Similar titles get diminishing returns.
-        if relevance:
+        if relevance > 0:
             coverage = min((shown[t] for t in paper["matches"]), default=None)
             if coverage is not None:
                 relevance += 0.04 / (1 + coverage)
@@ -614,7 +641,7 @@ def unseen(papers, settings, seen):
             yield paper, title, abstract
 
 
-def shortlist(papers, settings, seen, examples=(), past=(), room=LIMIT, ratings=None):
+def shortlist(papers, settings, seen, examples=(), past=(), room=LIMIT, ratings=None, disliked=()):
     """The feed of a day, what else the reader follows in it, and how many
     papers are left for a longer feed. The feed recommends: at most half of it
     is what the reader follows, as long as there is something else. Without personalization it
@@ -630,7 +657,7 @@ def shortlist(papers, settings, seen, examples=(), past=(), room=LIMIT, ratings=
             result.pop(key, None)
         candidates.append(result)
 
-    related = _recommendations(candidates, examples) if personalized else {}
+    related, penalties = _recommendations(candidates, examples, disliked) if personalized else ({}, {})
     topic_scores = _topic_scores(candidates, hits) if personalized else {}
     if personalized:
         for key, link in _topic_links(candidates, hits, past, topics, exclude).items():
@@ -654,6 +681,14 @@ def shortlist(papers, settings, seen, examples=(), past=(), room=LIMIT, ratings=
                 matches.append(keyword)
                 paper["sorted"] = [keyword]
             strong = True
+        # A close dislike can outweigh an inferred recommendation. Explicit
+        # author and keyword matches still belong in the Followed list.
+        relevance = affinity + topic_scores.get(paper["id"], 0) + RATED[score] + (
+            FOLLOWING * (0.8 + 0.2 * len(followed)) if personalized and followed else 0)
+        if penalty := penalties.get(paper["id"]):
+            relevance -= penalty
+            if relevance <= 0:
+                strong, reason = False, None
         # Without anything to follow, all papers compete on equal terms.
         group = FOLLOWED if followed or matches or not (settings["authors"] or topics) else RELATED if strong else OTHER
         if group == OTHER:
@@ -664,7 +699,5 @@ def shortlist(papers, settings, seen, examples=(), past=(), room=LIMIT, ratings=
             paper["recommendation"] = reason
         # Turning personalization off restores the original literal title,
         # abstract and newest-first ordering, with followed authors on top.
-        relevance = affinity + topic_scores.get(paper["id"], 0) + RATED[score] + (
-            FOLLOWING * (0.8 + 0.2 * len(followed)) if personalized and followed else 0)
         ranked.append(_Candidate(paper, group, 0 if personalized else len(followed), relevance, in_title))
     return _select(ranked, room, settings.get("pageSize", LIMIT))

@@ -35,6 +35,7 @@ function comesOut(day) {
 // grid and stroke.
 const paths = {
   Heart: ["M12 20.5 4.2 12.8a5 5 0 0 1 0-7.1 5 5 0 0 1 7.1 0l.7.7.7-.7a5 5 0 0 1 7.1 7.1Z"],
+  ThumbsDown: ["M16 4H6a2 2 0 0 0-2 1.6l-1.5 7A2 2 0 0 0 4.5 15H10l-.8 3.5A2.8 2.8 0 0 0 12 22l4-8Z", "M16 3h4a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-4Z"],
   Bookmark: ["M18 21l-6-4.5L6 21V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2z"],
   Cards: ["M5 3h14a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z", "M21 21v-4a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v4"],
   Lines: ["M4 6h16", "M4 12h16", "M4 18h16"],
@@ -229,11 +230,16 @@ function corresponding(authors, creators, footnotes) {
 }
 
 // The introduction and the end say more about a result than its abstract.
-// The server gives the model 20,000 characters, so a long paper sends both ends.
-function pageText(doc) {
+// Send both ends of long papers, with a larger budget when comparing versions.
+function pageText(doc, limit) {
   const text = [...doc.querySelectorAll(".ltx_p")].filter((node) => !node.closest("figure, .ltx_abstract, .ltx_authors, .ltx_note, .ltx_appendix, .ltx_bibliography"))
     .map(reading).join("\n");
-  return text.length > 16000 ? text.slice(0, 10000) + "\n…\n" + text.slice(-6000) : text;
+  return clipText(text, limit);
+}
+
+function clipText(text, limit) {
+  const start = Math.floor(limit * 5 / 8);
+  return text.length > limit ? text.slice(0, start) + "\n…\n" + text.slice(start - limit + 3) : text;
 }
 
 // Whether what has arrived holds a whole figure with a file. The rest of a
@@ -249,6 +255,10 @@ function holdsFigure(source) {
   return false;
 }
 
+// A revision needs a fresh page and figure. Fall back to the announcement
+// date for feeds that don't supply version numbers.
+const pageId = (paper) => paper.version ? paper.id + "v" + paper.version : paper.id;
+const pageKey = (paper, day) => paper.revised && !paper.version ? paper.id + " " + (day || paper.announced || "") : pageId(paper);
 const pages = new Map();
 let slots = 2, pausePagesUntil = 0;
 const waiting = [];
@@ -259,13 +269,14 @@ async function turn(work) {
 }
 
 // Null means that arXiv has no such page. ``whole`` reads it to the end.
-function readPage(paper, whole) {
-  const key = paper.id + (whole ? " whole" : "");
-  const known = pages.get(paper.id + " whole") || pages.get(key);
+function readPage(paper, whole, day) {
+  const id = pageId(paper);
+  const version = pageKey(paper, day), key = version + (whole ? " whole" : "");
+  const known = pages.get(version + " whole") || pages.get(key);
   if (known) return known;
   const result = turn(async () => {
     if (Date.now() < pausePagesUntil) throw new Error("Waiting for arXiv");
-    const response = await fetch(PAGE + paper.id, { credentials: "omit", referrerPolicy: "no-referrer" });
+    const response = await fetch(PAGE + id, { credentials: "omit", referrerPolicy: "no-referrer" });
     if (response.status === 404) return null;
     if ([403, 429, 503].includes(response.status)) {
       const retry = response.headers.get("Retry-After");
@@ -273,6 +284,7 @@ function readPage(paper, whole) {
       pausePagesUntil = Math.max(pausePagesUntil, Date.now() + 15000, until || 0);
     }
     if (!response.ok) throw new Error("arXiv answered " + response.status);
+    if (paper.version && response.redirected && response.url !== PAGE + id) return null;
     let source = "";
     const reader = response.body.getReader(), decoder = new TextDecoder();
     for (let part = await reader.read(); !part.done; part = await reader.read()) {
@@ -280,7 +292,7 @@ function readPage(paper, whole) {
       if (!whole && holdsFigure(source)) { reader.cancel().catch(() => {}); break; }
     }
     const doc = new DOMParser().parseFromString(source, "text/html");
-    return { figures: pageFigures(doc, paper.id), contacts: pageContacts(doc, paper.authors), text: whole ? pageText(doc) : "" };
+    return { figures: pageFigures(doc, id), contacts: pageContacts(doc, paper.authors), text: whole ? pageText(doc, paper.version ? 40000 : 16000) : "" };
   });
   pages.set(key, result);
   result.catch(() => pages.delete(key));   // the next look tries again
@@ -310,7 +322,8 @@ async function collectData(gamma) {
     preferences: { ...preferences, zone, schedules: refreshOnly(schedules) },
     ...(people.length > 0 && { people: Object.fromEntries(people) }),
     papers: shelves.flatMap((shelf) => Object.values(shelf.papers))
-      .map(({ id, title, liked, saved }) => ({ id, title, ...(liked && { liked }), ...(saved && { saved }) })),
+      .map(({ id, title, liked, disliked, dislikeReason, saved }) => ({ id, title, ...(liked && { liked }),
+        ...(disliked && { disliked, ...(dislikeReason && { dislikeReason }) }), ...(saved && { saved }) })),
   };
 }
 
@@ -389,7 +402,8 @@ async function loadExport(gamma, data, everything, language) {
   // The server asks arXiv for the papers of one call at once. The cards
   // show the people and keywords the file follows.
   for (let i = 0; everything && i < data.papers.length; i += 100) {
-    const papers = data.papers.slice(i, i + 100).map((paper) => ({ id: paper?.id, liked: paper?.liked, saved: paper?.saved }));
+    const papers = data.papers.slice(i, i + 100).map((paper) => ({ id: paper?.id, liked: paper?.liked, saved: paper?.saved,
+      ...(paper?.disliked && { disliked: paper.disliked, ...(paper.dislikeReason && { dislikeReason: paper.dislikeReason }) }) }));
     unknown.push(...await gamma.backend.call("restore", { papers, settings }));
   }
   await gamma.configure({ settings, zone, schedules: refreshOnly(schedules) });
@@ -406,8 +420,8 @@ function YourData({ ui, first, checking, collect, restore }) {
   const summary = ({ papers, people = {}, preferences: { authors, topics } }) => {
     const matched = Object.keys(people).length;
     const number = (list, one) => list.length + " " + one + (list.length === 1 ? "" : "s");
-    return text([number(papers, "liked or saved paper"), number(authors, "followed author"), number(topics, "keyword"), ...(matched ? ["who " + matched + " of the authors " + (matched === 1 ? "is" : "are")] : [])].join(", ") + ".",
-      papers.length + " 篇喜欢或收藏的论文，" + authors.length + " 位关注的作者，" + topics.length + " 个关键词" + (matched ? "，" + matched + " 位作者的身份信息" : "") + "。");
+    return text([number(papers, "liked, disliked or saved paper"), number(authors, "followed author"), number(topics, "keyword"), ...(matched ? ["who " + matched + " of the authors " + (matched === 1 ? "is" : "are")] : [])].join(", ") + ".",
+      papers.length + " 篇标记为喜欢、不喜欢或收藏的论文，" + authors.length + " 位关注的作者，" + topics.length + " 个关键词" + (matched ? "，" + matched + " 位作者的身份信息" : "") + "。");
   };
   const run = async (work) => {
     setBusy(true);
@@ -456,8 +470,8 @@ function YourData({ ui, first, checking, collect, restore }) {
   };
   return h(ui.Section, { title: first ? text("Used it before?", "之前用过？") : text("Your data", "你的数据") },
     h("p", { className: "daHint" }, first ? text("Load the file you exported from another Gamma.", "载入从其他 Gamma 导出的文件。")
-      : text("Your preferences and the papers you liked or saved, in one small JSON file. Load it here or on another Gamma.",
-        "一个小型 JSON 文件，包含偏好设置以及喜欢和收藏的论文。可在这里或其他 Gamma 中载入。")),
+      : text("Your preferences and the papers you liked, disliked or saved, in one small JSON file. Load it here or on another Gamma.",
+        "一个小型 JSON 文件，包含偏好设置以及标记为喜欢、不喜欢或收藏的论文。可在这里或其他 Gamma 中载入。")),
     h("div", { className: "daDataActions" },
       h("input", { ref: file, type: "file", hidden: true, accept: ".json,application/json", "aria-label": text("Exported file", "导出的文件"), onChange: choose }),
       !first && h(ui.Button, { disabled: loading, onClick: () => run(save) },
@@ -820,7 +834,7 @@ function Preferences({ ui, state, titles, checking, first, save, allowAi, collec
     ranking: state.settings.personalized === false ? "matches" : state.settings.aiRanking ? "ai" : "local",
     pageSize: state.settings.pageSize ?? 25, titles: null, prefetchFigures: state.settings.prefetchFigures ?? true,
     figures: state.settings.figures || "first", summaries: !!state.settings.summaries, saveOnAdd: !!state.settings.saveOnAdd,
-    aiMatching: !!state.settings.aiMatching, matchDaily: !!state.settings.matchDaily,
+    includeUpdates: !!state.settings.includeUpdates, aiMatching: !!state.settings.aiMatching, matchDaily: !!state.settings.matchDaily,
     notify: !!state.daily, daily: state.daily || "08:00", zone: state.zone,
   });
   const [draft, edit] = React.useState(current);
@@ -892,7 +906,7 @@ function Preferences({ ui, state, titles, checking, first, save, allowAi, collec
     settings.authors = authors;
     settings.personalized = personalized;
     settings.aiRanking = draft.ranking === "ai";
-    for (const key of ["pageSize", "figures", "prefetchFigures", "summaries", "saveOnAdd", "aiMatching", "matchDaily"]) settings[key] = draft[key];
+    for (const key of ["includeUpdates", "pageSize", "figures", "prefetchFigures", "summaries", "saveOnAdd", "aiMatching", "matchDaily"]) settings[key] = draft[key];
     settings.language = ui.locale;   // of the summaries
     if (await save({ settings, zone: draft.zone.trim(), daily: draft.notify ? draft.daily : "", revision: state.revision, titles: draft.titles })) onDone();
   };
@@ -925,17 +939,20 @@ function Preferences({ ui, state, titles, checking, first, save, allowAi, collec
             "决策模型根据 arXiv 论文标题和合作者，比对 ORCID、Wikidata 和 Google 学术上的候选人。你可以核对结果。")),
           terms("exclude", text("Muted phrases", "屏蔽短语"), "review, survey",
             text("Skip papers containing these phrases.", "忽略包含这些短语的论文。")),
+          toggle("includeUpdates", text("Include updated papers", "推荐旧论文的新版本"),
+            text("Consider revisions in arXiv’s latest list, even for papers you’ve seen before.",
+              "将 arXiv 最新公告中的修订版纳入推荐，包括之前推荐过的论文。")),
           h("fieldset", { className: "daRanking" },
             h("legend", null, text("How to recommend papers", "推荐方式")),
             option("ranking", "matches", text("Matches only", "仅匹配关注"),
               text("Keep followed authors and literal keyword matches. With no follows, show the newest papers. No AI.",
                 "仅保留关注的作者和直接命中关键词的论文。未设置关注时按最新排序。无需 AI。")),
             option("ranking", "local", text("Personalized", "个性化推荐"),
-              text("Use likes, saves and library titles to find related work beyond your follows. Balance topics and similar titles. No AI.",
-                "根据喜欢、收藏和文库标题推荐关注范围外的相关论文，兼顾不同主题，分散相似标题。无需 AI。")),
+              text("Use likes, saves and library titles to find related work. Give less weight to papers like those you dislike. No AI.",
+                "根据喜欢、收藏和文库标题推荐相关论文。如果你标记了“不喜欢”，类似论文的排名会降低。无需 AI。")),
             option("ranking", "ai", text("Personalized with AI", "个性化推荐 + AI"),
-              text("Start with personalized results. Decisions then rates new papers and can match keywords even when the wording differs.",
-                "先展示个性化结果，再由决策模型为新论文评分，识别措辞不同但符合关键词的论文。"))),
+              text("Start with personalized results. Decisions then rates the papers and can match keywords even when the wording differs.",
+                "先展示个性化结果，再由决策模型为论文评分，识别措辞不同但符合关键词的论文。"))),
           draft.ranking === "ai" && h("small", null, text("About 100 candidates per request, including papers outside the feed. The model gets titles, opening text and first authors, follows, muted phrases and a sample of liked, saved and imported titles.",
             "每次请求约评估 100 篇候选论文，包含动态之外的论文。模型会收到标题、摘要开头、前几位作者、关注项、屏蔽短语及部分喜欢、收藏和导入的标题。")),
           h("fieldset", { className: "daChoice" }, h("legend", null, text("Papers per batch", "每批论文数")),
@@ -970,8 +987,8 @@ function Preferences({ ui, state, titles, checking, first, save, allowAi, collec
             text("Add to library then also puts the paper on your Saved list.", "点击“添加到文库”时，论文也会加入收藏。"))),
         h(Models, { ui, state, allowAi, checking }),
         !first && h(ui.Section, { title: text("In the AI chat", "在 AI 聊天中") },
-          h("small", null, text("Ask AI below a paper takes it to the chat for your question. To find, like or save papers or follow people there, type @ and choose Daily arXiv.",
-            "点击论文下方的“问 AI”，可在聊天中就该论文提问。要在聊天中查找、喜欢或收藏论文，或关注作者，请输入 @ 并选择 Daily arXiv。"))),
+          h("small", null, text("Ask AI below a paper takes it to the chat for your question. To find, like, dislike or save papers or follow people there, type @ and choose Daily arXiv.",
+            "点击论文下方的“问 AI”，可在聊天中就该论文提问。要在聊天中查找论文、标记喜欢或不喜欢、收藏论文或关注作者，请输入 @ 并选择 Daily arXiv。"))),
         h(ui.Section, null,
           toggle("notify", text("Daily Inbox reminder", "每日收件箱提醒"),
             text("Gamma gets each day’s list while the server is running, even with this tab closed, and tells you when it has papers from what you follow.",
@@ -1394,11 +1411,12 @@ function figureChoices(backend, problem) {
   }
   function add(day, paper, figures) {
     if (failed) return false;
-    if (!figures || figures.length < 2 || chosen.has(paper.id) || asked.has(paper.id)) return;
-    asked.add(paper.id);
+    const key = pageKey(paper, day);
+    if (!figures || figures.length < 2 || chosen.has(key) || asked.has(key)) return;
+    asked.add(key);
     // The server keeps up to 1,000 characters of each caption.
     const short = (value) => value.length > 1000 ? value.slice(0, 999) + "…" : value;
-    waiting.set(paper.id, { day, paper, figures: figures.map(({ url, label, caption }) => ({ url, label: short(label), caption: short(caption) })) });
+    waiting.set(key, { key, day, paper, figures: figures.map(({ url, label, caption }) => ({ url, label: short(label), caption: short(caption) })) });
     if (busy) return;
     // A steady stream of pages mustn't keep putting off the first batch.
     if (waiting.size >= 5) send();
@@ -1411,14 +1429,14 @@ function figureChoices(backend, problem) {
     while (waiting.size) {
       const current = generation, day = waiting.values().next().value.day;
       const batch = [...waiting.values()].filter((item) => item.day === day).slice(0, 5);
-      for (const { paper } of batch) waiting.delete(paper.id);
+      for (const { key } of batch) waiting.delete(key);
       try {
         const answer = await backend.call("figure", { date: day, papers: batch.map(({ paper, figures }) => ({ paper, figures })) });
         // A paper can drop out of the day's picks before the answer arrives
         // and reappear later. Keep the choice even if the day couldn't.
-        for (const { paper: { id } } of batch) if (answer?.[id]) {
-          chosen.set(id, answer[id]);
-          waiting.delete(id);
+        for (const { key, paper: { id } } of batch) if (answer?.[id]) {
+          chosen.set(key, answer[id]);
+          waiting.delete(key);
         }
       } catch (err) {
         // A failure from a previous list mustn't clear the new one's work.
@@ -1448,7 +1466,7 @@ function useAhead(React, list, editions, choose) {
     let current = true;
     async function prepare() {
       for (const { day, paper } of ahead) {
-        const found = await readPage(paper, true);
+        const found = await readPage(paper, true, day);
         if (!current || choose(day, paper, found?.figures) === false) return;
       }
     }
@@ -1481,13 +1499,13 @@ function usePage({ ui, original, figures, wanted, choose, day, visible, advance,
   React.useEffect(() => {
     if (!read) return undefined;
     let current = true;
-    readPage(original, !!selecting).then((found) => {
+    readPage(original, !!selecting, day).then((found) => {
       if (!current) return;
       setPage(found);
       if (selecting) selecting(day, original, found?.figures);
     }, () => { /* The card does without. */ });
     return () => { current = false; };
-  }, [read, selecting, day, original.id]);
+  }, [read, selecting, day, original.id, original.version]);
   return { card, contacts: page?.contacts || { names: [] }, picture: figures === "off" ? null : (figures === "ai" && chosen) || page?.figures[0] };
 }
 
@@ -1496,6 +1514,76 @@ const quoted = ({ id, title, authors, authorCount, abstract }) => ["**" + title 
   authors.join(", ") + (authorCount > authors.length ? " (" + authorCount + " authors)" : "")
   + " · [arXiv:" + id + "](https://arxiv.org/abs/" + id + ")", abstract].join("\n\n");
 
+function Similar({ ui, result, library, mark, search, pending }) {
+  const { h, text, date, glyph } = ui;
+  const { papers, online, canSearch } = result;
+  const row = (paper) => {
+    const saved = !!library.get(paper.id)?.saved;
+    const name = saved ? text("Remove from saved", "取消收藏") : text("Save", "收藏");
+    const source = paper.listed ? date(paper.listed) : paper.source === "library" ? text("Liked or saved", "喜欢或收藏") : "arXiv";
+    return h("li", { key: paper.id },
+      h("div", null,
+        h("a", { href: "https://arxiv.org/abs/" + pageId(paper), target: "_blank", rel: "noopener noreferrer" }, ...typeset(h, paper.title)),
+        h("p", { className: "daMeta" }, [paper.authors[0] && plain(paper.authors[0]), source, ...paper.terms].filter(Boolean).join(" · "))),
+      h("button", { type: "button", className: "daAct", "aria-label": name + " · " + paper.title, title: name, "aria-pressed": saved,
+        onClick: () => mark(paper, "saved") }, glyph("Bookmark", { size: 18, filled: saved })));
+  };
+  return h("div", { className: "daRelated" },
+    papers.length ? h("ul", null, ...papers.map(row)) : h("p", { className: "daHint" },
+      online ? text("No close matches found.", "没有找到相似论文。") : text("No close matches in your lists yet.", "目前的列表中还没有相似论文。")),
+    !online && canSearch && h("div", { className: "daExtend" },
+      h(ui.Button, { size: "sm", disabled: pending, onClick: search }, text("Search arXiv too", "同时搜索 arXiv")),
+      h("small", null, text("Sends title keywords and your categories to arXiv.", "会将标题关键词和所选分类发送给 arXiv。"))),
+    online && h("small", null, text("Includes results from arXiv.", "已搜索 arXiv 并合并结果。")));
+}
+
+function Versions({ ui, result, original, call, allowAi }) {
+  const { React, h, date, text, glyph } = ui;
+  const { before, after, changes, latest, source } = result;
+  const [busy, setBusy] = React.useState(false);
+  const [summary, setSummary] = React.useState("");
+  const [error, setError] = React.useState("");
+  const active = React.useRef(true);
+  React.useEffect(() => { active.current = true; return () => { active.current = false; }; }, []);
+  const compare = async () => {
+    setError("");
+    setBusy(true);
+    try {
+      if (!await allowAi() || !active.current) return;
+      const pages = await Promise.all([before, after].map(({ version }) => readPage({ ...original, version }, true)));
+      if (!active.current) return;
+      if (pages.some((page) => !page?.text.trim())) {
+        setError(text("arXiv needs to provide readable HTML for both versions. You can still open the versions above.",
+          "需要两个版本都有可读的 arXiv 网页正文。仍可通过上方链接查看原文。"));
+        return;
+      }
+      const answer = await call("compare", { id: result.id, before: before.version, after: after.version,
+        texts: pages.map((page) => page.text), language: ui.locale });
+      setSummary(answer.summary);
+    } catch (err) { setError(err.message); } finally { setBusy(false); }
+  };
+  const link = ({ url, version, date: when }) => h("a", { href: url, target: "_blank", rel: "noopener noreferrer" },
+    "v" + version, when && h("span", null, date(when, { year: "numeric", month: "short", day: "numeric" })));
+  const labels = { title: text("Title", "标题"), authors: text("Authors", "作者"), abstract: text("Abstract", "摘要"),
+    comment: text("Comments", "备注"), journal: text("Journal reference", "期刊信息"), doi: "DOI" };
+  const side = (version, value) => h("p", null, h("small", null, "v" + version), h("span", null, ...typeset(h, value || "—")));
+  return h("div", { className: "daVersions" },
+    h("div", { className: "daVersionLinks" }, link(before), "→", link(after)),
+    latest && h("p", { className: "daHint" }, text("The announcement had no version number. Showing the latest two versions on arXiv.",
+      "这条公告未注明版本号，显示的是 arXiv 上最新的两个版本。")),
+    changes.length ? changes.map((change) => h("details", { key: change.field, open: change.before.length + change.after.length < 600 },
+      h("summary", null, labels[change.field]), side(before.version, change.before), side(after.version, change.after))) :
+      h("p", null, text("No differences in the available metadata. The paper text may still have changed.", "可用的元数据没有变化，论文正文仍可能有修改。")),
+    source === "stored" && h("small", null, text("Compared fields available in your lists.", "仅对比列表中已保存的字段。")),
+    h("div", { className: "daExtend" },
+      summary ? h("p", { className: "daSummary" }, h("small", null, text("AI comparison", "AI 对比")), ...typeset(h, summary)) :
+        h(ui.Button, { size: "sm", disabled: busy, onClick: compare }, glyph("Sparkle", { size: 14 }),
+          busy ? text("Comparing…", "正在对比…") : text("Compare excerpts with AI", "用 AI 对比正文节选")),
+      h("small", null, text("AI reads excerpts from both HTML versions. Sections, figures and equations may be missing.",
+        "AI 会读取两版 HTML 正文节选，可能遗漏部分章节、图片和公式。"))),
+    error && h("p", { role: "alert" }, error));
+}
+
 function usePaper(props) {
   const { ui, paper, original, entry, folded, figures, mark, importPdf, saveOnAdd, summarize, quote } = props;
   const { React, h, icons, text, glyph } = ui;
@@ -1503,8 +1591,17 @@ function usePaper(props) {
   const [popped, setPopped] = React.useState("");
   const [people, setPeople] = React.useState(false);
   const [writing, setWriting] = React.useState(false);
+  const [panel, setPanel] = React.useState(null);
+  const details = React.useRef(null), menu = React.useRef(null);
+  React.useEffect(() => {
+    if (panel) details.current?.focus();
+  }, [panel?.kind]);
+  const closePanel = () => {
+    setPanel(null);
+    menu.current?.querySelector("button")?.focus();
+  };
   const heading = React.useId();
-  const url = "https://arxiv.org/abs/" + paper.id;
+  const url = "https://arxiv.org/abs/" + pageId(paper);
   const link = { href: url, target: "_blank", rel: "noopener noreferrer" };
   const toggle = (name, icon, label, done) => {
     const on = !!entry?.[name];
@@ -1512,6 +1609,35 @@ function usePaper(props) {
       title: on ? done : label, onClick: () => { setPopped(on ? "" : name); mark(original, name); } },
     glyph(icon, { size: 20, filled: on }), h("span", null, label));
   };
+  const disliked = !!entry?.disliked;
+  const reasons = {
+    not_interested: text("Dislike this paper", "不喜欢这篇论文"),
+    not_relevant: text("Not my area", "不是我的研究方向"),
+    too_old: text("Too old", "论文太旧"),
+    already_read: text("Already read", "已经读过"),
+  };
+  const reason = disliked && (entry.dislikeReason || "not_interested");
+  const menuLabel = disliked ? text("More actions · Disliked", "更多操作 · 已标记不喜欢") : text("More actions", "更多操作");
+  const titles = { similar: text("More like this", "更多相似论文"), changes: text("What changed?", "更新了什么？") };
+  // Only the latest open request gets to fill this panel. Keep local matches
+  // visible while arXiv is answering, even if the search fails.
+  const show = async (kind, online = false) => {
+    const request = { kind, pending: true, result: online && panel.result };
+    setPanel(request);
+    const finish = (data) => setPanel((current) => current === request ? { ...request, pending: false, ...data } : current);
+    try {
+      const result = await props.call(kind, { paper: original, date: props.day, ...(online && { online }) });
+      finish({ result });
+    } catch (err) { finish({ error: err.message }); }
+  };
+  const menuItems = [
+    { label: titles.similar, onClick: () => show("similar") },
+    ...(paper.revised || paper.version > 1 ? [{ label: titles.changes, onClick: () => show("changes") }] : []),
+    { heading: disliked ? text("Change feedback", "修改反馈") : text("Feedback", "反馈") },
+    ...(disliked ? [{ label: text("Remove dislike", "取消不喜欢"), onClick: () => mark(original, "disliked") }] : []),
+    ...Object.entries(reasons).filter(([key]) => key !== reason).map(([key, label]) =>
+      ({ label, onClick: () => mark(original, "disliked", key) })),
+  ];
   const write = async () => {
     setWriting(true);
     try { await summarize(original); } finally { setWriting(false); }
@@ -1525,12 +1651,26 @@ function usePaper(props) {
   return {
     ...usePage({ ...props, figures: folded && !open ? "off" : figures, wanted: people }),
     open, setOpen, people, setPeople, heading, link,
+    feedback: disliked && h("span", { className: "daFeedback" }, glyph("ThumbsDown", { size: 13 }),
+      reason === "not_interested" ? text("Not interested", "不感兴趣") : reasons[reason]),
+    details: panel && h("section", { className: "daDetails", ref: details, tabIndex: -1, "aria-label": titles[panel.kind],
+      onKeyDown: (event) => { if (event.key === "Escape") { event.stopPropagation(); closePanel(); } } },
+      h("header", null, h("strong", null, titles[panel.kind]),
+        h("button", { type: "button", className: "daText", onClick: closePanel }, text("Close", "关闭"))),
+      panel.pending && h("p", { role: "status", className: "daHint" }, text("Checking…", "正在查找…")),
+      panel.error && h("p", { role: "alert" }, panel.error, " ", !panel.result &&
+        h("button", { type: "button", className: "daText", onClick: () => show(panel.kind) }, text("Try again", "重试"))),
+      panel.result && (panel.kind === "similar"
+        ? h(Similar, { ui, mark, library: props.library, ...panel, search: () => show("similar", true) })
+        : h(Versions, { ui, original, result: panel.result, call: props.call, allowAi: props.allowAi }))),
     like: toggle("liked", "Heart", text("Like", "喜欢"), text("Remove like", "取消喜欢")),
+    menu: h("span", { className: "daPaperMenu", ref: menu, title: menuLabel, "data-disliked": disliked || undefined },
+      h(ui.Menu, { label: menuLabel, disabled: !props.visible, items: menuItems })),
     save: toggle("saved", "Bookmark", text("Save", "收藏"), text("Remove from saved", "取消收藏")),
     ask: h("button", { type: "button", className: "daAct da-ask", "aria-label": text("Ask AI", "问 AI"), title: text("Ask about this paper in the chat", "在聊天中询问这篇论文"),
       onClick: async () => { try { await quote(quoted(paper)); } catch (err) { props.report(err); } } }, glyph("Chat", { size: folded ? 16 : 20 }), h("span", null, text("Ask AI", "问 AI"))),
     source: h("a", { ...link, className: "daAct", "aria-label": "arXiv", title: text("Open on arXiv", "在 arXiv 打开") }, h(icons.ExternalLink, { size: 16 }), h("span", null, "arXiv")),
-    add: importPdf && h("button", { type: "button", className: "daAct", "aria-label": text("Add to library", "添加到文库"),
+    add: importPdf && h("button", { type: "button", className: "daAct da-add", "aria-label": text("Add to library", "添加到文库"),
       title: saveOnAdd ? text("Add to library and save", "添加到文库并收藏") : text("Add to library", "添加到文库"), onClick: add },
     h(icons.Plus, { size: 16 }), h("span", null, text("Add to library", "添加到文库"))),
     write: summarize && !paper.summary && h("button", { type: "button", className: "daText daWrite", disabled: writing, onClick: write },
@@ -1591,18 +1731,20 @@ function explanation(text, reason) {
 }
 
 // Why a paper is here, right below who wrote it.
-function Selected({ ui, paper, feed, pick }) {
+function Selected({ ui, paper, feed, pick, feedback }) {
   const { h, text, glyph } = ui;
   const { followed, matches, recommendation, sorted = [] } = paper;
+  const updated = paper.revised && h("strong", null, text("Updated", "已更新"), paper.version && " · v" + paper.version);
   if (!followed.length && !matches.length) {
-    return recommendation ? h("p", { className: "daWhy" }, explanation(text, recommendation)) : feed ? h("p", { className: "daWhy" }, text("New in " + paper.categories[0], paper.categories[0] + " 新论文")) : null;
+    const reason = recommendation ? explanation(text, recommendation) : feed && !updated && text("New in " + paper.categories[0], paper.categories[0] + " 新论文");
+    return updated || reason || feedback ? h("p", { className: "daWhy" }, updated, reason, feedback) : null;
   }
-  return h("div", { className: "daWhy" }, h("span", null, text("Selected for:", "入选理由：")),
+  return h("div", { className: "daWhy" }, updated, h("span", null, text("Selected for:", "入选理由：")),
     ...followed.map((name) => h("button", { key: "a" + name, type: "button", className: "daTag",
       title: text("Show papers by this author", "只看这位作者"), onClick: () => pick(name) }, name)),
     ...matches.map((name) => h("button", { key: "t" + name, type: "button", className: "daTag",
       title: sorted.includes(name) ? text("Sorted here by your AI model. Show papers on this topic", "由你的 AI 模型归入此主题。只看这个主题") : text("Show papers on this topic", "只看这个主题"),
-      onClick: () => pick(name) }, sorted.includes(name) && glyph("Sparkle", { size: 12 }), "#" + name)));
+      onClick: () => pick(name) }, sorted.includes(name) && glyph("Sparkle", { size: 12 }), "#" + name)), feedback);
 }
 
 // Readers know the head of a group rather than the first author. That is the
@@ -1617,7 +1759,7 @@ function signers({ authors }, following, mail = [], held = "") {
 function Post(props) {
   const { ui, paper, when, pick, following, feed } = props;
   const { h, text, glyph } = ui;
-  const { card, open, setOpen, people, setPeople, heading, link, contacts, picture, like, save, ask, source, add, write } = usePaper(props);
+  const { card, open, setOpen, people, setPeople, heading, link, contacts, picture, like, save, ask, source, add, menu, write, feedback, details } = usePaper(props);
   const mail = contacts.names.map(plain), last = paper.authors.at(-1);
   const [held, hold] = ui.React.useState("");
   const { lead = "arXiv", second } = signers(paper, following, mail, held);
@@ -1643,20 +1785,20 @@ function Post(props) {
       others > 3 && h("span", { className: "daFace more" }, "+" + (others - 3)))),
     people && h("ul", { className: "daPeople" }, ...paper.authors.map((name) => h("li", { key: name }, face(ui, name), h("span", null, called(name), role(name)), button(name))),
       hidden > 0 && h("li", { className: "daMeta" }, text("and " + hidden + " more", "另有 " + hidden + " 人"))),
-    h(Selected, { ui, paper, feed, pick }),
+    h(Selected, { ui, paper, feed, pick, feedback }),
     h("h3", { id: heading }, h("a", link, ...typeset(h, paper.title))),
     h(Summary, { ui, paper }),
     h("p", { className: "daAbstract" }, ...typeset(h, shown), shown && " ",
       (paper.summary || short !== paper.abstract) && h("button", { type: "button", className: "daText", "aria-expanded": open, onClick: () => setOpen(!open) },
         open ? text("Show less", "收起") : paper.summary ? text("Show abstract", "查看原文摘要") : text("… more", "… 展开")), write),
     h(Figure, { ui, picture }),
-    h("div", { className: "daActions" }, like, save, ask, source, add));
+    h("div", { className: "daActions" }, like, save, ask, source, add, menu), details);
 }
 
 function Row(props) {
   const { ui, paper, when, pick, following } = props;
   const { h, icons, text } = ui;
-  const { card, open, setOpen, heading, link, picture, like, save, ask, source, add, write } = usePaper({ ...props, folded: true });
+  const { card, open, setOpen, heading, link, picture, like, save, ask, source, add, menu, write, feedback, details } = usePaper({ ...props, folded: true });
   // A closed line starts with the people this reader follows, and the head of the group.
   const { lead, second } = signers(paper, following);
   const shown = open ? paper.authors : [...new Set([...paper.authors.filter(following), lead, second, ...paper.authors].filter(Boolean))].slice(0, 3);
@@ -1665,19 +1807,19 @@ function Row(props) {
     h("div", { className: "daLine" },
       h("button", { type: "button", className: "daFold", "aria-expanded": open, "aria-label": text("Abstract", "摘要"),
         onClick: () => setOpen(!open) }, h(icons.ChevronDown, { size: 16 })),
-      h("div", { className: "daTop" }, h("h3", { id: heading }, h("a", link, ...typeset(h, paper.title))), h(Selected, { ui, paper, pick })),
+      h("div", { className: "daTop" }, h("h3", { id: heading }, h("a", link, ...typeset(h, paper.title))), h(Selected, { ui, paper, pick, feedback })),
       h("div", { className: "daFacts" },
         h("p", { className: "daNames" }, ...shown.flatMap((name, i) => [i ? ", " : "", following(name) ? h("strong", null, name) : name]),
           more > 0 && text(" +" + more, " 等 " + paper.authorCount + " 人")),
         h("p", { className: "daCategory" }, open ? paper.categories.join(", ") : paper.categories[0]),
         when && h("p", null, when)),
       // An open row names its quiet actions below the abstract.
-      h("div", { className: "daActions" }, !open && ask, !open && source, !open && add, like, save)),
+      h("div", { className: "daActions" }, !open && ask, !open && source, !open && add, like, save, menu)),
     open && h("div", { className: "daMore" },
       h(Summary, { ui, paper }),
       h("p", { className: "daAbstract" }, ...typeset(h, paper.abstract), " ", write),
       h(Figure, { ui, picture }),
-      h("div", { className: "daActions" }, ask, source, add)));
+      h("div", { className: "daActions" }, ask, source, add)), details);
 }
 
 function Empty({ ui, icon, title, children, action }) {
@@ -1703,7 +1845,7 @@ function Stories({ ui, papers, term, pick }) {
 }
 
 // The feed recommends, and Followed has everything by the people and on the
-// keywords of this reader. Then come the saved and the liked papers. All of
+// keywords of this reader. Then come the reader's marked papers. All of
 // them show as posts or as lines.
 function Papers({ ui, view, depth, place, attempt, visible, checking, library, kept, dropped, settings, about, matching, background, failed, tab, setTab, addPapers, openPeople, layout, setLayout, query, setQuery, run, edit, selectDay, older, summarizeDay, ...card }) {
   const { React, h, icons, text, glyph, date, locale } = ui;
@@ -1716,13 +1858,13 @@ function Papers({ ui, view, depth, place, attempt, visible, checking, library, k
   // The AI model can sort a paper under a keyword that its words lack. That counts while the keyword is followed and the model ranks.
   const ranked = settings.aiRanking && settings.personalized !== false;
   const choices = visible && card.figures === "ai" ? card.choices : null;
-  const current = (paper) => {
+  const current = (paper, day = "") => {
     const found = about(paper), sorted = ranked ? topics.filter((topic) => !found.includes(topic) && paper.sorted?.some((term) => fold(term) === fold(topic))) : [];
-    return { ...paper, figure: paper.figure || choices?.chosen.get(paper.id), followed: [...new Set(paper.authors.map(card.following).filter(Boolean))], matches: [...found, ...sorted], sorted };
+    return { ...paper, figure: paper.figure || choices?.chosen.get(pageKey(paper, day)), followed: [...new Set(paper.authors.map(card.following).filter(Boolean))], matches: [...found, ...sorted], sorted };
   };
   // The papers after the picks are only in the list because the reader follows them.
   const editions = view.editions.map(({ data, ...edition }) => {
-    const papers = data.papers.map(current);
+    const papers = data.papers.map((paper) => current(paper, edition.day));
     const followed = papers.filter((paper) => paper.followed.length || paper.matches.length).length;
     return { ...edition, data: { ...data, followed, papers: papers.slice(0, data.picks) } };
   });
@@ -1761,13 +1903,13 @@ function Papers({ ui, view, depth, place, attempt, visible, checking, library, k
     const stays = follower(dropped, people);
     const wanted = ({ paper: { followed, matches }, left }) => kind !== "topics" && (followed.length || left.length) || kind !== "people" && matches.length;
     for (const { day, data } of view.lists || []) {
-      const found = data.papers.map(current).map((paper) => ({ day, paper, left: paper.authors.map(stays).filter(Boolean) })).filter((row) => !listed.has(row.paper.id) && wanted(row));
+      const found = data.papers.map((paper) => ({ day, paper: current(paper, day), left: paper.authors.map(stays).filter(Boolean) })).filter((row) => !listed.has(row.paper.id) && wanted(row));
       // The people first, then what only has a keyword.
       for (const row of found.sort((a, b) => !!b.paper.followed.length - !!a.paper.followed.length)) listed.set(row.paper.id, row);
     }
     return [...listed.values()].map(({ paper }) => paper);
   };
-  const all = tab === "feed" ? editions.flatMap(({ data }) => data.papers) : tab === "followed" ? byFollowed() : collection(tab).map(current);
+  const all = tab === "feed" ? editions.flatMap(({ data }) => data.papers) : tab === "followed" ? byFollowed() : collection(tab).map((paper) => current(paper));
   // A followed name or topic shows the papers it brought in. Other text searches.
   const reason = (paper) => [...paper.followed, ...paper.matches, ...(listed.get(paper.id)?.left || [])].some((name) => name.toLowerCase() === term);
   const known = all.some(reason);
@@ -1776,9 +1918,12 @@ function Papers({ ui, view, depth, place, attempt, visible, checking, library, k
   const count = (name) => [...library.values()].filter((paper) => paper[name]).length;
   const item = layout === "list" ? Row : Post;
   let index = 0;
-  const render = (paper, when, day = "") => h(item, { ...card, key: paper.id, ui, paper: readable(paper), original: paper, when, feed: tab === "feed" && authors.length + topics.length > 0, entry: library.get(paper.id), pick: setQuery,
-    choose, visible, day, advance, index: advance ? index++ : 0, summarize: card.summarize && ((paper) => card.summarize(day, paper)) });
-  const tabs = [["feed", text("Feed", "动态")], ["followed", text("Followed", "关注")], ["saved", text("Saved", "收藏"), count("saved")], ["liked", text("Liked", "喜欢"), count("liked")]];
+  const render = (paper, when, day = "") => h(item, { ...card, key: pageKey(paper, day), ui, paper: readable(paper), original: paper, when, feed: tab === "feed" && authors.length + topics.length > 0, entry: library.get(paper.id), pick: setQuery,
+    library, choose, visible, day, advance, index: advance ? index++ : 0, summarize: card.summarize && ((paper) => card.summarize(day, paper)) });
+  const dislikes = count("disliked");
+  const tabs = [["feed", text("Feed", "动态")], ["followed", text("Followed", "关注")],
+    ["saved", text("Saved", "收藏"), count("saved"), "Bookmark"], ["liked", text("Liked", "喜欢"), count("liked"), "Heart"]];
+  if (dislikes || tab === "disliked") tabs.push(["disliked", text("Disliked", "不喜欢"), dislikes, "ThumbsDown"]);
   const noMatch = () => h(Empty, { ui, key: "none", icon: h(icons.Search, { size: 20 }), title: text("No papers match this filter", "没有符合筛选条件的论文"),
     action: h(ui.Button, { onClick: () => setQuery("") }, text("Clear filter", "清除筛选")) },
   text("Try a shorter phrase.", "请尝试更短的关键词。"));
@@ -1812,14 +1957,17 @@ function Papers({ ui, view, depth, place, attempt, visible, checking, library, k
     : text("Get the papers arXiv listed on this day and rank them for you.", "获取 arXiv 当天发布的论文，并按你的兴趣排序。"));
   };
 
+  const scanCount = ({ scanned, made }) => text(
+    scanned + (made?.includeUpdates ? " " : " new ") + (scanned === 1 ? "paper" : "papers"),
+    scanned + (made?.includeUpdates ? " 篇论文" : " 篇新论文"));
   // A list without papers says which of the reasons it was.
-  const nothing = (day, { scanned, made }) => !scanned
-    ? h(Empty, { ui, icon: h(icons.Calendar, { size: 20 }), title: text("arXiv has nothing new for this day", "arXiv 当天没有新论文"), action: again(text("Check again", "重新检查"), day, true) },
-      text("Your categories got no new papers, or arXiv had a holiday.", "你的分类没有新论文，或当天是 arXiv 的假日。"))
-    : h(Empty, { ui, icon: h(icons.Search, { size: 20 }), title: text("None of the " + scanned + " new papers matched", scanned + " 篇新论文均不匹配"),
+  const nothing = (day, { scanned, made }, count) => !scanned
+    ? h(Empty, { ui, icon: h(icons.Calendar, { size: 20 }), title: text("No papers for this day", "当天没有论文"), action: again(text("Check again", "重新检查"), day, true) },
+      text("Your categories got no papers, or arXiv had a holiday.", "你的分类没有论文，或当天是 arXiv 的假日。"))
+    : h(Empty, { ui, icon: h(icons.Search, { size: 20 }), title: text("No matches among " + count, count + "均不匹配"),
       action: made && settings.personalized === false ? h(ui.Button, { disabled: checking, onClick: edit }, h(icons.Sliders, null), text("Preferences", "偏好设置")) : again(text("Check again", "重新检查"), day, true) },
-    made && settings.personalized === false ? text("No authors or keywords matched. Choose Personalized to see related papers.", "没有命中关注的作者或关键词。选择个性化推荐可查看相关论文。")
-      : made ? text("Your muted phrases hide them, or an earlier list had them.", "它们已被屏蔽短语隐藏，或已在之前的列表中出现。")
+    made && settings.personalized === false ? text("No remaining papers matched your authors or keywords. Choose Personalized to see related papers.", "筛选后没有论文命中关注的作者或关键词。选择个性化推荐可查看相关论文。")
+      : made ? text("You may have muted or disliked these papers, or seen them on an earlier list.", "这些论文可能已被屏蔽、被标记为不喜欢，或已在之前的列表中出现。")
       : text("Check this day again to get recommendations beyond what you follow.", "重新检查当天，可获得关注之外的推荐。"));
 
   const more = () => h(ui.Button, { onClick: older }, text("Show earlier papers", "查看更早的论文"));
@@ -1830,14 +1978,14 @@ function Papers({ ui, view, depth, place, attempt, visible, checking, library, k
     const shown = term ? editions.filter(({ data }) => data.papers.some(hit)) : editions;
     body = shown.map(({ day, updated, data }, i) => {
       const papers = term ? data.papers.filter(hit) : data.papers;
-      const total = data.papers.length, { scanned, followed } = data;
+      const total = data.papers.length, { scanned, followed } = data, count = scanCount(data);
       if (!data.categories && !updated) return h("section", { key: day, className: "daDay", "aria-label": date(day) }, head(longDate(day), picker(day)), missing(day));
       const unwritten = summarizeDay && total > 0 && !checking && data.papers.some((paper) => !paper.summary);
       const checked = new Date(data.checked || updated), sameDay = localDay(checked) === localDay();
       const left = data.left ?? scanned - total;
       return h("section", { key: day, className: "daDay", "aria-label": date(day) },
         head(longDate(day), !i && picker(day),
-          h(React.Fragment, null, total > 0 && text((term ? papers.length + " of " : "") + total + " of " + scanned + (scanned === 1 ? " new paper" : " new papers"), scanned + " 篇新论文中的 " + total + " 篇" + (term ? "，符合筛选 " + papers.length + " 篇" : "")) + " · ",
+          h(React.Fragment, null, total > 0 && text((term ? papers.length + " of " : "") + total + " of " + count, count + "中的 " + total + " 篇" + (term ? "，符合筛选 " + papers.length + " 篇" : "")) + " · ",
             total > 0 && followed > 0 && h(React.Fragment, null, h("button", { type: "button", className: "daText", onClick: () => setTab("followed") }, text(followed + " from what you follow", "来自关注 " + followed + " 篇")), " · "),
             text("checked ", "更新于 ") + checked.toLocaleString(locale, { ...(!sameDay && { month: "short", day: "numeric" }), hour: "numeric", minute: "2-digit" }), " · ", again(text("Check again", "重新检查"), day)),
           data.capped && text("arXiv cut off this list, so a few papers may be missing.", "arXiv 截断了此列表，可能缺少少量论文。"),
@@ -1845,7 +1993,7 @@ function Papers({ ui, view, depth, place, attempt, visible, checking, library, k
           ranked && data.rankProblem,
           unwritten && h(React.Fragment, null, data.problem ? data.problem + " " : text("Some papers have no AI summary yet. ", "部分论文还没有 AI 摘要。"),
             h("button", { type: "button", className: "daText", onClick: () => summarizeDay(day) }, text("Write summaries", "生成摘要")))),
-        !total ? nothing(day, data)
+        !total ? nothing(day, data, count)
         : h("div", { className: "daItems" }, ...papers.map((paper) => render(paper, "", day))),
         !term && total > 0 && left > 0 && h("div", { className: "daMoreToday" }, h(ui.Button, { disabled: checking, onClick: () => run(day, true, { more: true }) },
           text("Show " + Math.min(left, settings.pageSize ?? 25) + " more from this day", "再显示当天的 " + Math.min(left, settings.pageSize ?? 25) + " 篇"))));
@@ -1868,10 +2016,11 @@ function Papers({ ui, view, depth, place, attempt, visible, checking, library, k
     const papers = all.filter(hit);
     const shown = papers.slice(0, depth * 50);
     const short = { month: "short", day: "numeric" };
+    const marked = { saved: text("Saved ", "收藏于 "), liked: text("Liked ", "喜欢于 "), disliked: text("Disliked ", "标记于 ") }[tab];
     const when = (paper) => tab === "followed" ? date(listed.get(paper.id).day, { ...short, ...otherYear(listed.get(paper.id).day) })
-      : (tab === "saved" ? text("Saved ", "收藏于 ") : text("Liked ", "喜欢于 ")) + date((kept.get(paper.id) || library.get(paper.id))[tab], short);
+      : marked + date((kept.get(paper.id) || library.get(paper.id))[tab], short);
     const add = tab === "saved" && h(ui.Button, { size: "sm", onClick: addPapers }, h(icons.Plus, { size: 16 }), text("Add from library…", "从文库添加…"));
-    const title = { followed: text("Followed papers", "关注的论文"), saved: text("Saved papers", "收藏的论文"), liked: text("Liked papers", "喜欢的论文") }[tab];
+    const title = { followed: text("Followed papers", "关注的论文"), saved: text("Saved papers", "收藏的论文"), liked: text("Liked papers", "喜欢的论文"), disliked: text("Disliked papers", "不喜欢的论文") }[tab];
     const follows = authors.length + topics.length > 0;
     const choice = (value, label) => h("label", { key: value }, h("input", { type: "radio", name: "daKind", checked: kind === value, onChange: () => setKind(value) }), h("span", null, label));
     const kinds = tab === "followed" && authors.length > 0 && topics.length > 0 && h("fieldset", { className: "daChoice" }, h("legend", { className: "daQuiet" }, text("Show", "显示")), choice("all", text("All", "全部")), choice("people", text("People", "作者")), choice("topics", text("Keywords", "关键词")));
@@ -1887,6 +2036,7 @@ function Papers({ ui, view, depth, place, attempt, visible, checking, library, k
     body = [head(title, kinds ? [null, kinds] : all.length > 0 && add ? [null, add] : null,
       term ? text(papers.length + " of " + all.length, all.length + " 篇中的 " + papers.length + " 篇")
         : tab === "followed" ? text("Every paper by the people and on the keywords you follow, latest first.", "你关注的作者和关键词的全部论文，按时间倒序。")
+        : tab === "disliked" ? text("Future checks skip these papers and their revisions. Choose … → Remove dislike to undo.", "下次检查会跳过这些论文及其修订版。点右侧的「…」，选择「取消不喜欢」即可撤销。")
         : text("Latest first. They stay until you take them off.", "按时间倒序。除非你移除，否则会一直保留。"),
       old > 0 && follows && h(React.Fragment, null, text((old === 1 ? "1 daily list is" : old + " daily lists are") + " from before you followed all of this. ", old + " 份每日列表生成于你添加这些关注之前。"),
         h("button", { type: "button", className: "daText", disabled: checking, onClick: () => run("", true, { again: true }) }, old === 1 ? text("Check it again", "重新检查") : text("Check them again", "全部重新检查"))),
@@ -1894,6 +2044,7 @@ function Papers({ ui, view, depth, place, attempt, visible, checking, library, k
     !all.length && tab === "followed" ? h(Empty, { ui, icon: glyph("Person", { size: 20 }), title: follows ? text("Nothing from them yet", "暂时没有相关论文") : text("You don’t follow anything yet", "还没有任何关注"),
       action: h(ui.Button, { disabled: checking, onClick: edit }, h(icons.Sliders, null), text("Choose authors and keywords", "选择作者和关键词")) },
     follows ? text("Their papers appear here once a daily list has them.", "每日列表中出现相关论文后，会显示在这里。") : text("Press Follow next to a name, or add names and keywords in the preferences.", "点击姓名旁的“关注”，或在偏好设置中添加作者和关键词。"))
+    : !all.length && tab === "disliked" ? h(Empty, { ui, icon: glyph("ThumbsDown", { size: 20 }), title: text("No disliked papers", "暂无不喜欢的论文") })
     : !all.length ? h(Empty, { ui, icon: glyph(tab === "saved" ? "Bookmark" : "Heart", { size: 20 }),
       title: tab === "saved" ? text("Nothing saved yet", "还没有收藏") : text("No likes yet", "还没有喜欢的论文"), action: add },
     tab === "saved" ? text("Save a paper in your feed to read it later, or start with papers from your library.", "在动态中收藏论文，方便以后阅读，也可以从文库中的论文开始。")
@@ -1909,8 +2060,9 @@ function Papers({ ui, view, depth, place, attempt, visible, checking, library, k
     h("header", { className: "daBar" },
       h("div", { className: "daColumn" },
         h("nav", { className: "daTabs", "aria-label": text("Papers", "论文") },
-          ...tabs.map(([key, label, number]) => h("button", { key, type: "button", "aria-current": tab === key ? "page" : undefined,
-            onClick: () => setTab(key) }, label, number > 0 && " ", number > 0 && h("span", { className: "daCount" }, number)))),
+          ...tabs.map(([key, label, number, icon]) => h("button", { key, type: "button", "aria-current": tab === key ? "page" : undefined,
+            title: icon && label, onClick: () => setTab(key) },
+            icon && glyph(icon, { size: 18 }), h("span", null, label), number > 0 && h("span", { className: "daCount" }, " ", number)))),
         h("div", { className: "daTools" },
           h("span", { className: "daSwitcher", role: "group", "aria-label": text("Layout", "布局") },
             choice("feed", glyph("Cards"), text("Feed view", "动态视图")), choice("list", glyph("Lines"), text("List view", "列表视图"))),
@@ -2067,19 +2219,22 @@ export default function DailyArxiv({ React, gamma, ui: widgets, state: given, na
   const call = (name, args) => queue(() => request(name, args));
 
   const library = new Map((view?.papers || []).map((paper) => [paper.id, paper]));
-  for (const { paper, name, time } of changes) {
-    library.set(paper.id, { ...paper, liked: "", saved: "", ...library.get(paper.id), [name]: time });
+  for (const { paper, marks } of changes) {
+    library.set(paper.id, { ...paper, liked: "", disliked: "", saved: "", ...library.get(paper.id), ...marks });
   }
 
-  async function mark(paper, name) {
+  async function mark(paper, name, dislikeReason) {
     const entry = library.get(paper.id);
-    const on = !entry?.[name];
-    const change = { paper, name, time: on ? new Date().toISOString() : "" };
+    const on = !!dislikeReason || !entry?.[name];
+    const change = { paper, marks: { [name]: on ? entry?.[name] || new Date().toISOString() : "" } };
+    if (on && name === "liked") change.marks.disliked = "";
+    if (on && name === "disliked") change.marks.liked = "";
+    if (name === "disliked" || change.marks.disliked === "") change.marks.dislikeReason = dislikeReason;
     setProblem("");
     setChanges((list) => [...list, change]);
-    if (!on && tab === name) setKept((map) => map.has(paper.id) ? map : new Map(map).set(paper.id, entry));
+    if (entry && change.marks[tab] === "") setKept((map) => map.has(paper.id) ? map : new Map(map).set(paper.id, entry));
     try {
-      const stored = await call("mark", { paper, [name]: on });
+      const stored = await call("mark", { paper, [name]: on, ...(dislikeReason && { dislikeReason }) });
       setView((prev) => ({ ...prev, papers: [...prev.papers.filter(({ id }) => id !== paper.id), ...(stored ? [stored] : [])] }));
     } catch (err) {
       setProblem(err.message);
@@ -2271,8 +2426,8 @@ export default function DailyArxiv({ React, gamma, ui: widgets, state: given, na
   async function summarize(day, paper) {
     setProblem("");
     try {
-      const page = await readPage(paper, true).catch(() => null);
-      await gamma.backend.call("summary", { date: day, paper, text: page?.text || "", language: locale });
+      const page = await readPage(paper, true, day).catch(() => null);
+      await gamma.backend.call("summary", { date: day, paper, text: clipText(page?.text || "", 16000), language: locale });
     } catch (err) {
       setProblem(err.message);
     }
@@ -2374,7 +2529,7 @@ export default function DailyArxiv({ React, gamma, ui: widgets, state: given, na
       onReload: () => setProblem(""), onDone: () => { edit(false); reload(); }, onCancel: first ? null : () => edit(false) });
   } else if (!first) {
     body = h(Papers, { ui: cards, view: { ...view, daily, zone: state.zone }, depth, place, attempt, visible: visible && !over, checking, library, kept, dropped, settings: state.settings, about, matching, background, failed: !!notice, tab, setTab: openTab, addPapers, openPeople, layout, setLayout: chooseLayout,
-      query, setQuery, mark, run: (day, stay, more) => refresh(null, day, stay, more), edit: () => edit(true), selectDay: openDay, older: () => setDepth(depth + 1),
+      query, setQuery, mark, call, allowAi, run: (day, stay, more) => refresh(null, day, stay, more), edit: () => edit(true), selectDay: openDay, older: () => setDepth(depth + 1),
       quote: gamma.chat.quote, report, importPdf: gamma.workspace.importPdf, saveOnAdd: state.settings.saveOnAdd, figures: state.settings.figures || "first", following, follow,
       // The previous day's cards stay on screen until the requested list arrives.
       choices: view.attempt === attempt && ai && state.ai?.decision?.ready ? choices : null, provisional,

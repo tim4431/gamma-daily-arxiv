@@ -2,19 +2,19 @@
   "id": "daily-arxiv",
   "name": "Daily arXiv",
   "description": "Follow authors and topics on arXiv, in a daily feed that recommends papers and shows their figures. Like, save and search papers, and ask the AI chat to do it for you.",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "apiVersion": "^2.7.0",
   "cssScope": "view",
   "icon": "book",
   "permissions": {
-    "ai": "Summarize, rate and sort papers, choose their most telling figure, settle uncertain matches of the authors you follow and find their photos, each once you turn it on or ask for it."
+    "ai": "Summarize, compare, rate and sort papers, choose their most telling figure, settle uncertain matches of the authors you follow and find their photos, each once you turn it on or ask for it."
   },
   "views": [{ "id": "feed", "location": "tab" }],
   "actions": [
     {
       "id": "refresh", "title": "Find papers", "background": true, "schedule": true,
       "chat": {
-        "description": "Get the newest arXiv list, or the one of an earlier weekday, and rank its papers by the user's authors, keywords, likes and saves. Read the result with the action papers.",
+        "description": "Get the newest arXiv list, or the one of an earlier weekday, and rank its papers by the user's authors, keywords, likes, dislikes and saves. Read the result with the action papers.",
         "arguments": {
           "date": { "type": "string", "description": "An earlier day as YYYY-MM-DD. Leave it out for the newest list." },
           "more": { "type": "boolean", "description": "true for the next batch of recommended papers of that day, 25 by default" },
@@ -25,10 +25,10 @@
     {
       "id": "papers", "title": "Read your lists",
       "chat": {
-        "description": "Read the papers of a day, all papers by followed authors or on followed keywords from any day, or the saved or liked ones, with their ids, authors, a summary and why they were selected.",
+        "description": "Read the papers of a day, all papers by followed authors or on followed keywords from any day, or saved, liked or disliked papers, with their ids, authors, a summary and why they were selected.",
         "changes": false,
         "arguments": {
-          "list": { "type": "string", "choices": ["day", "followed", "saved", "liked"], "description": "Which list, day by default" },
+          "list": { "type": "string", "choices": ["day", "followed", "saved", "liked", "disliked"], "description": "Which list, day by default" },
           "date": { "type": "string", "description": "The day as YYYY-MM-DD, the newest by default. Without it, followed covers all days" },
           "search": { "type": "string", "description": "Only papers with all of these words in their title, abstract or authors" },
           "limit": { "type": "integer", "description": "How many papers, 20 by default. About 25 fit in one answer" },
@@ -37,12 +37,14 @@
       }
     },
     {
-      "id": "mark", "title": "Like or save papers",
+      "id": "mark", "title": "Like, dislike or save papers",
       "chat": {
-        "description": "Like or save papers in Daily arXiv, or take it back with false. Works for any arXiv id. This does not add a paper to the Gamma library.",
+        "description": "Like, dislike or save papers in Daily arXiv, or undo a mark with false. A like replaces a dislike and vice versa. Saving is independent. Works for any arXiv id. This does not add a paper to the Gamma library.",
         "arguments": {
           "papers": { "type": "strings", "description": "arXiv ids such as 2601.12345", "required": true },
           "liked": { "type": "boolean", "description": "true to like, false to remove the like" },
+          "disliked": { "type": "boolean", "description": "true to exclude this paper and its revisions on future checks, false to undo" },
+          "dislikeReason": { "type": "string", "choices": ["not_interested", "not_relevant", "too_old", "already_read"], "description": "Optional with disliked=true. In personalized ranking, not_interested lowers close matches, not_relevant lowers them more, too_old lowers only similarly old or older revisions, and already_read skips only this paper." },
           "saved": { "type": "boolean", "description": "true to save, false to remove from the saved papers" }
         }
       }
@@ -78,6 +80,9 @@
     { "id": "identify", "title": "Find out who authors are" },
     { "id": "scholars", "title": "Find Google Scholar profiles" },
     { "id": "photos", "title": "Find photos of people" },
-    { "id": "match", "title": "Match followed authors", "background": true }
+    { "id": "match", "title": "Match followed authors", "background": true },
+    { "id": "similar", "title": "Find similar papers" },
+    { "id": "changes", "title": "Check what changed between versions" },
+    { "id": "compare", "title": "Compare paper excerpts with AI" }
   ]
 }

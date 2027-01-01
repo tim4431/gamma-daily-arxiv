@@ -1,5 +1,5 @@
 """Daily arXiv for Gamma. The selected categories leave the server and, once
-the reader asks for it, the library papers to find on arXiv, the followed names
+the reader asks for it, paper IDs and title terms to look up on arXiv, the followed names
 for arXiv, ORCID and Wikidata, single profile ids for Google Scholar, and what
 the reader's own AI model gets to read."""
 
@@ -14,13 +14,15 @@ from xml.etree import ElementTree as ET
 from zoneinfo import ZoneInfo
 
 if __package__:  # Gamma loads the entry point as a package.
-    from . import pairing, people, portraits, scholar, writing
+    from . import changes, pairing, people, portraits, scholar, similar, writing
     from .ranking import LIMIT, RATED, Follows, cards, distinct, history_examples, shortlist, unseen
 else:  # Standalone tests.
+    import changes
     import pairing
     import people
     import portraits
     import scholar
+    import similar
     import writing
     from ranking import LIMIT, RATED, Follows, cards, distinct, history_examples, shortlist, unseen
 
@@ -33,7 +35,7 @@ CATEGORY = re.compile(r"[a-z][a-z-]{0,24}(?:\.[a-zA-Z][\w-]{0,23})?", re.ASCII)
 # Year and month, then four digits until 2014 and five since. arXiv answers
 # a whole request with an error when one number can't exist.
 BASE_ID = r"(?:0[7-9]|1[0-4])(?:0[1-9]|1[0-2])\.\d{4}|(?:1[5-9]|[2-9]\d)(?:0[1-9]|1[0-2])\.\d{5}|[a-z.-]+/\d{7}"
-PAPER_ID = re.compile(rf"(?:oai:arXiv\.org:|https?://arxiv\.org/abs/)({BASE_ID})(?:v\d+)?", re.I)
+PAPER_ID = re.compile(rf"(?:oai:arXiv\.org:|https?://arxiv\.org/abs/)({BASE_ID})(?:v(\d+))?", re.I)
 DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
 LANGUAGE = re.compile(r"[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*")
 HISTORY = 60      # lists to keep. arXiv has the older ones
@@ -45,7 +47,8 @@ PAUSE = 10      # seconds before arXiv's search is asked once more, unless it sa
 # The longest wait it may ask for that is kept to. Gamma's proxy may cut an action the reader's browser waits for at about
 # 100 seconds, and each try can take 20. In the background the next action waits meanwhile, as Gamma runs one at a time.
 PATIENCE, LATER = 20, 120
-MARKS = ("liked", "saved")
+MARKS = ("liked", "saved", "disliked")
+DISLIKE_REASONS = ("not_interested", "not_relevant", "too_old", "already_read")
 SNAPSHOT = {"id": str, "title": str, "abstract": str, "authors": list, "authorCount": int, "categories": list,
             "followed": list, "matches": list}
 
@@ -81,6 +84,7 @@ def validate(settings):
         "authors": distinct(_terms(settings.get("authors", []), "authors")),
         "topics": _terms(settings.get("topics", []), "keywords"),
         "exclude": _terms(settings.get("exclude", []), "muted phrases"),
+        "includeUpdates": _switch(settings, "includeUpdates", False),
         "personalized": _switch(settings, "personalized", True),
         "aiRanking": _switch(settings, "aiRanking", False),
         "aiMatching": _switch(settings, "aiMatching", False),
@@ -107,50 +111,74 @@ def _feed(raw):
     return root
 
 
-def _paper(entry, abstract, authors):
+def _paper(entry, abstract, authors, *, search=False):
     match = PAPER_ID.fullmatch(entry.findtext(ATOM + "id", "").strip())
     title = " ".join(entry.findtext(ATOM + "title", "").split())
     if not match or not title:
         raise ValueError("Unexpected arXiv entry. Check the categories or try again later.")
-    return {"id": match[1], "title": title, "abstract": " ".join(abstract.split()), "authors": authors,
-            "categories": [cat.get("term") for cat in entry.findall(ATOM + "category") if cat.get("term")]}
+    paper = {"id": match[1], "title": title, "abstract": " ".join(abstract.split()), "authors": authors,
+             "categories": [cat.get("term") for cat in entry.findall(ATOM + "category") if cat.get("term")]}
+    if match[2]:
+        paper["version"] = int(match[2])
+    updated = entry.findtext(ATOM + "updated", "")[:10]
+    if DAY.fullmatch(updated):
+        paper["updated"] = updated
+    # The announcement can omit fields that the search reports for each version.
+    for key, tag in (("comment", "comment"), ("journal", "journal_ref"), ("doi", "doi")):
+        value = " ".join(entry.findtext(ARXIV + tag, "").split())
+        if value or search:
+            paper[key] = value
+    return paper
 
 
 def _add(papers, paper):
     """A paper can be listed in several categories."""
     known = papers.setdefault(paper["id"], paper)
     known["categories"].extend(cat for cat in paper["categories"] if cat not in known["categories"])
+    if (paper.get("revised", False), paper.get("version", 0)) > (known.get("revised", False), known.get("version", 0)):
+        papers[paper["id"]] = {**paper, "categories": known["categories"]}
 
 
-def parse_feed(raw):
+def parse_feed(raw, include_updates=False):
     """Today's announcement: its papers, whether it was cut off, and arXiv's date for it."""
     papers, day = {}, ""
     entries = _feed(raw).findall(ATOM + "entry")
     for entry in entries:
         day = max(day, entry.findtext(ATOM + "published", "")[:10])
         kind = entry.findtext(ARXIV + "announce_type", "")
-        if kind in ("replace", "replace-cross"):
+        revised = kind in ("replace", "replace-cross")
+        if revised and not include_updates:
             continue
-        if kind not in ("new", "cross"):
+        if not revised and kind not in ("new", "cross"):
             raise ValueError("Unexpected arXiv entry. Check the categories or try again later.")
         summary = entry.findtext(ATOM + "summary", "")
-        summary = re.sub(r"^arXiv:\S+\s+Announce Type:.*?\s+Abstract:\s*", "", summary, count=1, flags=re.S)
+        header = re.match(r"^\s*arXiv:(\S+)\s+Announce Type:.*?\s+Abstract:\s*", summary, re.S)
+        if header:
+            summary = summary[header.end():]
         creators = entry.findtext(DC + "creator", "")
         # Some names come with an affiliation, which can hold commas and brackets itself.
         while (bare := re.sub(r"\s*\([^()]*\)", "", creators)) != creators:
             creators = bare
-        _add(papers, _paper(entry, summary, [name.strip() for name in creators.split(",") if name.strip()]))
+        paper = _paper(entry, summary, [name.strip() for name in creators.split(",") if name.strip()])
+        if header and "version" not in paper:
+            version = re.fullmatch(re.escape(paper["id"]) + r"v(\d+)", header[1], re.I)
+            if version:
+                paper["version"] = int(version[1])
+        if revised:
+            paper["revised"] = True
+        _add(papers, paper)
     return list(papers.values()), len(entries) >= PAGE, day if DAY.fullmatch(day) else ""
 
 
-def _announced(ctx, categories):
+def _announced(ctx, categories, include_updates):
     """The newest list. arXiv cuts off a long feed, so categories that fill one are read in two halves."""
     url = "https://rss.arxiv.org/atom/" + "+".join(categories)
-    papers, capped, day = parse_feed(ctx.fetch_metadata(url, cache_seconds=900, min_interval=3, rate_group="arxiv.org"))
+    raw = ctx.fetch_metadata(url, cache_seconds=900, min_interval=3, rate_group="arxiv.org")
+    papers, capped, day = parse_feed(raw, include_updates)
     if not capped or len(categories) == 1:
         return papers, capped, day
     half, together = len(categories) // 2, {}
-    parts = [_announced(ctx, some) for some in (categories[:half], categories[half:])]
+    parts = [_announced(ctx, some, include_updates) for some in (categories[:half], categories[half:])]
     for paper in chain.from_iterable(papers for papers, *_ in parts):
         _add(together, paper)
     return list(together.values()), any(capped for _, capped, _ in parts), max(day for *_, day in parts)
@@ -173,10 +201,9 @@ def parse_search(raw):
     if total and not entries:
         raise Unanswered("arXiv's search gave no answer. Try again in a minute.")
     papers = [_paper(entry, entry.findtext(ATOM + "summary", ""),
-                     [" ".join(name.text.split()) for name in entry.iterfind(f"{ATOM}author/{ATOM}name") if name.text])
+                     [" ".join(name.text.split()) for name in entry.iterfind(f"{ATOM}author/{ATOM}name") if name.text], search=True)
               for entry in entries]
-    return papers, total, {paper["id"]: " ".join(entry.findtext(ARXIV + "doi", "").split())
-                           for paper, entry in zip(papers, entries)}
+    return papers, total, {paper["id"]: paper["doi"] for paper in papers}
 
 
 def _search(ctx, patience=PATIENCE, **query):
@@ -288,14 +315,15 @@ def _drop(ctx, day):
     ctx.dismiss(day)
 
 
-def _submissions(ctx, categories, asked=None):
+def _submissions(ctx, settings, asked=None):
     """The papers of one day, whether arXiv cut the list off, and the day. The
     feed holds the newest list. It is empty when arXiv published nothing, as on
     weekends and holidays. Then the list before is the newest. No day at all
     means that these categories got nothing for a week."""
+    categories = sorted(settings["categories"])
     today = ctx.now.astimezone(NEWYORK).date()
     if not asked or (today - asked).days < 2:
-        papers, capped, day = _announced(ctx, categories)
+        papers, capped, day = _announced(ctx, categories, settings["includeUpdates"])
         if day == asked.isoformat() if asked else day and (papers or day in ctx.storage):
             return papers, capped, day
     if asked:
@@ -313,11 +341,12 @@ def _submissions(ctx, categories, asked=None):
 def _sought(settings):
     """What a list was made for. It is good for as long as nothing joins that."""
     return {"authors": [*settings["authors"], *chain.from_iterable(settings["names"].values())],
-            "topics": settings["topics"], "exclude": settings["exclude"]}
+            "topics": settings["topics"], "exclude": settings["exclude"], "includeUpdates": settings["includeUpdates"]}
 
 
 def _covers(listed, settings):
     """Whether a list has all that the reader follows now."""
+    # Switching on updates can't recover announcements missing from an older day's search.
     made, sought = listed.get("made"), _sought(settings)
     return bool(made) and (set(settings["categories"]) == set(listed.get("categories", ()))
                            and all(set(sought[key]) <= set(made[key]) for key in ("authors", "topics"))
@@ -328,18 +357,36 @@ def _pick(ctx, settings, papers, capped, day, more=False, ask=False):
     """Choose from the papers of a day and keep them as its list. With ``ask``,
     the reader's AI model then rates the papers it hasn't rated yet, if it
     ranks, and they are chosen again. Other picks use the ratings there are."""
-    # Another check of a day picks again. Only older editions count towards
-    # deduplication, including editions from the first API.
-    past = [paper for other in _days(ctx.storage) if other < day for paper in ctx.storage[other]["papers"]]
-    seen = {paper["id"] for paper in past}
-    # A followed author's paper of this very day shows what else could fit, too.
-    examples = history_examples(_marked(ctx.storage), settings, [*past, *papers]) if settings["personalized"] else ()
     # The feed holds one announcement. Keep what a check found in the one before.
     before, listed = ctx.storage.get(day, {}), {paper["id"] for paper in papers}
     # A check that was interrupted has kept its list but sent no notice.
     known = {paper["id"] for paper in before.get("papers", ())} - set(before.get("unsent", ()))
     previous = [paper for paper in before.get("papers", ()) if paper["id"] not in listed
-                and before.get("categories") == settings["categories"]]
+                and before.get("categories") == settings["categories"]
+                and (settings["includeUpdates"] or not paper.get("revised"))]
+    # A dislike applies to the whole paper, including later revisions. Keep
+    # it out of the candidates and out of the examples supplied by follows.
+    disliked = settings["disliked"]
+    pool = [paper for paper in chain(papers, previous) if paper["id"] not in disliked]
+    # Each paper teaches the ranking once. A newly announced revision replaces
+    # its older example and may be picked again, even if the original was seen.
+    history = {}
+    for other in _days(ctx.storage):
+        if other < day:
+            for paper in ctx.storage[other]["papers"]:
+                if paper["id"] not in disliked:
+                    history.setdefault(paper["id"], paper)
+    for paper in pool:
+        if paper.get("revised"):
+            if "version" not in paper:
+                paper["announced"] = day  # separate unnumbered revisions even when their abstracts match
+            history.pop(paper["id"], None)
+    seen, past = history.keys(), history.values()
+    # A followed author's paper of this very day shows what else could fit, too.
+    examples = ()
+    if settings["personalized"]:
+        today = (paper for paper in papers if paper["id"] not in disliked)
+        examples = history_examples(settings["positive"], settings, chain(past, today))
     size = settings["pageSize"]
     # Keep expanded days until the reader changes the page size. A "more" click
     # on an older edition always adds to what the reader can see already.
@@ -350,11 +397,13 @@ def _pick(ctx, settings, papers, capped, day, more=False, ask=False):
         room = size
     followed = settings["authors"] or settings["topics"]
     now = ctx.now.isoformat(timespec="seconds")
-    pool, rating = [*papers, *previous], settings["personalized"] and settings["aiRanking"]
+    rating = settings["personalized"] and settings["aiRanking"]
 
     def choose(problem):
         """Pick and keep the list. A second pick counts as new what the first one did."""
-        picked, rest, left = shortlist(pool, settings, seen, examples, past, room, _ratings(ctx.storage.get(day)) if rating else None)
+        ratings = _ratings(ctx.storage.get(day), papers)
+        picked, rest, left = shortlist(pool, settings, seen, examples, past, room,
+                                       ratings if rating else None, disliked=disliked.values())
         facts = {"picks": len(picked), "left": left, "room": room, "pageSize": size, "scanned": len(papers) + len(previous), "capped": capped,
                  "matched": sum(bool(paper["followed"] or paper["matches"]) for paper in [*picked, *rest]),
                  "categories": settings["categories"], "made": _sought(settings), "checked": now,
@@ -365,9 +414,9 @@ def _pick(ctx, settings, papers, capped, day, more=False, ask=False):
 
         def edition(old):
             old = old or {}
-            notes = {paper["id"]: _notes(paper) for paper in old.get("papers", ())}
-            return {"papers": [{**paper, **notes.get(paper["id"], {})} for paper in kept], **facts,
-                    **({"ratings": old["ratings"]} if old.get("ratings") else {}),   # also while the model doesn't rank
+            notes = {_edition_key(paper): _notes(paper) for paper in old.get("papers", ())}
+            return {"papers": [{**paper, **notes.get(_edition_key(paper), {})} for paper in kept], **facts,
+                    **({"ratings": ratings} if ratings else {}),   # also while the model doesn't rank
                     **({"unsent": new} if ctx.scheduled and new else {})}
         ctx.save(day, edition)
         return kept, new
@@ -386,19 +435,26 @@ def _pick(ctx, settings, papers, capped, day, more=False, ask=False):
     return {"date": day, "papers": len(kept), "new": len(new), "scanned": len(papers)}
 
 
-def _ratings(listed):
-    """What the reader's AI model said of the papers of a day: ``{id: (score, keyword or "")}``."""
+def _ratings(listed, papers=()):
+    """The day's AI ratings, omitting any paper replaced with another version."""
     stored = (listed or {}).get("ratings")
-    return {key: tuple(value) for key, value in stored.items() if isinstance(value, list) and len(value) == 2
-            and type(value[0]) is int and 0 <= value[0] < len(RATED) and isinstance(value[1], str)} if isinstance(stored, dict) else {}
+    ratings = {key: value for key, value in stored.items() if isinstance(value, list) and len(value) == 2
+               and type(value[0]) is int and 0 <= value[0] < len(RATED) and isinstance(value[1], str)} if isinstance(stored, dict) else {}
+    if ratings and papers:
+        previous = {paper["id"]: _edition_key(paper) for paper in listed.get("papers", ())}
+        for paper in papers:
+            key = paper["id"]
+            if key in previous and previous[key] != _edition_key(paper):
+                ratings.pop(key, None)
+    return ratings
 
 
-def _reader(ctx, settings):
+def _reader(settings):
     """What the model learns of the reader to rate papers: what they follow and mute,
     the titles of the papers they marked last, and a few from their library."""
     # Samples: every request repeats them, so each more title leaves room for
     # fewer papers. The latest marks tell most, and all count in the local ranking.
-    marked = sorted(_marked(ctx.storage), key=lambda row: row[0], reverse=True)[:30]
+    marked = sorted(settings["positive"], key=lambda row: row[0], reverse=True)[:30]
     return {"topics": settings["topics"], "authors": settings["authors"], "exclude": settings["exclude"],
             "read": [paper["title"] for _, _, paper, _, _ in marked], "library": settings["libraryTitles"][:10]}
 
@@ -412,7 +468,7 @@ def _rate(ctx, settings, day, papers):
     waiting = [paper for paper in papers if paper["id"] not in known]
     if not waiting:
         return 0, ""
-    reader = _reader(ctx, settings)
+    reader = _reader(settings)
     # Muted phrases alone are nothing to compare a paper with. A rating would say nothing.
     if not any(reader[key] for key in ("topics", "authors", "read", "library")):
         return 0, ""
@@ -437,7 +493,10 @@ def refresh(ctx, args):
     followed something else, the newest first."""
     settings = _preferences(ctx)
     settings["libraryTitles"] += _kept(ctx.storage, "titles") or []
-    categories = sorted(settings["categories"])
+    settings["positive"], settings["disliked"] = _feedback(ctx.storage)
+    if settings["disliked"]:
+        rejected = {paper["title"].casefold() for paper in settings["disliked"].values()}
+        settings["libraryTitles"] = [title for title in settings["libraryTitles"] if title.casefold() not in rejected]
     asked = _asked_day(args.get("date"), ctx.now)
     more, again = _switch(args, "more", False), _switch(args, "again", False)
     for day in _days(ctx.storage):
@@ -446,17 +505,19 @@ def refresh(ctx, args):
             _drop(ctx, day)
     if again:
         old = [day for day in _days(ctx.storage) if not _covers(ctx.storage[day], settings)]
-        found = [_pick(ctx, settings, *_submissions(ctx, categories, date.fromisoformat(day))) for day in old]
+        found = [_pick(ctx, settings, *_submissions(ctx, settings, date.fromisoformat(day))) for day in old]
         return {"lists": len(found), "new": sum(one["new"] for one in found)}
 
-    papers, capped, day = _submissions(ctx, categories, asked)
+    papers, capped, day = _submissions(ctx, settings, asked)
     if not day and not ctx.scheduled:
         raise ValueError("arXiv got no papers in your categories for a week. Add another category, or choose an earlier day.")
     if ctx.scheduled and settings["matchDaily"] and settings["authors"]:
         # Gamma admits a follow-up only once this check succeeds, also on a quiet day.
         ctx.queue("match")
     if ctx.scheduled and not papers and (not day or day in ctx.storage):
-        return {"date": day, "papers": len(ctx.storage.get(day, {}).get("papers", ())), "new": 0, "scanned": 0}
+        kept = ctx.storage.get(day, {}).get("papers", ())
+        if settings["includeUpdates"] or not any(paper.get("revised") for paper in kept):
+            return {"date": day, "papers": len(kept), "new": 0, "scanned": 0}
     others = [other for other in _days(ctx.storage) if other != day]
     for old in _since(ctx.storage, others)[:max(0, len(others) + 1 - HISTORY)]:
         _drop(ctx, old)
@@ -464,14 +525,19 @@ def refresh(ctx, args):
     found = _pick(ctx, settings, papers, capped, day, more, ask=not more)
     if settings["summaries"]:
         _summarize(ctx, day, settings["language"])
-    if ctx.storage[day].get("unsent"):   # Gamma sends the notice when this action ends
-        one = found["new"] == 1
-        ctx.notify(f"{found['new']} new paper{'' if one else 's'}" + (" from what you follow" if settings["authors"] or settings["topics"] else ""), target=day)
+    if unsent := ctx.storage[day].get("unsent"):   # Gamma sends the notice when this action ends
+        ids = set(unsent)
+        updates = sum(1 for paper in ctx.storage[day]["papers"] if paper.get("revised") and paper["id"] in ids)
+        counts = [(len(ids) - updates, "new"), (updates, "updated")]
+        message = " and ".join(f"{n} {kind} paper{'' if n == 1 else 's'}" for n, kind in counts if n)
+        ctx.notify(message + (" from what you follow" if settings["authors"] or settings["topics"] else ""), target=day)
         ctx.save(day, lambda old: old and {key: value for key, value in old.items() if key != "unsent"})
     return found
 
 
-def _marked(storage):
+def _feedback(storage):
+    """Collect ranking examples once per refresh. A disliked paper may still be saved for reference."""
+    positive, disliked = [], {}
     for key in storage:
         if not key.startswith("library/"):
             continue
@@ -484,14 +550,35 @@ def _marked(storage):
                 times = [datetime.fromisoformat(entry[field]).timestamp() for field in MARKS if entry.get(field)]
             except (TypeError, ValueError, OverflowError, OSError):
                 continue
-            if times:
+            if entry.get("disliked"):
+                if entry.get("dislikeReason") in DISLIKE_REASONS:
+                    paper["dislikeReason"] = entry["dislikeReason"]
+                disliked[paper["id"]] = paper
+            elif times:
                 source = "liked" if entry.get("liked") else "saved"
                 # A paper marked both ways is still only one example.
                 weight = 1.15 if len(times) == 2 else (1 if source == "liked" else 0.85)
-                yield max(times), paper["id"], paper, source, weight
+                positive.append((max(times), paper["id"], paper, source, weight))
+    return positive, disliked
 
 
-# --------------------------------------------------------- Liked and saved
+# ----------------------------------------------------------- Marked papers
+
+def _edition_key(paper):
+    """Notes belong to one version. Older cards and some feeds omit the number."""
+    version = paper.get("version") or (paper.get("announced"), bool(paper.get("revised")),
+                                       paper.get("title"), paper.get("abstract", "")[:5000])
+    return paper["id"], version
+
+
+def _newer_version(paper, before):
+    """Prefer version numbers, then dates for unnumbered revisions."""
+    if paper.get("version") and before.get("version"):
+        return paper["version"] > before["version"]
+    if paper.get("announced") and before.get("announced"):
+        return paper["announced"] > before["announced"]
+    return not before.get("revised") and (paper.get("revised") or paper.get("version", 0) > before.get("version", 0))
+
 
 def _notes(paper):
     """What the AI added to a paper: a summary and the figure it chose."""
@@ -509,7 +596,14 @@ def _snapshot(paper):
             or not re.fullmatch(BASE_ID, paper["id"], re.I)
             or any(not isinstance(value, str) for key, kind in SNAPSHOT.items() if kind is list for value in paper[key])):
         raise ValueError("Choose a paper from your lists.")
-    return {**{key: paper[key] for key in SNAPSHOT}, **_notes(paper)}
+    snapshot = {key: paper[key] for key in SNAPSHOT}
+    if type(paper.get("version")) is int and paper["version"] > 0:
+        snapshot["version"] = paper["version"]
+    if paper.get("revised") is True:
+        snapshot["revised"] = True
+        if "version" not in snapshot and isinstance(paper.get("announced"), str) and DAY.fullmatch(paper["announced"]):
+            snapshot["announced"] = paper["announced"]
+    return {**snapshot, **_notes(paper)}
 
 
 def _shelf(key):
@@ -518,7 +612,7 @@ def _shelf(key):
 
 
 def _on_shelf(ctx, key, change):
-    """Change one liked or saved paper. ``change`` gets its entry or None."""
+    """Change one marked paper. ``change`` gets its entry or None."""
     result = None
 
     def shelf(data):
@@ -561,28 +655,63 @@ def _papers_by_id(ctx, ids):
     return [found[key] for key in ids]
 
 
-def _set_marks(ctx, paper, changes):
+def _dislike_reason(changes):
+    if "dislikeReason" in changes:
+        if not changes.get("disliked"):
+            raise ValueError("Choose a reason only when disliking a paper.")
+        if changes["dislikeReason"] not in DISLIKE_REASONS:
+            raise ValueError("Choose a dislike reason from the list.")
+        return changes["dislikeReason"]
+
+
+def _mark_status(entry):
+    marks = {name: bool(entry and entry.get(name)) for name in MARKS}
+    if marks["disliked"] and entry.get("dislikeReason") in DISLIKE_REASONS:
+        marks["dislikeReason"] = entry["dislikeReason"]
+    return marks
+
+
+def _set_marks(ctx, paper, changes, reason=None):
     def change(before):
-        entry = {**(before or {**paper, "liked": "", "saved": ""}), **_notes(paper)}
+        if not before:
+            entry = {**paper, "liked": "", "saved": ""}
+        elif _edition_key(before) == _edition_key(paper):
+            entry = {**before, **_notes(paper)}
+        elif any(changes.values()) and _newer_version(paper, before):
+            # A new mark on a newer version carries over only the reader's marks.
+            entry = {**paper, **{key: before[key] for key in (*MARKS, "dislikeReason") if key in before}}
+        else:
+            entry = dict(before)
+        if changes.get("disliked"):
+            entry["liked"] = ""
+            if reason:
+                entry["dislikeReason"] = reason
+        elif changes.get("liked"):
+            entry.pop("disliked", None)
         for name, on in changes.items():
             # The first time counts, also when two devices send the same change.
-            entry[name] = (entry[name] or ctx.now.isoformat(timespec="seconds")) if on else ""
-        return entry if any(entry[name] for name in MARKS) else None
+            entry[name] = (entry.get(name) or ctx.now.isoformat(timespec="seconds")) if on else ""
+        if not entry.get("disliked"):
+            entry.pop("dislikeReason", None)
+        return entry if any(entry.get(name) for name in MARKS) else None
     return _on_shelf(ctx, paper["id"], change)
 
 
 def mark(ctx, args):
-    """Like or save papers, or take either back. The page sends one ``paper``
+    """Like, dislike or save papers, or undo a mark. The page sends one ``paper``
     and gets the entry this leaves, or None. The chat sends ids as ``papers``.
     Repeating a call changes nothing, so it is safe to retry."""
     changes = {name: args[name] for name in MARKS if name in args}
     if not changes or any(type(value) is not bool for value in changes.values()):
-        raise ValueError("Choose whether to like or save this paper.")
+        raise ValueError("Choose whether to like, dislike or save this paper.")
+    if changes.get("liked") and changes.get("disliked"):
+        raise ValueError("Choose either Like or Dislike for this paper.")
+    reason = _dislike_reason(args)
     chosen = [args["paper"]] if "paper" in args else _papers_by_id(ctx, args.get("papers") or [])
-    left = [_set_marks(ctx, paper, changes) for paper in map(_snapshot, chosen)]
+    left = [_set_marks(ctx, paper, changes, reason) for paper in map(_snapshot, chosen)]
     if "paper" in args:
         return left[0]
-    return [{"id": paper["id"], "title": paper["title"], **{name: bool(entry and entry[name]) for name in MARKS}}
+    return [{"id": paper["id"], "title": paper["title"], **_mark_status(entry)}
             for paper, entry in zip(chosen, left)]
 
 
@@ -928,17 +1057,21 @@ def papers(ctx, args):
     if kind == "day":
         found, result["date"] = ctx.storage[day]["papers"], day
     elif kind == "followed":
-        once = {}
-        for listed in [day] if day else days:
-            for paper in ctx.storage[listed]["papers"]:
-                once.setdefault(paper["id"], {**paper, "listed": listed})
-        found = once.values()
+        found = ({**paper, "listed": listed} for listed in ([day] if day else days)
+                 for paper in ctx.storage[listed]["papers"])
     elif kind in MARKS:
         found = sorted((entry for entry in shelves if entry.get(kind)), key=lambda entry: entry[kind], reverse=True)
     else:
-        raise ValueError("Choose day, followed, saved or liked.")
+        raise ValueError("Choose day, followed, saved, liked or disliked.")
     # What the reader follows now, not when a list was made.
-    found = [paper for paper in cards(found, _preferences(ctx)) if kind != "followed" or paper["followed"] or paper["matches"]]
+    found = cards(found, _preferences(ctx))
+    if kind == "followed":
+        # Like the Followed tab, keep the newest version that still matches.
+        once = {}
+        for paper in found:
+            if paper["followed"] or paper["matches"]:
+                once.setdefault(paper["id"], paper)
+        found = list(once.values())
     words = (args.get("search") or "").casefold().split()
     if words:
         found = [paper for paper in found if all(word in "\n".join(
@@ -949,8 +1082,8 @@ def papers(ctx, args):
         rows.append({
             "id": paper["id"], "title": paper["title"], "authors": writing.byline(paper), "category": (paper["categories"] or [""])[0],
             "summary": (paper.get("summary") or paper["abstract"])[:400], "followed": paper["followed"], "keywords": paper["matches"],
-            **{name: bool(marks.get(paper["id"], {}).get(name)) for name in MARKS},
-            **{key: paper[key] for key in ("recommendation", "listed") if paper.get(key)}})
+            **_mark_status(marks.get(paper["id"])),
+            **{key: paper[key] for key in ("recommendation", "listed", "revised", "version") if paper.get(key)}})
         size += len(json.dumps(rows[-1], ensure_ascii=False))
         if size > ANSWER and len(rows) > 1:   # whole papers only. The rest follows with ``skip``
             rows.pop()
@@ -961,13 +1094,16 @@ def papers(ctx, args):
 # --------------------------------------------------------------------- AI
 
 def _add_notes(ctx, day, notes):
-    """Keep what the AI wrote with the papers of a day, and with the liked and saved ones."""
+    """Keep what the AI wrote with the papers of a day and with the marked ones."""
+    def annotated(paper):
+        return {**paper, **notes.get(_edition_key(paper), {})}
+
     if DAY.fullmatch(day) and day in ctx.storage:
-        ctx.save(day, lambda old: old and {**old, "papers": [
-            {**paper, **notes.get(paper["id"], {})} for paper in old["papers"]]})
-    for key, note in notes.items():
-        if key in ctx.storage.get(_shelf(key), {}).get("papers", {}):
-            _on_shelf(ctx, key, lambda entry: entry and {**entry, **note})
+        ctx.save(day, lambda old: old and {**old, "papers": [annotated(paper) for paper in old["papers"]]})
+    for key, _ in notes:
+        saved = ctx.storage.get(_shelf(key), {}).get("papers", {}).get(key)
+        if saved and _edition_key(saved) in notes:
+            _on_shelf(ctx, key, lambda entry: entry and annotated(entry))
 
 
 def _language(ctx, args):
@@ -985,8 +1121,9 @@ def _summarize(ctx, day, language):
     for start in range(0, len(waiting), writing.BATCH):
         ctx.progress(start, len(waiting), "Writing summaries")
         try:
-            texts = writing.summaries(ctx.ai, waiting[start:start + writing.BATCH], language)
-            _add_notes(ctx, day, {key: {"summary": text} for key, text in texts.items()})
+            batch = waiting[start:start + writing.BATCH]
+            texts = writing.summaries(ctx.ai, batch, language)
+            _add_notes(ctx, day, {_edition_key(p): {"summary": texts[p["id"]]} for p in batch if p["id"] in texts})
         except ValueError as exc:
             problem = str(exc)
             break
@@ -1021,7 +1158,7 @@ def summary(ctx, args):
     if not isinstance(text, str):
         raise ValueError("Send the paper's text.")
     written = writing.summary(ctx.ai, paper, text, _language(ctx, args))
-    _add_notes(ctx, _day_argument(args), {paper["id"]: {"summary": written}})
+    _add_notes(ctx, _day_argument(args), {_edition_key(paper): {"summary": written}})
     return written
 
 
@@ -1039,26 +1176,29 @@ def figure(ctx, args):
             raise ValueError("Send the figures of these papers.")
         choices.append((paper, [{key: entry[key] for key in ("url", "label", "caption")} for entry in figures[:ctx.ai.limits["choices"]]]))
     chosen = writing.figures(ctx.ai, choices)
-    _add_notes(ctx, _day_argument(args), {key: {"figure": entry} for key, entry in chosen.items()})
+    _add_notes(ctx, _day_argument(args), {_edition_key(p): {"figure": chosen[p["id"]]} for p, _ in choices if p["id"] in chosen})
     return chosen
 
 
 # -------------------------------------------------------------- Your data
 
 def _marks(entry):
-    """The id of a paper in an export, and when it was liked and saved."""
+    """The id, mark times and optional dislike reason of an exported paper."""
     try:
         if re.fullmatch(BASE_ID, entry["id"], re.I):
             times = {name: datetime.fromisoformat(entry[name]) for name in MARKS if entry.get(name)}
-            return entry["id"], {name: (at if at.tzinfo else at.replace(tzinfo=timezone.utc)).isoformat(timespec="seconds")
-                                 for name, at in times.items()}
+            if "liked" in times and "disliked" in times:
+                raise ValueError
+            stamps = {name: (at if at.tzinfo else at.replace(tzinfo=timezone.utc)).isoformat(timespec="seconds")
+                      for name, at in times.items()}
+            return entry["id"], stamps, _dislike_reason(entry)
     except (KeyError, TypeError, ValueError):
         pass
     raise ValueError("This file holds a paper Daily arXiv can't read.")
 
 
 def restore(ctx, args):
-    """Take in the liked and saved papers of an export. It names them, and what
+    """Take in the marked papers of an export. It names them, and what
     a card shows comes from here or from arXiv. A paper that is here stays, with
     the earlier time of each mark. ``settings`` are those of the export, which
     the page stores last. Gives back the ids that arXiv doesn't know."""
@@ -1066,17 +1206,25 @@ def restore(ctx, args):
     entries = args.get("papers")
     if not isinstance(entries, list) or len(entries) > 100:
         raise ValueError("Send up to 100 papers.")
-    marked = [(key, times) for key, times in map(_marks, entries) if times]
-    papers = _lookup(ctx, [key for key, _ in marked], settings)
-    for key, times in marked:
+    marked = [(key, times, reason) for key, times, reason in map(_marks, entries) if times]
+    papers = _lookup(ctx, [key for key, _, _ in marked], settings)
+    for key, times, reason in marked:
         if key in papers:
             def merge(before):
                 entry = before or {**_snapshot(papers[key]), "liked": "", "saved": ""}
-                return {**entry, **{name: min(filter(None, (entry[name], at)), key=datetime.fromisoformat) for name, at in times.items()}}
+                # Keep the local choice if an export disagrees about a like or dislike.
+                for name, at in times.items():
+                    if (name == "liked" and entry.get("disliked")) or (name == "disliked" and entry.get("liked")):
+                        continue
+                    if name == "disliked" and reason and not entry.get("disliked"):
+                        entry["dislikeReason"] = reason
+                    entry[name] = min(filter(None, (entry.get(name), at)), key=datetime.fromisoformat)
+                return entry
             _on_shelf(ctx, key, merge)
-    return list(dict.fromkeys(key for key, _ in marked if key not in papers))
+    return list(dict.fromkeys(key for key, _, _ in marked if key not in papers))
 
 
 actions = {"refresh": refresh, "papers": papers, "mark": mark, "follow": follow, "summaries": summaries,
            "summary": summary, "figure": figure, "restore": restore, "pair": pair, "save": save,
-           "titles": titles, "link": link, "identify": identify, "scholars": scholars, "photos": photos, "match": match}
+           "titles": titles, "link": link, "identify": identify, "scholars": scholars, "photos": photos, "match": match,
+           "similar": similar.find, "changes": changes.compare, "compare": changes.compare_text}

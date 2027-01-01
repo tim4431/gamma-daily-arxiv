@@ -91,26 +91,27 @@ test("matching follows refresh on the server, including after loading an older e
   assert.deepEqual(schedulesFor(""), {});
   const configured = [];
   const gamma = { getState: async () => ({ settings: {} }), storage: { get: async () => undefined }, configure: async (value) => configured.push(value), backend: { call: async () => [] } };
-  const preferences = { categories: ["quant-ph"], authors: [], topics: [], matchDaily: true, zone: "UTC" };
+  const preferences = { categories: ["quant-ph"], authors: [], topics: [], matchDaily: true, includeUpdates: true, zone: "UTC" };
   for (const schedules of [{ refresh: "59 23 * * *", match: "0 0 * * *" }, { match: "0 0 * * *" }]) {
     await loadExport(gamma, readExport(JSON.stringify({ format: "daily-arxiv-export", formatVersion: 2, papers: [], preferences: { ...preferences, schedules } })), false, "en");
   }
   assert.deepEqual(configured.map(({ schedules }) => schedules), [{ refresh: "59 23 * * *" }, {}]);
   assert.equal(configured[0].settings.matchDaily, true);
+  assert.equal(configured[0].settings.includeUpdates, true);
 });
 
 test("the export holds the choices of the reader and nothing arXiv has", async () => {
   const paper = { id: "2612.00001", title: "Kept", abstract: "Long", authors: ["Ada Li"], summary: "Short", liked: "2026-12-24T08:00:00+00:00", saved: "" };
   const values = { "2026-12-24": { papers: [{ id: "2612.00002", title: "New" }], scanned: 3, matched: 1 }, "library/2612": { dataVersion: 1, papers: { [paper.id]: paper } } };
   const gamma = {
-    getState: async () => ({ settings: { categories: ["quant-ph"], authors: ["Ada Li"], libraryTitles: ["Mine"], language: "zh" }, zone: "UTC", schedules: { refresh: "0 8 * * *" } }),
+    getState: async () => ({ settings: { categories: ["quant-ph"], authors: ["Ada Li"], includeUpdates: true, libraryTitles: ["Mine"], language: "zh" }, zone: "UTC", schedules: { refresh: "0 8 * * *" } }),
     storage: { list: async () => Object.keys(values).map((key) => ({ key, updated: "now" })), get: async (key) => values[key] },
   };
   const { exported, ...data } = await collectData(gamma);
   assert.ok(Date.parse(exported));
   assert.deepEqual(data, {
     format: "daily-arxiv-export", formatVersion: 2,
-    preferences: { categories: ["quant-ph"], authors: ["Ada Li"], zone: "UTC", schedules: { refresh: "0 8 * * *" } },
+    preferences: { categories: ["quant-ph"], authors: ["Ada Li"], includeUpdates: true, zone: "UTC", schedules: { refresh: "0 8 * * *" } },
     papers: [{ id: "2612.00001", title: "Kept", liked: "2026-12-24T08:00:00+00:00" }],
   });
   const ada = { scholar: "AbCdEfGhIjKl", orcid: "0000-0002-1825-0097", name: "Ada M. Li", about: "Lab", names: ["Adaline Li"] };
@@ -171,6 +172,24 @@ test("a file loads in parts, the first format too, and replaces the preferences 
   const damaged = JSON.stringify({ ...current, preferences: { ...data.preferences, authors: null } });
   for (const bad of ["{", "[]", '{"format":"other"}', damaged]) assert.throws(() => readExport(bad), /Daily arXiv exported/);
   assert.throws(() => readExport(JSON.stringify({ ...data, formatVersion: 3 })), /newer Daily arXiv/);
+});
+
+test("a disliked paper round-trips with its independent save and no copied abstract", async () => {
+  const disliked = "2026-12-22T01:23:45Z", saved = "2026-12-21T01:23:45Z", id = "2612.12345";
+  const entry = { id, title: "Light", abstract: "Omitted", liked: "", disliked, saved };
+  const calls = [];
+  const gamma = kept({ "library/2612": { dataVersion: 1, papers: { [id]: entry } } }, {
+    getState: async () => reader(), configure: async () => {}, backend: { call: async (action, { papers }) => { calls.push([action, papers]); return []; } },
+  });
+  const data = readExport(JSON.stringify(await collectData(gamma)));
+  assert.deepEqual(data.papers, [{ id, title: "Light", disliked, saved }]);
+  await loadExport(gamma, data, true, "en");
+  assert.deepEqual(calls, [["restore", [{ id, liked: undefined, disliked, saved }]]]);
+  entry.dislikeReason = "already_read";
+  const updated = readExport(JSON.stringify(await collectData(gamma)));
+  assert.equal(updated.papers[0].dislikeReason, "already_read");
+  await loadExport(gamma, updated, true, "zh");
+  assert.deepEqual(calls.at(-1), ["restore", [{ id, liked: undefined, disliked, saved, dislikeReason: "already_read" }]]);
 });
 
 test("the chat gets a paper with the id its assistant reads it by", () => {
@@ -352,6 +371,14 @@ function screen(props) {
   // The API 2.7 controls pass values to their callbacks, not DOM events.
   const ui = {
     Button: "button", Spinner: "span", Notice: "p",
+    Menu({ label, items, disabled }) {
+      const [open, show] = React.useState(false);
+      return [React.createElement("button", { "aria-label": label, "aria-haspopup": "menu", "aria-expanded": open,
+        disabled, onClick: () => show(!open) }),
+      open && React.createElement("div", { role: "menu" }, ...items.map((item) => item.heading || React.createElement("button", {
+        role: "menuitem", disabled: item.disabled, onClick: () => { show(false); item.onClick(); },
+      }, item.label)))];
+    },
     Section: ({ title, children }) => React.createElement("section", {}, title, children),
     Input: ({ label, onChange, ...props }) => React.createElement("input", { ...props, "aria-label": label, onChange: e => onChange(e.target.value) }),
     Toggle: ({ label, hint, checked, disabled, onChange }) => React.createElement("label", {}, label, hint,
@@ -615,6 +642,35 @@ test("choosing a ranking mode, granting and refusing AI, and scheduling one dail
   assert.deepEqual(calls, ["refresh"]);
 });
 
+test("paper updates start off and can be switched on or off before refreshing", async () => {
+  for (const [locale, label, previous] of [["en-US", "Include updated papers", {}], ["zh-CN", "推荐旧论文的新版本", { includeUpdates: true }]]) {
+    const calls = [];
+    const page = screen({ locale, state: reader(previous), gamma: kept({}, {
+      configure: async ({ settings }) => calls.push(settings.includeUpdates), backend: { call: async (name) => calls.push(name) },
+    }) });
+    await page.open();
+    assert.equal(page.checked(label), !!previous.includeUpdates);
+    await page.toggle(label, !previous.includeUpdates);
+    await page.submit();
+    assert.deepEqual(calls, [!previous.includeUpdates, "refresh"]);
+  }
+});
+
+test("updated papers are labeled in both layouts alongside any selection reason", async () => {
+  const paper = (id, more) => ({ id, title: "Paper " + id, abstract: "On light.", authors: ["Bo Xu"], authorCount: 1, categories: ["quant-ph"], ...more });
+  const list = day([paper("2508.09092", { revised: true }), paper("2508.09093", { revised: true, authors: ["Ada Li"] }), paper("2601.00001")],
+    { made: { authors: ["Ada Li"], topics: [], exclude: [], includeUpdates: true } });
+  const page = screen({ locale: "en-US", state: reader({ includeUpdates: true }), gamma: kept({ "2026-01-02": list }) });
+  await page.open();
+  assert.match(page.text(), /3 of 3 papers/);
+  assert.equal(page.text().match(/New in quant-ph/g)?.length, 1);
+  for (const layout of ["Feed view", "List view"]) {
+    await page.press(layout);
+    assert.equal(page.text().match(/Updated/g)?.length, 2);
+    assert.match(page.text(), /Updated.*Selected for:.*Ada Li/s);
+  }
+});
+
 test("model information follows Gamma, while preferences keep feature choices only", async () => {
   const configured = [], state = { ...reader({ aiRanking: true }), permissions: { ai: true },
     ai: { decision: { ready: true, model: { label: "Judge", provider: "Lab" } },
@@ -709,6 +765,219 @@ test("a person the AI model chose counts as matched, and the reader can keep the
 });
 
 const settle = async (page) => { for (let i = 0; i < 60; i++) await new Promise((resolve) => setImmediate(resolve)); await page.open(); };
+
+test("the rightmost menu handles Dislike and undo in both layouts, replacing Like but preserving Save", async () => {
+  const paper = { id: "2601.00001", title: "Light", abstract: "Wave optics.", authors: ["Bo Xu"], authorCount: 1, categories: ["quant-ph"] };
+  const at = "2026-01-02T10:00:00Z", liked = { ...paper, liked: at, saved: at }, disliked = { ...liked, liked: "", disliked: at };
+  const entries = { [paper.id]: liked }, calls = [];
+  let finish;
+  const gamma = kept({ "2026-01-02": day([paper]), "library/2601": { dataVersion: 1, papers: entries } }, {
+    workspace: { importPdf: async () => {} },
+    backend: { call: async (action, { paper, ...marks }) => {
+      calls.push([action, paper.id, marks]);
+      return new Promise((resolve) => { finish = (next) => { entries[paper.id] = next; resolve(next); }; });
+    } },
+  });
+  const page = screen({ locale: "en-US", state: reader(), gamma });
+  const button = (label) => page.nodes().find((node) => node.props["aria-label"] === label).props;
+  const pressed = () => ["Like", "Save"].map((label) => button(label)["aria-pressed"]);
+  const items = () => page.nodes().filter((node) => node.props.role === "menuitem").map((node) => node.children.join(""));
+  const choose = async (undo = false) => {
+    const label = undo ? "More actions · Disliked" : "More actions";
+    const action = undo ? "Remove dislike" : "Dislike this paper";
+    const trigger = page.nodes().find((node) => node.props["aria-haspopup"] === "menu");
+    const last = page.nodes().find((node) => node.props.className === "daActions").children.at(-1);
+    assert.ok(last === trigger || last.children.includes(trigger), "menu comes last in the action bar");
+    assert.equal(trigger.props["aria-label"], label);
+    assert.ok(!trigger.props.disabled);
+    assert.ok(!page.nodes().some((node) => node.props["aria-label"]?.startsWith("Dislike") && "aria-pressed" in node.props), "no direct dislike toggle");
+    assert.deepEqual(items(), []);
+    const before = calls.length;
+    await page.press(label);
+    assert.equal(calls.length, before, "opening the menu leaves feedback unchanged");
+    assert.deepEqual(items(), ["More like this", action, "Not my area", "Too old", "Already read"]);
+    await page.press(action);
+    assert.deepEqual(items(), []);
+  };
+  const tab = () => page.nodes().find((node) => node.type === "button" && node.props.title === "Disliked");
+  await page.open();
+  assert.equal(tab(), undefined);
+  assert.deepEqual(pressed(), [true, true]);
+  await choose();
+  assert.deepEqual(pressed(), [false, true]);
+  assert.equal(button("More actions · Disliked")["aria-expanded"], false);
+  assert.ok(tab());
+  finish(disliked);
+  await settle(page);
+  await page.press("Disliked");
+  await page.press("List view");
+  assert.match(page.text(), /Disliked papers.*Light/s);
+  button("Like").onClick();
+  await page.open();
+  assert.deepEqual(pressed(), [true, true]);
+  finish(liked);
+  await settle(page);
+  assert.equal(tab().props["aria-current"], "page");
+  await choose();
+  finish(disliked);
+  await settle(page);
+  await page.press("Abstract");
+  await choose(true);
+  finish({ ...paper, liked: "", saved: at });
+  await settle(page);
+  assert.deepEqual(pressed(), [false, true], "last removal stays visible for undo");
+  assert.equal(button("More actions")["aria-expanded"], false);
+  await page.press("Feed");
+  assert.equal(tab(), undefined);
+  const dislike = { disliked: true, dislikeReason: "not_interested" };
+  assert.deepEqual(calls, [dislike, { liked: true }, dislike, { disliked: false }].map((marks) => ["mark", paper.id, marks]));
+});
+
+const sample = { id: "2508.09092", title: "Photon sampling", abstract: "Wave optics.", authors: ["Bo Xu"], authorCount: 1,
+  categories: ["quant-ph"], followed: [], matches: [] };
+
+test("the feedback menu changes the reason without removing the dislike", async () => {
+  const calls = [];
+  const page = screen({ locale: "zh-CN", state: reader(), gamma: kept({ "2026-01-02": day([sample]) }, {
+    backend: { call: async (action, { paper, disliked, dislikeReason }) => {
+      calls.push([action, disliked, dislikeReason]);
+      return disliked ? { ...paper, disliked: "2026-01-02T10:00:00Z", dislikeReason } : null;
+    } },
+  }) });
+  await page.open();
+  for (const label of ["不是我的研究方向", "论文太旧", "已经读过", "取消不喜欢"]) {
+    await page.press("更多操作");
+    assert.doesNotMatch(page.text(), /更新了什么/);
+    await page.press(label);
+    await settle(page);
+    const badge = page.nodes().find((node) => node.props.className === "daFeedback");
+    assert.equal(badge?.children.at(-1), label === "取消不喜欢" ? undefined : label);
+  }
+  assert.deepEqual(calls, [["mark", true, "not_relevant"], ["mark", true, "too_old"], ["mark", true, "already_read"], ["mark", false, undefined]]);
+});
+
+test("related papers start local, can be saved, and survive an arXiv search failure", async () => {
+  const similar = { ...sample, id: "2511.00123", title: "Photon sampling with chips", terms: ["photon sampling"], source: "list", listed: "2025-11-12" };
+  const calls = [];
+  let fail = true;
+  const page = screen({ locale: "en-US", state: reader(), gamma: kept({ "2026-01-02": day([sample]) }, {
+    backend: { call: async (action, args) => {
+      calls.push([action, args.paper.id, args.online, args.saved]);
+      if (action === "mark") return { ...args.paper, saved: "2026-01-02T10:00:00Z" };
+      if (args.online && fail) throw new Error("No connection");
+      return { online: !!args.online, canSearch: true, papers: [similar] };
+    } },
+  }) });
+  await page.open();
+  await page.press("List view");
+  await page.press("More actions");
+  assert.deepEqual(calls, []);
+  await page.press("More like this");
+  await settle(page);
+  assert.match(page.text(), /Photon sampling with chips.*photon sampling/);
+  assert.ok(page.nodes().find((node) => node.props.href === "https://arxiv.org/abs/" + similar.id));
+  await page.press("Save · " + similar.title);
+  await settle(page);
+  assert.match(page.text(), /Remove from saved · Photon/);
+  await page.press("Search arXiv too");
+  await settle(page);
+  assert.match(page.text(), /No connection.*Photon sampling with chips/);
+  fail = false;
+  await page.press("Search arXiv too");
+  await settle(page);
+  assert.doesNotMatch(page.text(), /No connection|Search arXiv too/);
+  assert.match(page.text(), /Includes results from arXiv/);
+  await page.press("Close");
+  assert.doesNotMatch(page.text(), /with chips/);
+  assert.deepEqual(calls, [["similar", sample.id, undefined, undefined], ["mark", similar.id, undefined, true],
+    ["similar", sample.id, true, undefined], ["similar", sample.id, true, undefined]]);
+});
+
+test("a late related search cannot replace a newer comparison, even on a card without a version", async () => {
+  let release;
+  const page = screen({ locale: "en-US", state: reader({ includeUpdates: true }), gamma: kept({ "2026-01-02": day([{ ...sample, revised: true }]) }, {
+    backend: { call: async (action) => action === "similar" ? new Promise((resolve) => { release = resolve; }) :
+      { before: { version: 3 }, after: { version: 4 }, latest: true, changes: [] } },
+  }) });
+  await page.open();
+  await page.press("More actions");
+  await page.press("More like this");
+  await page.press("More actions");
+  await page.press("What changed?");
+  release({ papers: [], online: false, canSearch: true });
+  await settle(page);
+  assert.match(page.text(), /latest two versions.*No differences in the available metadata/);
+  assert.doesNotMatch(page.text(), /Search arXiv too/);
+});
+
+test("AI compares versioned excerpts only when asked, permitted and both are available", async (t) => {
+  const { fetch, DOMParser } = globalThis;
+  t.after(() => Object.assign(globalThis, { fetch, DOMParser }));
+  const urls = [], calls = [];
+  globalThis.fetch = async (url) => {
+    urls.push(url);
+    return url.endsWith("v2") ? new Response(null, { status: 404 }) : new Response(url + "x".repeat(45000) + " end");
+  };
+  globalThis.DOMParser = class {
+    parseFromString(textContent) {
+      return { querySelectorAll: (name) => name === ".ltx_p" ? [{ closest: () => null, cloneNode: () => ({ textContent, querySelectorAll: () => [] }) }] : [] };
+    }
+  };
+  let allowed = false;
+  for (const version of [3, 4]) {
+    const link = (n) => ({ version: n, url: "https://arxiv.org/abs/" + sample.id + "v" + n });
+    const page = screen({ locale: "en-US", state: reader({ includeUpdates: true, figures: "off" }), gamma: kept({
+      "2026-01-02": day([{ ...sample, revised: true, version }]),
+    }, { permissions: { request: async () => allowed }, backend: { call: async (action, args) => {
+      calls.push([action, args]);
+      return action === "compare" ? { summary: "A larger sample.", partial: true } :
+        { id: sample.id, before: link(version - 1), after: link(version), changes: [{ field: "title", before: "Old title", after: "New title" }] };
+    } } }) });
+    await page.open();
+    assert.ok(page.nodes().some((node) => node.props.href === link(version).url));
+    await page.press("More actions");
+    await page.press("What changed?");
+    await settle(page);
+    assert.match(page.text(), /Old title.*New title/);
+    assert.equal(calls.at(-1)[1].paper.version, version);
+    assert.ok(page.nodes().some((node) => node.props.href === link(version - 1).url));
+    if (!allowed) {
+      await page.press("Compare excerpts with AI");
+      await settle(page);
+      assert.deepEqual(urls, []);
+      allowed = true;
+    }
+    await page.press("Compare excerpts with AI");
+    await settle(page);
+    if (version === 3) assert.match(page.text(), /readable HTML for both/);
+    else assert.match(page.text(), /AI comparison.*A larger sample.*may be missing/);
+  }
+  assert.deepEqual(calls.map(([action]) => action), ["changes", "changes", "compare"]);
+  const { id, before, after, texts, language } = calls[2][1];
+  assert.deepEqual([id, before, after, language], [sample.id, 3, 4, "en-US"]);
+  assert.deepEqual(urls, [2, 3, 4].map((version) => "https://arxiv.org/html/" + sample.id + "v" + version));
+  assert.ok(texts.every((value, i) => value.startsWith(urls[i + 1]) && value.endsWith(" end") && value.length <= 40000));
+});
+
+test("a rejected dislike restores the previous like and removes the temporary tab", async () => {
+  const paper = { id: "2601.00001", title: "光", abstract: "波", authors: ["Bo Xu"], authorCount: 1, categories: ["quant-ph"] };
+  let fail;
+  const gamma = kept({ "2026-01-02": day([paper]), "library/2601": { dataVersion: 1, papers: { [paper.id]: { ...paper, liked: "2026-01-02T09:00:00Z" } } } },
+    { backend: { call: async () => new Promise((resolve, reject) => { fail = reject; }) } });
+  const page = screen({ locale: "zh-CN", state: reader(), gamma });
+  await page.open();
+  await page.press("更多操作");
+  await page.press("不喜欢这篇论文");
+  await page.press("更多操作 · 已标记不喜欢");
+  assert.match(page.text(), /取消不喜欢/);
+  await page.press("更多操作 · 已标记不喜欢");
+  fail(new Error("保存失败"));
+  await settle(page);
+  assert.match(page.text(), /保存失败/);
+  assert.equal(page.nodes().find((node) => node.props["aria-label"] === "喜欢").props["aria-pressed"], true);
+  assert.equal(page.nodes().find((node) => node.props["aria-haspopup"] === "menu").props["aria-label"], "更多操作");
+  assert.ok(!page.nodes().some((node) => node.props.title === "不喜欢"));
+});
 
 test("while the authors are matched in the background, the page says so rather than that it checks arXiv, and leaves their names to it", async () => {
   const paper = { id: "2601.00001", title: "Paper", abstract: "On light.", authors: ["Cy Wu"], authorCount: 1, categories: ["quant-ph"], followed: [], matches: [] };
@@ -1000,6 +1269,27 @@ test("a slow date change does not restart the previous day's unsent choices", as
   await settle(page);
   await [...timers][0]();
   assert.deepEqual(calls, [["figure", "2026-01-01", ["2612.89003"]]]);
+});
+
+test("each revision gets a fresh page and figure, shared with Followed", async (t) => {
+  const { page, props, list, ids, calls, pages, timers } = figureFeed(t, 89500, 1, { includeUpdates: true });
+  const dates = ["2026-01-02", "2026-01-05", "2026-01-06"];
+  const lists = {};
+  props.gamma.storage = kept(lists).storage;
+  for (const date of dates) {
+    lists[date] = date === dates[0] ? list : day([{ ...list.papers[0], revised: true }]);
+    props.state = { ...props.state, storageVersion: props.state.storageVersion + 1 };
+    await page.open();
+    assert.equal(timers.size, 1);
+    await [...timers][0]();
+    await page.open();
+  }
+  assert.deepEqual(pages, [...ids, ...ids, ...ids]);
+  assert.deepEqual(calls, dates.map((date) => ["figure", date, ids]));
+  await page.press("Followed");
+  assert.equal(page.text().match(/Paper 0/g)?.length, 1);
+  assert.match(page.text(), /Updated/);
+  assert.ok(page.nodes().some((node) => node.type === "img" && node.props.src.endsWith("/2.png")));
 });
 
 test("a refusal stops the read-ahead and honors arXiv’s Retry-After", async (t) => {
